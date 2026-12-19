@@ -766,5 +766,11 @@
   "Add “{name}” to your Dreamshift network?": "„{name}“ zu deinem Dreamshift-Netzwerk hinzufügen?",
   "Add this computer to your Dreamshift network?": "Diesen Computer zu deinem Dreamshift-Netzwerk hinzufügen?",
   "Whoever uses that computer gets full access to your Dreamshift. Add only a computer in front of you, never a code someone sent you.": "Wer diesen Computer benutzt, hat vollen Zugriff auf dein Dreamshift. Füge nur einen Computer hinzu, der vor dir steht, nie einen Code, den dir jemand geschickt hat.",
-  "Get a code to paste instead": "Stattdessen einen Code zum Einfügen holen"
+  "Get a code to paste instead": "Stattdessen einen Code zum Einfügen holen",
+  "AutoFill": "AutoFill",
+  "Sign in automatically after filling": "Nach dem Ausfüllen automatisch anmelden",
+  "Don't sign in automatically": "Nicht automatisch anmelden",
+  "Off for every login in Settings › Passwords and keys › AutoFill": "Für alle Logins aus in Einstellungen › Passwörter und Schlüssel › AutoFill",
+  "Applies to Chrome on your computer: Dreamshift there offers your logins on sign-in pages. On: a pick also signs you in, step by step (email, password, code). Off: it only fills. One unlock covers one sign-in: the same login on the same site fills again without asking for 90 seconds.": "Gilt für Chrome auf deinem Computer: Dreamshift bietet dort auf Anmeldeseiten deine Logins an. An: Eine Auswahl meldet dich auch an, Schritt für Schritt (E-Mail, Passwort, Code). Aus: Es füllt nur aus. Ein Entsperren gilt für eine Anmeldung: Dasselbe Login auf derselben Website wird 90 Sekunden lang ohne Nachfrage erneut ausgefüllt.",
+  "AutoFill in Chrome on your computer fills this login and leaves the sign-in click to you": "AutoFill in Chrome auf deinem Computer füllt dieses Login aus und überlässt dir den Klick zum Anmelden"
 }
