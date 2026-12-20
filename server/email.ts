@@ -514,9 +514,11 @@ async function fetchNew(person: string | null, client: ImapFlow) {
     if ((m.size ?? 0) > MAX_MAIL) big.add(m.uid);
   }
   for (const uid of uids.sort((a, b) => a - b)) {
-    // Too big: skipped before it is downloaded.
+    // Too big: skipped before it is downloaded; only its headers are read, to tell the sender.
     if (big.has(uid)) {
       files.write(person, { lastUid: uid });
+      const head = await client.fetchOne(String(uid), { headers: true }, { uid: true }).catch(() => null);
+      if (head && head.headers) await tooBigMail(person, await simpleParser(head.headers)).catch((e) => console.error(`[email] ${keyOf(person)}: ${(e as Error).message}`));
       continue;
     }
     const msg = await client.fetchOne(String(uid), { source: true, size: true }, { uid: true });
@@ -546,7 +548,16 @@ function allowed(person: string | null, mail: ParsedMail, from: string, text: st
   return 'no';
 }
 
-async function onMail(person: string | null, mail: ParsedMail) {
+/** A mail over MAX_MAIL (only its headers read): its sender is told, when it is one who may write. Exported for tests. */
+export async function tooBigMail(person: string | null, mail: ParsedMail) {
+  if (mail.headerLines.filter((l) => l.key === 'from').length !== 1 || mail.from?.value.length !== 1) return;
+  const from = lower(mail.from.value[0].address ?? '');
+  if (!from || isAutomatic(mail, from) || allowed(person, mail, from, '') !== 'yes') return;
+  await say(person, ownWords(person, '⚠️ Your mail was too big for Dreamshift (up to 30 MB). Send the files in smaller mails, or a link to them.'), [], { via: emailChannel });
+}
+
+/** One mail from the mailbox. Exported for tests. */
+export async function onMail(person: string | null, mail: ParsedMail) {
   const key = keyOf(person);
   // Exactly one sender: a mail with two From addresses (or two From lines) is not answered.
   const froms = mail.headerLines.filter((l) => l.key === 'from').length;
@@ -574,11 +585,18 @@ async function onMail(person: string | null, mail: ParsedMail) {
   const text = command ?? withRest(said, parts.rest);
   const got: string[] = [];
   let audio: Buffer | undefined;
+  // A file over 25 MB never takes the mail's text with it, and the person is told.
+  let lost = false;
   for (const a of mail.attachments ?? []) {
-    if (a.related || a.size > 25_000_000) continue;
+    if (a.related) continue;
+    if (a.size > 25_000_000) {
+      lost = true;
+      continue;
+    }
     if (!audio && /^audio\//.test(a.contentType)) audio = a.content;
     else got.push(saveFile(a.content, a.filename ?? `mail-${Date.now()}`, 'em', person));
   }
+  if (lost) void say(person, ownWords(person, '⚠️ Dreamshift could not load a file from your message (files up to 25 MB).'), [], { via: emailChannel });
   if (!text && !audio && !got.length) return;
   await inbound(person, 'email', { text, audio, files: got, native: { id } });
 }

@@ -205,3 +205,40 @@ test('a card goes out by email with its choices once', async () => {
     else process.env.TASKDESK_EMAIL_PLAIN = plain;
   }
 });
+
+test('an attachment over 25 MB or a mail over 30 MB is said so, and the mail\'s text still counts; a stranger is not answered', async () => {
+  const nodemailer = (await import('nodemailer')).default;
+  const { DATA_DIR } = await import('./store.ts');
+  const { onMail, tooBigMail } = await import('./email.ts');
+  const { until } = await import('./testuntil.ts');
+  const box = path.join(DATA_DIR, 'channels', 'email', 'local');
+  fs.mkdirSync(box, { recursive: true });
+  fs.writeFileSync(path.join(box, 'config.json'), JSON.stringify({ address: 'agent@example.com', allow: ['ada@example.com'], to: 'ada@example.com', thread: null, uidValidity: null, lastUid: 0 }));
+  fs.writeFileSync(path.join(box, 'secret.json'), JSON.stringify({ user: 'agent@example.com', password: 'app-password', imap: { host: 'imap.example.com', port: 993, secure: true }, smtp: { host: 'smtp.example.com', port: 465, secure: true }, authserv: ['example.com'] }));
+  const mails: { text: string }[] = [];
+  const createTransport = nodemailer.createTransport;
+  nodemailer.createTransport = (() => ({ sendMail: async (m: { text: string }) => (mails.push(m), { messageId: `<b${mails.length}@example.com>` }) })) as never;
+  const plain = process.env.TASKDESK_EMAIL_PLAIN;
+  process.env.TASKDESK_EMAIL_PLAIN = '1';
+  const mail = (from: string, id: string) => simpleParser(Buffer.from(`Authentication-Results: mx.example.com; dmarc=pass header.from=example.com\r\nFrom: ${from}\r\nTo: agent@example.com\r\nSubject: new\r\nMessage-ID: <${id}@example.com>\r\n\r\nnew\r\n`));
+  try {
+    const big = await mail('ada@example.com', 'm1');
+    big.attachments = [{ type: 'attachment', size: 26_000_000, content: Buffer.alloc(0), contentType: 'application/pdf', filename: 'scan.pdf', related: false } as never];
+    await onMail(null, big);
+    await until('the file notice sent', () => mails.some((m) => /could not load a file/.test(m.text)));
+    // The mail's own text still reached the chat.
+    const { readChat } = await import('./chatlog.ts');
+    assert.ok(readChat(null).some((e) => e.from === 'person' && e.text === '/new'), "the mail's text reached the chat");
+    mails.length = 0;
+    await tooBigMail(null, await mail('ada@example.com', 'm2'));
+    await until('the too-big reply sent', () => mails.some((m) => /too big for Dreamshift/.test(m.text)));
+    mails.length = 0;
+    // tooBigMail waits for its answer to go out: none for a stranger.
+    await tooBigMail(null, await mail('zed@example.com', 'm3'));
+    assert.deepEqual(mails, [], 'a sender not on the allowlist gets nothing');
+  } finally {
+    nodemailer.createTransport = createTransport;
+    if (plain === undefined) delete process.env.TASKDESK_EMAIL_PLAIN;
+    else process.env.TASKDESK_EMAIL_PLAIN = plain;
+  }
+});

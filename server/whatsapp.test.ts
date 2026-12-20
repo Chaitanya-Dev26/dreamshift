@@ -267,9 +267,32 @@ function fakeBaileys(me: string) {
     makeCacheableSignalKeyStore: (k: unknown) => k,
     Browsers: { ubuntu: () => ['Ubuntu', 'Chrome', '1'] },
     DisconnectReason: { loggedOut: 401, restartRequired: 515 },
+    // A photo whose download fails (WhatsApp dropped it from its servers, the connection broke).
+    downloadMediaMessage: async () => {
+      throw new Error('media gone');
+    },
   };
   return { mock, handlers, calls, sent };
 }
+
+test('a file that does not load is said so, and its caption still counts', async () => {
+  wa.setAllow({ person: 'ivy', actor: { kind: 'person', person: 'ivy' } }, ['+1 555 0101']);
+  const fake = fakeBaileys('15550189');
+  wa.setBaileysForTest(fake.mock as never);
+  try {
+    const linking = wa.link('ivy');
+    await until('the socket listens', () => fake.handlers['messages.upsert']);
+    fake.handlers['connection.update']({ qr: 'qr-data' });
+    await linking;
+    fake.handlers['connection.update']({ connection: 'open' });
+    const photo = { key: { id: 'p1', remoteJid: '15550101@s.whatsapp.net', fromMe: false }, message: { imageMessage: { caption: '/new', mimetype: 'image/jpeg' } }, messageTimestamp: Math.floor(Date.now() / 1000) };
+    fake.handlers['messages.upsert']({ type: 'notify', messages: [photo] });
+    await until('both replies sent', () => fake.sent.some((t) => /could not load a file/.test(t)) && fake.sent.some((t) => /fresh chat/.test(t)));
+  } finally {
+    await wa.unlink('ivy');
+    wa.setBaileysForTest(null);
+  }
+});
 
 test('quotedText: replies sent as a voice note, photo, video, file or sticker keep the quoted message (and captions)', () => {
   assert.equal(wa.quotedText({ extendedTextMessage: { text: 'yes', contextInfo: { quotedMessage: { conversation: 'Book the 9am flight?' } } } }), 'Book the 9am flight?');

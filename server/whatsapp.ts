@@ -666,12 +666,18 @@ async function incoming(person: string | null, sock: Socket, m: WAMessage, told:
   const files: string[] = [];
   const media = msg.audioMessage ?? msg.imageMessage ?? msg.videoMessage ?? msg.documentMessage ?? msg.stickerMessage;
   if (media) {
-    const buf = (await B.downloadMediaMessage({ ...m, message: msg } as WAMessage, 'buffer', {}, { logger: quiet as never, reuploadRequest: sock.updateMediaMessage })) as Buffer;
-    if (msg.audioMessage) audio = buf;
-    else {
-      const mime = (media as { mimetype?: string | null }).mimetype ?? '';
-      const name = msg.documentMessage?.fileName ?? `whatsapp.${EXT[mime.split(';')[0]] ?? 'bin'}`;
-      files.push(saveFile(buf, name, 'wa', person));
+    // A file that cannot be loaded never takes the message and its caption with it.
+    try {
+      const buf = (await B.downloadMediaMessage({ ...m, message: msg } as WAMessage, 'buffer', {}, { logger: quiet as never, reuploadRequest: sock.updateMediaMessage })) as Buffer;
+      if (msg.audioMessage) audio = buf;
+      else {
+        const mime = (media as { mimetype?: string | null }).mimetype ?? '';
+        const name = msg.documentMessage?.fileName ?? `whatsapp.${EXT[mime.split(';')[0]] ?? 'bin'}`;
+        files.push(saveFile(buf, name, 'wa', person));
+      }
+    } catch (e) {
+      console.error(`[whatsapp] ${keyOf(person)}: a file did not load: ${(e as Error).message}`);
+      void say(person, ownWords(person, '⚠️ Dreamshift could not load a file from your message.'), [], { via: whatsappChannel });
     }
   }
   await inbound(person, 'whatsapp', { text, audio, files, quoted, native: m });
