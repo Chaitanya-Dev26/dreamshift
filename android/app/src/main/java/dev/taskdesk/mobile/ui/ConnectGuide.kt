@@ -65,10 +65,13 @@ fun ConnectGuide(vm: VaultModel, manager: String) {
         }
         if (open) {
             Text(tr("You need"), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-            g.needs.forEach { HelpText("• " + tr(it), color = p.ink) } // i18n-ignore: bullet
-            g.steps.forEachIndexed { i, s -> HelpText("${i + 1}. " + tr(s), color = p.ink) } // i18n-ignore: step number
-            Text(tr("If something goes wrong"), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp))
-            g.pitfalls.forEach { HelpText("• " + tr(it)) } // i18n-ignore: bullet
+            // Plain Text, never HelpText: HelpText folds a long line into its first sentence and an info button,
+            // and every step and pitfall here has to be read in full.
+            val small = MaterialTheme.typography.bodySmall
+            g.needs.forEach { Text("• " + tr(it), style = small, color = p.ink) } // i18n-ignore: bullet
+            g.steps.forEachIndexed { i, s -> Text("${i + 1}. " + tr(s), style = small, color = p.ink) } // i18n-ignore: step number
+            Text(tr("If something goes wrong"), style = small, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp))
+            g.pitfalls.forEach { Text("• " + tr(it), style = small, color = p.inkMuted) } // i18n-ignore: bullet
             g.links.forEach { l -> TextButton(onClick = { uri.openUri(l.url) }) { Text(tr(l.label)) } }
         }
     }

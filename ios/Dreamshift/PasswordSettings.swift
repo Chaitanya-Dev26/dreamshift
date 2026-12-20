@@ -58,7 +58,7 @@ struct PwConnectGuide: Decodable {
 /// Loads the guide from GET /api/passwords (shimmer while it loads); nothing when the server has none.
 /// Launch arguments of the Connect sheets' simulator shots (scripts/ios-shots.sh pwguide).
 enum DemoShot {
-    /// `-demoPwAnchor top|center|bottom`: where the Connect sheet's form starts scrolled (its Step by step is at the end).
+    /// `-demoPwAnchor top|center|bottom`: where the Connect sheet's form scrolls to in the open Step by step (it is at the end).
     static var pwAnchor: UnitPoint? {
         switch UserDefaults.standard.string(forKey: "demoPwAnchor") {
         case "top": return .top
@@ -69,7 +69,25 @@ enum DemoShot {
     }
 }
 
+/// Scrolls a Connect sheet's form to the open Step by step (`DemoShot.pwAnchor`), once it has loaded.
+private struct DemoPwScroll: ViewModifier {
+    func body(content: Content) -> some View {
+        ScrollViewReader { proxy in
+            content.task {
+                guard let anchor = DemoShot.pwAnchor else { return }
+                try? await Task.sleep(for: .seconds(3))
+                proxy.scrollTo(ConnectGuideSection.bodyId, anchor: anchor)
+            }
+        }
+    }
+}
+
+extension View {
+    func demoPwScroll() -> some View { modifier(DemoPwScroll()) }
+}
+
 struct ConnectGuideSection: View {
+    static let bodyId = "connect-guide-body"
     @EnvironmentObject var store: Store
     let manager: String
     @State private var guide: PwConnectGuide?
@@ -98,6 +116,7 @@ struct ConnectGuideSection: View {
                         }
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.vertical, 4)
+                        .id(Self.bodyId)
                     }
                 }
             }

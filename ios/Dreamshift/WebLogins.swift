@@ -667,7 +667,7 @@ struct AddVaultSheet: View {
                 if let error { Section { Text(error).foregroundStyle(.red).font(.subheadline) } }
                 ConnectGuideSection(manager: "onepassword") // i18n-ignore: id
             }
-            .defaultScrollAnchor(DemoShot.pwAnchor) // simulator shots only (-demoPwAnchor), nil otherwise
+            .demoPwScroll() // simulator shots only (-demoPwAnchor); nothing otherwise
             .navigationTitle(tr("Add a vault"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -785,7 +785,7 @@ struct OtherManagerSheet: View {
                 if let error { Section { Text(error).foregroundStyle(.red).font(.subheadline) } }
                 ConnectGuideSection(manager: manager)
             }
-            .defaultScrollAnchor(DemoShot.pwAnchor) // simulator shots only (-demoPwAnchor), nil otherwise
+            .demoPwScroll() // simulator shots only (-demoPwAnchor); nothing otherwise
             .navigationTitle(tr(SettingsTree.Passwords.connectManager))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
