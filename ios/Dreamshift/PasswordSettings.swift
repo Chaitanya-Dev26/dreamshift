@@ -56,12 +56,26 @@ struct PwConnectGuide: Decodable {
 
 /// "Step by step" as a closed section of a Connect sheet: what you need, the steps in their order, what goes wrong.
 /// Loads the guide from GET /api/passwords (shimmer while it loads); nothing when the server has none.
+/// Launch arguments of the Connect sheets' simulator shots (scripts/ios-shots.sh pwguide).
+enum DemoShot {
+    /// `-demoPwAnchor top|center|bottom`: where the Connect sheet's form starts scrolled (its Step by step is at the end).
+    static var pwAnchor: UnitPoint? {
+        switch UserDefaults.standard.string(forKey: "demoPwAnchor") {
+        case "top": return .top
+        case "center": return .center
+        case "bottom": return .bottom
+        default: return nil
+        }
+    }
+}
+
 struct ConnectGuideSection: View {
     @EnvironmentObject var store: Store
     let manager: String
     @State private var guide: PwConnectGuide?
     @State private var loading = true
-    @State private var open = false
+    /// `-demoPwGuide 1` (simulator shots, scripts/ios-shots.sh pwguide): open from the start.
+    @State private var open = UserDefaults.standard.bool(forKey: "demoPwGuide")
 
     var body: some View {
         Group {

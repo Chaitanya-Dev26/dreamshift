@@ -34,6 +34,10 @@ import kotlinx.serialization.Serializable
 data class PwConnectGuide(val manager: String, val needs: List<String> = emptyList(), val steps: List<String> = emptyList(), val pitfalls: List<String> = emptyList(), val links: List<GuideLink> = emptyList()) {
     @Serializable data class GuideLink(val label: String, val url: String)
 }
+/** CI screenshots only (scripts/android-shots.sh): `--es demoPwConnect <manager>` opens that Connect dialog on Settings ›
+ *  Passwords and keys, `--ez demoPwGuide true` with its Step by step open. Set by MainActivity from the intent. */
+object ConnectGuideShot { @Volatile var manager: String? = null; @Volatile var open = false }
+
 @Serializable private data class GuidesPage(val connectGuides: Guides? = null) { @Serializable data class Guides(val managers: List<PwConnectGuide> = emptyList()) }
 
 /**
@@ -47,7 +51,7 @@ fun ConnectGuide(vm: VaultModel, manager: String) {
     val uri = LocalUriHandler.current
     var loading by remember { mutableStateOf(true) }
     var guide by remember { mutableStateOf<PwConnectGuide?>(null) }
-    var open by remember { mutableStateOf(false) }
+    var open by remember { mutableStateOf(ConnectGuideShot.open) }
     LaunchedEffect(manager) {
         guide = runCatching { json.decodeFromString(GuidesPage.serializer(), vm.raw("/api/passwords")).connectGuides?.managers?.firstOrNull { it.manager == manager } }.getOrNull()
         loading = false
