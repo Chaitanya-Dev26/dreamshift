@@ -33,6 +33,7 @@ Now write to your bot.
 - Questions come with buttons; tap one, or answer with a number or in your own words.
 - Done reports list the next steps as buttons.
 - Voice notes are written down (the same transcription as everywhere in Dreamshift); photos, files and videos reach the agent as files (up to 20 MB, the bot limit).
+- The agent's pictures come as photos; one that is too large or too long for a Telegram photo (a full-page screenshot) comes as a file. Files go up to 50 MB, the bot limit.
 - Reply to a message to quote it; the agent sees the quote.
 - The agent reacts to your message with an emoji (Telegram's own set) and shows "typing…" while it works.
 - Commands: `/new` starts a fresh chat, `/stop` stops the agent, `/help` lists them.

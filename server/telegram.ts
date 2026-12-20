@@ -10,7 +10,7 @@
 // Data per person: <data>/channels/telegram/<person>/config.json (allowlist, the chat id, the bot's name) and
 // secret.json (the bot token), 0600 in a 0700 folder. Routes: routes/channels.ts. Plain fetch, no library.
 import path from 'node:path';
-import { MEDIA_MAX, readMediaFor } from './routes/media.ts';
+import { readMediaFor } from './routes/media.ts';
 import { addChannelApi } from './routes/channels.ts';
 import { getPerson, isMultiplayer } from './people.ts';
 import { asideUrls, botTaken, claimCode, dropCodes, inOrder, inbound, keyOf, linkCode, ownWords, personOfKey, registerChannel, saveFile, say, store, type Channel } from './channels.ts';
@@ -299,6 +299,27 @@ async function update(person: string | null, token: string, u: TgUpdate) {
 // ---------- the adapter ----------
 
 const IMAGE = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+/** The Bot API's limits: a photo up to 10 MB, any other file up to 50 MB. */
+const PHOTO_MAX = 10_000_000;
+const FILE_MAX = 50_000_000;
+
+/** One file to the chat: a picture as a photo, or as a file when Telegram takes it as no photo (over 10 MB, width and
+ *  height together over 10,000 px, longer than 20 times its width: a full-page screenshot). */
+async function sendFile(token: string, chat: string, name: string, data: Buffer<ArrayBuffer>): Promise<void> {
+  const ext = path.extname(name).toLowerCase();
+  const post = (kind: 'photo' | 'video' | 'document') => {
+    const form = new FormData();
+    form.set('chat_id', chat);
+    form.set(kind, new Blob([data]), name);
+    return call(token, kind === 'photo' ? 'sendPhoto' : kind === 'video' ? 'sendVideo' : 'sendDocument', form);
+  };
+  if (!IMAGE.has(ext)) return void (await post(ext === '.mp4' ? 'video' : 'document'));
+  if (data.length > PHOTO_MAX) return void (await post('document'));
+  await post('photo').catch((e: Error & { status?: number }) => {
+    if (e.status !== 400 && e.status !== 413) throw e;
+    return post('document');
+  });
+}
 
 export const telegramChannel: Channel = {
   id: 'telegram',
@@ -308,6 +329,7 @@ export const telegramChannel: Channel = {
   linked: isLinked,
   format: toTelegram,
   maxLen: 3800,
+  mediaMax: FILE_MAX,
   buttons: true,
   async send(person, msg) {
     const sec = files.secret(person);
@@ -328,16 +350,13 @@ export const telegramChannel: Channel = {
         await call(sec.token, 'sendMessage', { ...body, text: part.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'), parse_mode: undefined });
       }
     }
+    // A file that fails never takes the ones after it with it; the first error is told once all were tried.
+    const failed: unknown[] = [];
     for (const f of msg.media) {
-      const data = readMediaFor(person, f, MEDIA_MAX);
-      if (!data) continue;
-      const ext = path.extname(f).toLowerCase();
-      const kind = IMAGE.has(ext) ? 'photo' : ext === '.mp4' ? 'video' : 'document';
-      const form = new FormData();
-      form.set('chat_id', chat);
-      form.set(kind, new Blob([data]), path.basename(f));
-      await call(sec.token, kind === 'photo' ? 'sendPhoto' : kind === 'video' ? 'sendVideo' : 'sendDocument', form);
+      const data = readMediaFor(person, f, FILE_MAX);
+      if (data) await sendFile(sec.token, chat, path.basename(f), data).catch((e) => failed.push(e));
     }
+    if (failed.length) throw failed[0];
   },
   typing(person) {
     const sec = files.secret(person);

@@ -21,6 +21,8 @@ const TOKEN = '123456789:AAtesttokentesttokentesttokentest01';
 const calls: { method: string; body: Record<string, unknown> }[] = [];
 let queue: unknown[] = [];
 let nextId = 1;
+/** Files the fake refuses as a photo, by name, with the answer it gives. */
+const refusedPhotos = new Map<string, { status: number; description: string }>();
 const api = http.createServer((req, res) => {
   let raw = '';
   req.on('data', (d) => (raw += d));
@@ -28,8 +30,12 @@ const api = http.createServer((req, res) => {
     const m = /^\/bot([^/]+)\/(\w+)$/.exec(req.url ?? '');
     const send = (j: unknown) => res.end(JSON.stringify(j));
     if (!m || m[1] !== TOKEN) return (res.statusCode = 401), send({ ok: false, description: 'Unauthorized' });
-    const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    // A file comes as a multipart form: its name is enough here.
+    const file = /^multipart\//.test(req.headers['content-type'] ?? '') ? (/filename="([^"]+)"/.exec(raw)?.[1] ?? '') : null;
+    const body = file !== null ? { file } : raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
     calls.push({ method: m[2], body });
+    const no = m[2] === 'sendPhoto' && file ? refusedPhotos.get(file) : undefined;
+    if (no) return (res.statusCode = no.status), send({ ok: false, error_code: no.status, description: no.description });
     if (m[2] === 'getMe') return send({ ok: true, result: { id: 42, username: 'test_bot' } });
     if (m[2] === 'getUpdates') {
       const ups = queue;
@@ -111,6 +117,43 @@ test('a file over 20 MB is said so, and its caption still counts', async () => {
   queue.push(big);
   const sent = (re: RegExp) => calls.some((c) => c.method === 'sendMessage' && re.test(String(c.body.text)));
   await until('both replies sent', () => sent(/up to 20 MB/) && sent(/fresh chat/), 3000);
+});
+
+const upload = (name: string, size = 1) => {
+  const f = path.join(dir, 'data', 'uploads', name);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, '');
+  fs.truncateSync(f, size);
+  return f;
+};
+const sentFiles = () => calls.filter((c) => c.body.file).map((c) => `${c.method} ${c.body.file}`);
+
+test('a picture Telegram takes as no photo goes out as a file, and the ones after it still go out', async () => {
+  calls.length = 0;
+  // A full-page screenshot: width and height together over 10,000 px.
+  refusedPhotos.set('page.png', { status: 400, description: 'Bad Request: PHOTO_INVALID_DIMENSIONS' });
+  await ch.say(null, 'Three screenshots', [upload('home.png'), upload('page.png'), upload('phone.png')], { strict: true });
+  assert.deepEqual(sentFiles(), ['sendPhoto home.png', 'sendPhoto page.png', 'sendDocument page.png', 'sendPhoto phone.png']);
+});
+
+test('a picture over 10 MB goes out as a file at once', async () => {
+  calls.length = 0;
+  await ch.say(null, 'A big one', [upload('big.png', 10_000_001)], { strict: true });
+  assert.deepEqual(sentFiles(), ['sendDocument big.png']);
+});
+
+test('a file that fails does not stop the ones after it, and a strict message still says so', async () => {
+  calls.length = 0;
+  // Not about the photo: no second try as a file.
+  refusedPhotos.set('flood.png', { status: 429, description: 'Too Many Requests' });
+  await assert.rejects(ch.say(null, 'Two', [upload('flood.png'), upload('after.png')], { strict: true }), /Too Many Requests/);
+  assert.deepEqual(sentFiles(), ['sendPhoto flood.png', 'sendPhoto after.png']);
+});
+
+test('a file over 50 MB, the most a bot may send, is refused before anything goes out', async () => {
+  calls.length = 0;
+  await assert.rejects(ch.say(null, 'The video', [upload('walk.mp4', 50_000_001)], { strict: true }), /Telegram cannot send ".*walk\.mp4".* 50 MB/);
+  assert.ok(!calls.some((c) => c.method.startsWith('send')), 'nothing went out');
 });
 
 test('the allowlist takes numeric ids only', () => {
