@@ -4,12 +4,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const file = new URL('./doctor-server.sh', import.meta.url);
 const sh = fs.readFileSync(file, 'utf8');
 
 test('doctor-server.sh: valid bash, the Dreamshift network section is required', () => {
-  execFileSync('bash', ['-n', file.pathname]);
+  execFileSync('bash', ['-n', fileURLToPath(file)]);
   const mesh = sh.indexOf('echo "Dreamshift network"');
   assert.ok(mesh > 0);
   for (const k of ['taskdesk-headscale', 'taskdesk-mesh', '/run/taskdesk-mesh/tailscaled.sock', '.TCP["22"].TCPForward']) assert.ok(sh.includes(k), k);

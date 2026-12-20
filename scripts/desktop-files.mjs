@@ -24,6 +24,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { macFeed } from './mac-sign.mjs';
 
 export const REPO = process.env.GITHUB_REPOSITORY || 'dreamshiftdev/dreamshift';
@@ -349,7 +350,7 @@ export async function put({ release, tag, dir, replace = false, repo = REPO }) {
 
 // ---- command line -------------------------------------------------------------------------------------------------
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (!!process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [cmd, ...rest] = process.argv.slice(2);
   const opt = (name) => {
     const i = rest.indexOf(`--${name}`);

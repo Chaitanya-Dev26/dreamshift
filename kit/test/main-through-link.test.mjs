@@ -28,8 +28,11 @@ test('a hook started through a linked folder still runs (no-ai-attribution block
   }
 })
 
+// A pull request that changes a file in these folders runs this test (scripts/affected-tests.mjs).
+// scans: server/* scripts/* scripts/server/* kit/hooks/* kit/lib/* kit/bin/* deploy/*
 test('no entry point compares argv[1] with import.meta.url without resolving links', () => {
-  const dirs = ['server', 'scripts/server', 'kit/hooks', 'kit/lib', 'kit/bin']
+  // scripts/ and deploy/ too: a check by URL there is never true in a folder with a space or an accent either.
+  const dirs = ['server', 'scripts', 'scripts/server', 'kit/hooks', 'kit/lib', 'kit/bin', 'deploy']
   const bad = /path\.resolve\(process\.argv\[1\]\)\s*===\s*fileURLToPath\(import\.meta\.url\)|fileURLToPath\(import\.meta\.url\)\s*===\s*path\.resolve\(process\.argv\[1\]\)|import\.meta\.url\s*===\s*`file:\/\/\$\{process\.argv\[1\]\}`/
   const hits = []
   for (const d of dirs) {
