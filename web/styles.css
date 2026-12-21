@@ -1772,7 +1772,7 @@ button.mrow.team-more { border-top: 1px solid var(--line); }
   .phone .chat-body { padding-block: 16px 20px; }
   .phone .chat-foot { padding: 6px 12px calc(env(safe-area-inset-bottom) + 6px); border-top: 0.5px solid var(--line); background: var(--bg); }
   .phone .chat-foot .composer-hint { display: none; }
-  .phone .chat-foot .composer { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0 8px; padding: 0; background: none; box-shadow: none; border-radius: 0; }
+  .phone .chat-foot .composer { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0 8px; padding: 0; background: none; box-shadow: none; border: 0; border-radius: 0; }
   .phone .chat-foot .composer:focus-within { box-shadow: none; }
   .phone .chat-foot .composer > :not(textarea):not(.composer-bar) { flex-basis: 100%; }
   .phone .chat-foot .composer-bar, .phone .chat-foot .composer-meta { display: contents; }
