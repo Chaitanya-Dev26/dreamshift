@@ -89,3 +89,28 @@ test('other limit banners (no-model, usage limit, failed, removed) suppress matc
   assert.deepEqual(shownRows([{ ...removed, text: removed.text.replace('this chat', 'this task') }], { limitBanner: true }), [], 'from before chats were called chats');
   assert.deepEqual(shownRows([noModel, usage, failed, removed, ok], { limitBanner: false }).map((e) => e.id), ['nm', 'ul', 'fl', 'rm', 'ok']);
 });
+
+test('a new chat\'s "is choosing…" row goes once a later row tells how the choice ended, never before', () => {
+  const choosing = { id: 'c', at: 1, kind: 'status', text: 'Dreamshift is choosing the folder…' };
+  const msg = { id: 'm', at: 2, kind: 'user', by: 'person', text: 'Say hello in one line' };
+  const chose = { id: 'f', at: 3, kind: 'status', text: 'Dreamshift chose the folder ~/Source/app: it holds the code the task names.' };
+  const placing = { id: 'p', at: 4, kind: 'status', text: 'Dreamshift is choosing where this chat runs…' };
+  const placed = { id: 'q', at: 5, kind: 'status', text: 'Dreamshift chose Build server: it has the tools.' };
+  const answer = { id: 'a', at: 6, kind: 'assistant', text: 'Hello!' };
+  // Still choosing: both "is choosing…" rows show.
+  assert.deepEqual(shownRows([choosing, msg]).map((e) => e.id), ['c', 'm']);
+  assert.deepEqual(shownRows([choosing, msg, chose, placing]).map((e) => e.id), ['m', 'f', 'p'], 'the folder is chosen, the place not yet');
+  assert.deepEqual(shownRows([choosing, msg, chose, placing, placed, answer]).map((e) => e.id), ['m', 'f', 'q', 'a']);
+  // Only the place was automatic: a "chose the folder" row never ends it.
+  assert.deepEqual(shownRows([{ ...placing, id: 'p0' }, msg, chose]).map((e) => e.id), ['p0', 'm', 'f']);
+  // A new folder, and the service stopped during the choice (runner.ts).
+  assert.deepEqual(shownRows([choosing, msg, { ...chose, text: 'Dreamshift made a new folder ~/Source/new: nothing fit.' }]).map((e) => e.id), ['m', 'f']);
+  assert.deepEqual(shownRows([choosing, msg, { id: 'r', kind: 'status', text: 'Dreamshift restarted before this chat started: it starts in the folder it has now.' }]).map((e) => e.id), ['m', 'r']);
+  // Chats from before the rename (#4736) and from when chats were tasks.
+  assert.deepEqual(shownRows([{ ...choosing, text: 'Taskdesk is choosing the folder…' }, msg, { ...chose, text: 'Taskdesk chose the folder ~/x: y.' }]).map((e) => e.id), ['m', 'f']);
+  assert.deepEqual(shownRows([{ ...placing, text: 'Dreamshift is choosing where this task runs…' }, msg, placed]).map((e) => e.id), ['m', 'q']);
+  // The agent or the person quoting it is no status row: it stays.
+  assert.deepEqual(shownRows([{ ...choosing, kind: 'assistant' }, chose]).map((e) => e.id), ['c', 'f']);
+  // Every served list (web, desktop app, phones) leaves it out.
+  assert.deepEqual(withItems([choosing, msg, chose, answer]).map((e) => (e as { id: string }).id), ['m', 'f', 'a']);
+});

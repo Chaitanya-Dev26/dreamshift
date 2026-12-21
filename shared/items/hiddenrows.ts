@@ -11,6 +11,10 @@
 // 3. Redundant login-expired rows when the chat's login-expired banner already shows (`limitLogin`), and raw
 //    "Failed to authenticate…" assistant error echoes right before a login-expired notice or banner.
 // 4. Consecutive duplicate Dreamshift system/status notices (e.g. an automation or status row recorded twice in a row).
+// 5. "Dreamshift is choosing the folder…" / "…where this chat runs…" (server/routes/tasks.ts, a new chat) once a later
+//    row tells how that choice ended ("Dreamshift chose …", "Dreamshift made a new folder …", or the restart note):
+//    the step is over, and the finished turn folds that later row away, so the "is choosing…" row alone stayed on top
+//    as if it still ran. While nothing tells the end yet, it shows.
 // Chats from before the rename (#4736) say "Taskdesk" in these texts: the rules take both names.
 import { noteItem } from './noteitem.ts';
 
@@ -107,6 +111,28 @@ export function hiddenRow(ev: Ev, prev?: Ev | null, opts: HiddenRowOpts = {}, ne
   return near && movedFrom(prev) === from;
 }
 
+const OWN = '(?:Dreamshift|Taskdesk)';
+/** A new chat's choice in progress (server/routes/tasks.ts), with what ends it. "task" is the wording of older chats. */
+const CHOOSING: { now: RegExp; done: RegExp }[] = [
+  { now: new RegExp(`^${OWN} is choosing the folder…$`), done: new RegExp(`^${OWN} (?:chose the folder|made a new folder) `) },
+  { now: new RegExp(`^${OWN} is choosing where this (?:chat|task) runs…$`), done: new RegExp(`^${OWN} chose (?!the folder )`) },
+];
+/** The service stopped during the choice (runner.ts): the chat starts in the folder it has, the choice is over too. */
+const CHOICE_CUT = new RegExp(`^${OWN} restarted before this (?:chat|task) started`);
+const statusText = (ev: Ev): string | null => (ev.kind === 'status' && typeof ev.text === 'string' ? ev.text.trim() : null);
+
+/** Whether `list[i]` is an "is choosing…" row a later row of `list` already ends (rule 5). */
+export function choiceOver(list: readonly object[], i: number): boolean {
+  const text = statusText(list[i] as Ev);
+  const c = text ? CHOOSING.find((x) => x.now.test(text)) : undefined;
+  if (!c) return false;
+  for (let k = i + 1; k < list.length; k++) {
+    const t = statusText(list[k] as Ev);
+    if (t && (c.done.test(t) || CHOICE_CUT.test(t))) return true;
+  }
+  return false;
+}
+
 /** The list without the rows the chat leaves out (the same list when it has none). */
 export function shownRows<E extends object>(list: E[], opts: HiddenRowOpts = {}): E[] {
   let out: E[] | null = null;
@@ -116,7 +142,7 @@ export function shownRows<E extends object>(list: E[], opts: HiddenRowOpts = {})
     const prev = i > 0 ? (list[i - 1] as Ev) : null;
     const next = i + 1 < list.length ? (list[i + 1] as Ev) : null;
     // Compare against both immediate stored prev (for activity+move pairs) and lastShown (for chains of duplicate notes).
-    const hide = hiddenRow(ev, prev, opts, next) || (lastShown !== prev && hiddenRow(ev, lastShown, opts, next));
+    const hide = hiddenRow(ev, prev, opts, next) || (lastShown !== prev && hiddenRow(ev, lastShown, opts, next)) || choiceOver(list, i);
     if (hide) {
       out ??= list.slice(0, i);
     } else {
