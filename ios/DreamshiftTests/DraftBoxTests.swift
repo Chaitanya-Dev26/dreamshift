@@ -57,4 +57,24 @@ import XCTest
         try await Task.sleep(for: .milliseconds(700))
         XCTAssertEqual(Drafts.get(id), "Draft two", "an old box never overwrites a newer copy's draft")
     }
+
+    /// Text taken back or not sent comes in front of the box's text, once (web/imagerefs.test.ts, Android ListChatTest).
+    func testTextComesBackUnlessTheBoxHoldsItAsAParagraph() {
+        XCTAssertEqual(Drafts.merge("back", ""), "back")
+        XCTAssertEqual(Drafts.merge("back", "now"), "back\n\nnow")
+        XCTAssertEqual(Drafts.merge("  ", "now"), "now")
+        // Already in the box as a paragraph of its own (put back once, or still there): not twice.
+        XCTAssertEqual(Drafts.merge("back", "back\n\nnow"), "back\n\nnow")
+        XCTAssertEqual(Drafts.merge("back", "back"), "back")
+        // Only inside other text is no copy.
+        XCTAssertEqual(Drafts.merge("ok", "look at the logs"), "ok\n\nlook at the logs")
+        XCTAssertEqual(Drafts.merge("yes", "yesterday it worked"), "yes\n\nyesterday it worked")
+        XCTAssertEqual(Drafts.merge("go", "let's go now"), "go\n\nlet's go now")
+
+        Drafts.set(id, "look at the logs")
+        Drafts.restore(id, "ok")
+        XCTAssertEqual(Drafts.get(id), "ok\n\nlook at the logs")
+        Drafts.restore(id, "ok")
+        XCTAssertEqual(Drafts.get(id), "ok\n\nlook at the logs", "not twice")
+    }
 }

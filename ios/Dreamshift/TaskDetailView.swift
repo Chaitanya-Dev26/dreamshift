@@ -2659,7 +2659,7 @@ struct TaskChat: View {
             } else {
                 Haptics.error()
                 repliedCards.remove(done.id)
-                if body["note"] != nil { Drafts.restore(id, box); draft = draft.isEmpty ? box : draft.contains(box) ? draft : box + "\n\n" + draft }
+                if body["note"] != nil { Drafts.restore(id, box); draft = Drafts.merge(box, draft) }
             }
             await load()
         }
@@ -2688,7 +2688,7 @@ struct TaskChat: View {
             } else {
                 Haptics.error()
                 repliedCards.remove(done.id)
-                if body["note"] != nil { Drafts.restore(id, box); draft = draft.isEmpty ? box : draft.contains(box) ? draft : box + "\n\n" + draft }
+                if body["note"] != nil { Drafts.restore(id, box); draft = Drafts.merge(box, draft) }
             }
             await load()
         }
@@ -2960,7 +2960,7 @@ struct TaskChat: View {
                 repliedCards.subtract(answers)
                 // Not sent: the text goes back into the box, in front of what was typed since (also when this
                 // screen is gone: the saved draft gets it).
-                if fromBox { Drafts.restore(id, boxText); draft = draft.isEmpty ? boxText : draft.contains(boxText) ? draft : boxText + "\n\n" + draft }
+                if fromBox { Drafts.restore(id, boxText); draft = Drafts.merge(boxText, draft) }
                 // Its quote comes back above the box too, unless another one is there by now.
                 if let sentQuote, quote == nil { quote = sentQuote; QuoteDrafts.set(id, sentQuote) }
                 files.putBack(takenFiles)
@@ -4026,9 +4026,22 @@ enum Drafts {
     static func get(_ taskId: String) -> String { UserDefaults.standard.string(forKey: key(taskId)) ?? "" }
     /// Text that was not sent goes back into the saved draft, in front of what is there (the task's screen may be closed).
     static func restore(_ taskId: String, _ text: String) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines), now = get(taskId)
-        guard !t.isEmpty, !now.contains(t) else { return }
-        set(taskId, now.isEmpty ? text : text + "\n\n" + now)
+        let now = get(taskId), merged = merge(text, now)
+        if merged != now { set(taskId, merged) }
+    }
+    /// `back` in front of `now`, once: nothing changes when it is blank or already in the box as a paragraph of its own
+    /// (`holds`). Pure, tested.
+    static func merge(_ back: String, _ now: String) -> String {
+        if holds(now, back) { return now }
+        return now.isEmpty ? back : back + "\n\n" + now
+    }
+    /// Whether the box already holds `text` as a paragraph of its own: how a message comes back into it (`text`, a blank
+    /// line, what was typed since). Never a match inside other text: "ok" is not in "look at the logs", so a message
+    /// taken back or not sent is never dropped. The same rule as web/imagerefs.ts `holdsParagraph`. Pure, tested.
+    static func holds(_ box: String, _ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines), b = box.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return true }
+        return b == t || b.hasPrefix(t + "\n\n") || b.hasSuffix("\n\n" + t) || b.contains("\n\n" + t + "\n\n")
     }
     static func set(_ taskId: String, _ text: String) {
         if text.isEmpty { UserDefaults.standard.removeObject(forKey: key(taskId)) } else { UserDefaults.standard.set(text, forKey: key(taskId)) }
@@ -4300,8 +4313,7 @@ private extension TaskChat {
         if let message {
             let text = takeBack(message, eventId: "")
             Drafts.restore(taskId, text)
-            if draft.isEmpty { draft = text }
-            else if !draft.contains(text) { draft = text + "\n\n" + draft }
+            draft = Drafts.merge(text, draft)
             focused = true
         }
         Task { await load(); await store.refresh(full: false) }

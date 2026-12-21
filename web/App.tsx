@@ -28,7 +28,7 @@ import {
   type Task,
 } from "./api.ts";
 import { Chat, EXPLAIN, PICK_SEND, PICK_TOGGLE, type CardRef } from "./Chat.tsx";
-import { clip, keepMessage, takeBackSent } from "./imagerefs.ts";
+import { clip, holdsParagraph, keepMessage, takeBackSent } from "./imagerefs.ts";
 import { DROP_QUOTE, QUOTE_MSG, QUOTE_SELECTION } from "./quote.ts";
 import { changesFold, chatOf as storedChat, endSync, finishSync, hasChat, liveEvent, loadedChats, olderOf, setChat as storeChat, setOlder, startSync, updateChat } from "./eventstore.ts";
 import { chatLoadError, chatsToTrim, newerVersion, openChatToLoad, prependPage, reloadOnReconnect, trimChat } from "./chatload.ts";
@@ -4163,7 +4163,7 @@ export function App() {
     try {
       const k = `draft:${taskId}`;
       const now = localStorage.getItem(k)?.trim();
-      if (!now?.includes(t)) localStorage.setItem(k, now ? `${t}\n\n${now}` : t);
+      if (!holdsParagraph(now ?? "", t)) localStorage.setItem(k, now ? `${t}\n\n${now}` : t);
     } catch {
       // storage blocked
     }

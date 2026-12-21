@@ -127,6 +127,17 @@ export function keepMessage(taskId: string, raw: string) {
   }
 }
 
+/** Whether the reply box's text already holds `text` as a paragraph of its own: how a message comes back into the box
+ *  (`text`, a blank line, what was typed since), so it never goes in twice. Never a match inside other text: "ok" is
+ *  not in "look at the logs", "go" not in "let's go now", so a message taken back or not sent is never dropped. The
+ *  iPhone (`Drafts.holds` in TaskDetailView.swift) and Android (`Drafts.holds` in Drafts.kt) use the same rule. */
+export function holdsParagraph(box: string, text: string): boolean {
+  const t = text.trim();
+  const b = box.trim();
+  if (!t) return true;
+  return b === t || b.startsWith(`${t}\n\n`) || b.endsWith(`\n\n${t}`) || b.includes(`\n\n${t}\n\n`);
+}
+
 /** Takes a sent message back into the reply box (Undo / Z): puts its text in front of any stored draft, keeps its quote,
  *  and appends its files to `files:<task>` with image labels numbered after the images already kept. */
 export function takeBackSent(taskId: string, raw: string) {
@@ -137,7 +148,7 @@ export function takeBackSent(taskId: string, raw: string) {
     const text = body.replace(REF, (_, n: string) => imageRef(Number(n) + before));
     const k = `draft:${taskId}`;
     const now = localStorage.getItem(k)?.trim();
-    if (text && !now?.includes(text)) localStorage.setItem(k, now ? `${text}\n\n${now}` : text);
+    if (text && !holdsParagraph(now ?? '', text)) localStorage.setItem(k, now ? `${text}\n\n${now}` : text);
     if (quote) localStorage.setItem(`quote:${taskId}`, JSON.stringify({ ...quote, id: '' }));
     if (kept.length) localStorage.setItem(`files:${taskId}`, JSON.stringify([...prevFiles, ...kept]));
   } catch {

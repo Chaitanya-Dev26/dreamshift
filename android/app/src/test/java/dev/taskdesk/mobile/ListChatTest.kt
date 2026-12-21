@@ -114,8 +114,13 @@ class ListChatTest {
         assertEquals("back", Drafts.merge("back", ""))
         assertEquals("back\n\nnow", Drafts.merge("back", "now"))
         assertEquals("now", Drafts.merge("  ", "now"))
-        // Already in the box: not twice.
-        assertEquals("x back y", Drafts.merge("back", "x back y"))
+        // Already in the box as a paragraph of its own (put back once, or still there): not twice.
+        assertEquals("back\n\nnow", Drafts.merge("back", "back\n\nnow"))
+        assertEquals("back", Drafts.merge("back", "back"))
+        // Only inside other text is no copy: "ok" is not in "look at the logs", and "back" not in "x back y".
+        assertEquals("ok\n\nlook at the logs", Drafts.merge("ok", "look at the logs"))
+        assertEquals("back\n\nx back y", Drafts.merge("back", "x back y"))
+        assertEquals("go\n\nlet's go now", Drafts.merge("go", "let's go now"))
     }
 
     @Test fun outboxRestoreAndSettle() {

@@ -48,6 +48,31 @@ test('Undo of a sent message puts its text into the box and its files back as ti
   assert.deepEqual(JSON.parse(store.get('files:u')!).map((f: { upload: { path: string } }) => f.upload.path), ['/up/red.png']);
 });
 
+test('a message comes back into the box unless the box holds it as a paragraph of its own, never inside a word', () => {
+  // Put back once already (in front, a blank line, what was typed since) or still in the box: not twice.
+  assert.equal(R.holdsParagraph('ok', 'ok'), true);
+  assert.equal(R.holdsParagraph('ok\n\nlook at the logs', 'ok'), true);
+  assert.equal(R.holdsParagraph('first\n\nok', ' ok '), true);
+  assert.equal(R.holdsParagraph('a\n\nfix it\nnow\n\nb', 'fix it\nnow'), true);
+  assert.equal(R.holdsParagraph('anything', '  '), true);
+  // Text that only contains it (inside a word, a sentence or a longer line) is no copy.
+  assert.equal(R.holdsParagraph('look at the logs', 'ok'), false);
+  assert.equal(R.holdsParagraph('yesterday it worked', 'yes'), false);
+  assert.equal(R.holdsParagraph("let's go now", 'go'), false);
+  assert.equal(R.holdsParagraph('fix the login test and the signup one', 'fix the login test'), false);
+  assert.equal(R.holdsParagraph('', 'ok'), false);
+});
+
+test('Undo of "ok" while the box holds "look at the logs" puts "ok" back in front', () => {
+  const store = new Map<string, string>([['draft:u', 'look at the logs']]);
+  (globalThis as { localStorage?: unknown }).localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v) };
+  R.takeBackSent('u', 'ok');
+  assert.equal(store.get('draft:u'), 'ok\n\nlook at the logs');
+  // A second Undo of the same text does not add it twice.
+  R.takeBackSent('u', 'ok');
+  assert.equal(store.get('draft:u'), 'ok\n\nlook at the logs');
+});
+
 test('refParts splits text around labels', () => {
   assert.deepEqual(refParts('see [image #1] and [image #12].'), ['see ', { n: 1 }, ' and ', { n: 12 }, '.']);
   assert.deepEqual(refParts('plain'), ['plain']);

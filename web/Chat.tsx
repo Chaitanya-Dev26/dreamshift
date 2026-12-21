@@ -7,7 +7,7 @@ import { ChatGraph, useChatGraph } from "./BotGoal.tsx";
 import { botAlertOf, BotFace, followBotPointer, stopBotPointer } from "./BotFace.tsx";
 import { deferSend, keptKey, RefChips, useAttachments } from "./Attach.tsx";
 import { splitForRestore } from "./restore.ts";
-import { clip, dropRef, goneRefs, keepMessage, refParts, splitAttachments, stripRefs } from "./imagerefs.ts";
+import { clip, dropRef, goneRefs, holdsParagraph, keepMessage, refParts, splitAttachments, stripRefs } from "./imagerefs.ts";
 import { DictationState, HoldBar, useDictationBox, useHoldMark, useVoice, VoiceBar, VoiceError, VoiceHead, VoiceLive, VoiceMic, VOICE_CANCEL, VOICE_RETRY, isVoiceCancelKey, isVoiceRetryKey } from "./Voice.tsx";
 import { around, dictate, takeWorking, type Dictated } from "./voicetext.ts";
 import { cancelableVoice, retryableVoice, type Recording } from "./voice.ts";
@@ -1891,7 +1891,7 @@ export const Chat = memo(function Chat(props: {
         restoreMessageRef.current(d.text);
         return;
       }
-      setDraft((cur) => (cur.includes(d.text) ? cur : cur.trim() ? `${d.text}\n\n${cur}` : d.text));
+      setDraft((cur) => (holdsParagraph(cur, d.text) ? cur : cur.trim() ? `${d.text}\n\n${cur}` : d.text));
       openComposerRef.current(); // the box opens again, so the text is in view
     };
     window.addEventListener("taskdesk:draft", on);
