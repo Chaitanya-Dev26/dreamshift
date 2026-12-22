@@ -185,6 +185,18 @@ test("firstNameOf: German and Austrian academic titles are not the name", () => 
     ["Diplo Hans <d@example.com>", "Diplo"],
   ]) assert.equal(firstNameOf(who), first, who);
 });
+test("firstNameOf: a surname first in capitals is not the first name", () => {
+  for (const [who, first] of [
+    ['"WEBER Anna" <anna@example.com>', "Anna"],
+    ['"DE LA FONTAINE Jean" <jean@example.com>', "Jean"],
+    ['"YAMADA Taro" <taro@example.com>', "Taro"],
+    ['"Dr. MÜLLER Hans" <hans@example.com>', "Hans"],
+    // Initials, a name all in capitals and a surname in capitals after the first name stay as they were.
+    ['"AJ Smith" <aj@example.com>', "AJ"],
+    ['"JANE DOE" <jane@example.com>', "JANE"],
+    ['"Jean DUPONT" <jean@example.com>', "Jean"],
+  ]) assert.equal(firstNameOf(who), first, who);
+});
 test("snippet fields may use names inherited by ordinary JavaScript objects", () => {
   const result = fillSnippet({ body: "{constructor} for {name}", subject: "{constructor}" }, { name: "Ana" });
   assert.deepEqual(result, { body: "{constructor} for Ana", subject: "{constructor}", fields: ["constructor"] });

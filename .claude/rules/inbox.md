@@ -68,3 +68,5 @@ Gmail's HTML mail can reference an inline image by Content-ID even when the imag
 Gmail body selection skips attached message parts and their descendants, even when they appear before the outer message body. The attachment still appears in the file list when Gmail gives it a filename.
 
 Calendar (`web/inboxcalendar.ts`): when two accounts contain the same provider event and occurrence, the agenda prefers a copy the person has not declined. The row opens that copy in its own account. Test `web/inboxcalendar.test.ts`.
+
+{first_name} (`firstNameOf` in `web/snippets.ts`, also the first names of a message's head in `web/mailview.ts`) skips a surname written first in capitals, as French directories and romanised Japanese names write it ("DUPONT Jean", "DE LA FONTAINE Jean", "YAMADA Taro"), when one of those words has three capitals or more; initials ("AJ Smith") and a name all in capitals stay. Test in `web/snippets.test.ts`.

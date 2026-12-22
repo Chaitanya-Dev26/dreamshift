@@ -119,7 +119,13 @@ export function firstNameOf(who: string): string {
     .map(stripTitles)
     .join(",");
   if (name.includes(",")) name = name.split(",").slice(1).join(",").trim() || name.split(",")[0];
-  let first = name.split(/\s+/).find((w) => /\p{L}/u.test(w)) ?? "";
+  let words = name.split(/\s+/).filter((w) => /\p{L}/u.test(w));
+  // A surname first in capitals, as French directories and romanised Japanese names write it ("DUPONT Jean",
+  // "DE LA FONTAINE Jean", "YAMADA Taro"): the first name is the first word after them. Initials ("AJ Smith") stay.
+  const caps = (w: string) => !/\p{Ll}/u.test(w);
+  const lead = words.findIndex((w) => !caps(w));
+  if (lead > 0 && words.slice(0, lead).some((w) => /\p{Lu}{3,}/u.test(w))) words = words.slice(lead);
+  let first = words[0] ?? "";
   if (!first) {
     const local = (a?.email || who).split("@")[0] ?? "";
     // An address like "jane.doe" or "jane_doe" gives "Jane"; "info", "hello", "noreply" give nothing.
