@@ -58,6 +58,15 @@ test('a side chat of a side chat belongs to the main task', async () => {
   assert.equal(store.getTask((b.body as { newTaskId: string }).newTaskId)!.sideOf, main.id);
 });
 
+test('a side chat keeps the reasoning, Automatic mode and context window picked for its chat, as a fork', async () => {
+  const main = newTask();
+  store.updateTask(main.id, { traits: { effort: 'max' }, route: { pick: 'opus', mode: 'quality' }, contextWindow: 1_000_000 });
+  const r = await callApi(LOCAL_CTX, 'POST', `/api/tasks/${main.id}/side`, {});
+  const { traits, route, contextWindow } = store.getTask((r.body as { newTaskId: string }).newTaskId)!;
+  // The router picks for the side chat anew, in the chat's mode.
+  assert.deepEqual({ traits, route, contextWindow }, { traits: { effort: 'max' }, route: { pick: 'pending', mode: 'quality' }, contextWindow: 1_000_000 });
+});
+
 test('the agent tool opens a titled side chat in its own task', async () => {
   const main = newTask();
   const tool = dreamshiftTools(main.id, () => ({ ask: null, done: null }) as never).find((t) => t.name === 'open_side_chat')!;

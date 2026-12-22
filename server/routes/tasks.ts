@@ -142,13 +142,21 @@ async function remindTask(ctx: Ctx, task: Task, until: number, then: Task['remin
 }
 
 /** The provider and model for a task started from `task` (a split, a reminder, a side chat): the same as far as it
- *  still exists. A part of an automatic task is automatic too: the router picks for it. */
-async function sameModel(task: Task): Promise<{ want: string; routed: boolean; model: string } | { error: string }> {
+ *  still exists. A part of an automatic task is automatic too: the router picks for it. `keep`: what the person picked
+ *  for `task` goes on in it, as in a fork: the model's options and the context window on the same provider, and
+ *  Automatic's mode. */
+async function sameModel(task: Task): Promise<{ want: string; routed: boolean; model: string; keep: Pick<Task, 'traits' | 'contextWindow' | 'route'> } | { error: string }> {
   const want = listProviders().some((x) => x.id === (task.provider ?? 'claude')) ? (task.provider ?? 'claude') : defaultProvider(task.owner ?? currentPerson()).provider;
   const routed = !!task.route && subscriptionOf(getProvider(want), task.owner ?? currentPerson());
   const model = routed ? (getProvider(want).kind === 'claude' ? ROUTE_START : '') : await modelFor(getProvider(want), want === (task.provider ?? 'claude') ? task.model : undefined);
   if (model === null) return { error: `Pick a model for ${getProvider(want).name} first.` };
-  return { want, routed, model };
+  const same = want === (task.provider ?? 'claude');
+  const keep = {
+    ...(same && task.traits ? { traits: task.traits } : {}),
+    ...(same && task.contextWindow ? { contextWindow: task.contextWindow } : {}),
+    ...(routed && task.route?.mode ? { route: { pick: 'pending' as const, mode: task.route.mode } } : {}),
+  };
+  return { want, routed, model, keep };
 }
 
 /**
@@ -172,7 +180,7 @@ export async function openSideChat(ctx: Ctx, task: Task, p: { title?: string; br
   const next = createTask({ prompt: brief, cwd: main.cwd, provider: m.want, model: m.model, title, place: main.place, sideOf: main.id, ...(m.routed ? { route: { pick: 'pending' } as const } : {}), ...origin(ctx, main.owner) });
   // The agent hears what it is with its first message, also when the person writes that one.
   // It starts empty on screen, but its agent gets the main chat's conversation so far (as a task moved to a new session).
-  updateTask(next.id, { notes: [sideChatNote(main, transcript(main.id, HANDOVER_CHARS))] });
+  updateTask(next.id, { ...m.keep, notes: [sideChatNote(main, transcript(main.id, HANDOVER_CHARS))] });
   if (brief) {
     void sendAs(ctx, next.id, brief, 'continue');
     void summarize(next.id);
@@ -235,7 +243,7 @@ async function splitReminder(ctx: Ctx, task: Task, until: number, then: NonNulla
   }
   const next = createTask({ prompt, cwd: task.cwd, provider: want, model, title: title || clip(then.reply.split('\n')[0], 80), place: task.place, parentTaskId: task.id, ...(routed ? { route: { pick: 'pending' } as const } : {}), ...origin(ctx, task.owner) });
   // No turn now: it waits in Later, and when it is due its first message starts the session (fireReminders).
-  updateTask(next.id, { status: 'input', pending: null, remindAt: until, remindThen: { reply: prompt, ...(ctx.person ? { by: ctx.person } : {}) } });
+  updateTask(next.id, { ...m.keep, status: 'input', pending: null, remindAt: until, remindThen: { reply: prompt, ...(ctx.person ? { by: ctx.person } : {}) } });
   if (then.askId) patchEvent(task.id, then.askId, { answered: true });
   activity(next.id, 'remind', `Reminder set for ${remindLabel(until, tz)}, then the agent starts`, { by: byOf(ctx, task.id) });
   activity(task.id, 'split', `Reminder for ${remindLabel(until, tz)} split off`, { ref: refOf(next.id) });
@@ -965,6 +973,7 @@ async function answerProposal(ctx: Ctx, task: Task, card: AskEv, choice: string,
 (Split off from the Dreamshift chat “${task.title}” (${task.id}), which keeps the rest.)`;
   // Same folder, same person: the person's click started it.
   const next = createTask({ prompt, cwd: task.cwd, provider: want, model, title: p.title, place: task.place, parentTaskId: task.id, ...(routed ? { route: { pick: 'pending' } as const } : {}), ...origin(ctx, task.owner) });
+  if (Object.keys(m.keep).length) updateTask(next.id, m.keep);
   void sendAs(ctx, next.id, prompt, 'continue');
   void summarize(next.id);
   activity(task.id, 'split', 'Split off', { ref: refOf(next.id) });
