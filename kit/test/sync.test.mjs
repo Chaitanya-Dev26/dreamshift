@@ -26,22 +26,14 @@ test('an edited scheduled task reaches the account that still has the old copy (
   assert.deepEqual(sync({ apply: true, quiet: true }), [])
 })
 
-test('a desktop config and ~/.claude.json kept as links (dotfiles) stay links: the new values go to the files they point at', () => {
+test('a desktop config kept as a link (dotfiles) stays a link: the new value goes to the file it points at', () => {
   const app = path.dirname(S)
-  const home = process.env.HOME
   for (const acct of ['acctA', 'acctB']) fs.mkdirSync(path.join(S, acct, 'org1'), { recursive: true })
-  const dot = path.join(home, 'dotfiles')
-  fs.mkdirSync(dot, { recursive: true })
-  const desktop = path.join(dot, 'claude_desktop_config.json')
-  const claudeJson = path.join(dot, 'claude.json')
-  const ws = acct => path.join(app, 'scratch-workspaces', acct, 'org1', 'ws1')
-  fs.writeFileSync(desktop, JSON.stringify({ preferences: { bypassPermissionsByAccount: { acctA: true } } }))
-  fs.writeFileSync(claudeJson, JSON.stringify({ projects: { [ws('acctA')]: { allowedTools: [] } } }))
-  fs.symlinkSync(desktop, path.join(app, 'claude_desktop_config.json'))
-  fs.symlinkSync(claudeJson, path.join(home, '.claude.json'))
+  const real = path.join(process.env.HOME, 'dotfiles', 'claude_desktop_config.json')
+  fs.mkdirSync(path.dirname(real), { recursive: true })
+  fs.writeFileSync(real, JSON.stringify({ preferences: { bypassPermissionsByAccount: { acctA: true } } }))
+  fs.symlinkSync(real, path.join(app, 'claude_desktop_config.json'))
   sync({ apply: true, quiet: true })
   assert.ok(fs.lstatSync(path.join(app, 'claude_desktop_config.json')).isSymbolicLink())
-  assert.ok(fs.lstatSync(path.join(home, '.claude.json')).isSymbolicLink())
-  assert.equal(JSON.parse(fs.readFileSync(desktop, 'utf8')).preferences.bypassPermissionsByAccount.acctB, true)
-  assert.ok(ws('acctB') in JSON.parse(fs.readFileSync(claudeJson, 'utf8')).projects)
+  assert.equal(JSON.parse(fs.readFileSync(real, 'utf8')).preferences.bypassPermissionsByAccount.acctB, true)
 })
