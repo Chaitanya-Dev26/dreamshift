@@ -174,6 +174,7 @@ struct Markdown: View {
 
     private static func renderInline(_ s: String) -> AttributedString {
         var a = (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+        endBareLinks(&a)
         for run in a.runs {
             if run.link != nil { a[run.range].underlineStyle = .single }
             if let p = run.inlinePresentationIntent, p.contains(.code) {
@@ -190,6 +191,40 @@ struct Markdown: View {
         }
         return a
     }
+
+    /// Chinese and Japanese text has no space after its punctuation, so a bare link ends at it (`，。；！？、【】（）`, as in
+    /// the chat on the web, `chatLinkEnd` in web/panellinks.ts, and in `ChatLinks`): Apple's Markdown runs a bare link on to
+    /// the next space, and "请看 https://example.com/report，明天确认。" linked the rest of the sentence (#7189).
+    static func endBareLinks(_ a: inout AttributedString) {
+        for run in a.runs {
+            guard let link = run.link else { continue }
+            let text = String(a[run.range].characters)
+            // A bare link shows its own address; a [label](…) link stays as written.
+            guard text.contains(where: { cjkMarks.contains($0) }),
+                  link.absoluteString.removingPercentEncoding == text || link.absoluteString == encoded(text) else { continue }
+            a[run.range].link = nil
+            // Each address in it links up to its first mark, as the web links them one after the other.
+            var from = text.startIndex
+            while let scheme = text.range(of: "https?://", options: .regularExpression, range: from..<text.endIndex) {
+                let end = text[scheme.upperBound...].firstIndex(where: { cjkMarks.contains($0) }) ?? text.endIndex
+                var kept = String(text[scheme.lowerBound..<end])
+                // What the chat's Markdown leaves out at a link's end: . , ; : ! ? * _ ~ and a ")" without its "(".
+                while let last = kept.last, ".,;:!?*_~".contains(last) || (last == ")" && kept.filter({ $0 == "(" }).count < kept.filter({ $0 == ")" }).count) {
+                    kept.removeLast()
+                }
+                if kept.count > text.distance(from: scheme.lowerBound, to: scheme.upperBound), let url = URL(string: encoded(kept)) {
+                    let start = a.characters.index(run.range.lowerBound, offsetBy: text.distance(from: text.startIndex, to: scheme.lowerBound))
+                    a[start..<a.characters.index(start, offsetBy: kept.count)].link = url
+                }
+                from = end
+            }
+        }
+    }
+
+    private static let cjkMarks = "，。；！？、【】（）"
+    private static let visibleASCII = CharacterSet(charactersIn: "!"..."~")
+    /// Percent-encoded as Apple's Markdown writes a link's address ("报告" is %E6%8A%A5%E5%91%8A).
+    private static func encoded(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: visibleASCII) ?? s }
 }
 
 private struct BlocksView: View {

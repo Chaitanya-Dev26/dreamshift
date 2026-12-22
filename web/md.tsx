@@ -8,11 +8,14 @@ import { t as tr, useLang } from './i18n.ts';
 import { appPage } from './links.ts';
 import { FORBID_ATTR, FORBID_TAGS, keptClasses, keptInput } from './mdclean.ts';
 import { SHARE_HREF } from './netlinks.ts';
+import { chatLinkEnd } from './panellinks.ts';
 import { OPEN_FILE_EVENT, type OpenFileDetail } from './filetree.ts';
 import { chatPathOf } from './chatpath.ts';
 import { splitStreamed } from './streamsplit.ts';
 
 marked.setOptions({ gfm: true, breaks: true });
+// A bare link ends at Chinese and Japanese punctuation, as the chat's link lists end it (web/panellinks.ts).
+marked.use(chatLinkEnd);
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   // A link to a Dreamshift page (#/settings/…) stays in this window, like a card's link chip; every other one opens apart.
   // An SVG link too: its tagName is "a", lower case, and without a target it would replace the app's page.

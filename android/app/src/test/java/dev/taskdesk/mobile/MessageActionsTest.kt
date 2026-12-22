@@ -109,6 +109,16 @@ class MessageActionsTest {
         assertEquals(listOf("http://localhost:5173"), ChatLinks.extract(evs).map { it.url })
     }
 
+    /** Chinese and Japanese punctuation ends a link, as in the chat (web/panellinks.test.ts, #7189). */
+    @Test
+    fun chatLinksEndAtChineseAndJapanesePunctuation() {
+        val evs = listOf(ChatEvent(id = "a1", at = 1.0, kind = "assistant", text = "请看 https://example.com/report，明天确认。詳細は https://example.com/a。見て（https://example.com/b）ください"))
+        assertEquals(
+            listOf("https://example.com/report", "https://example.com/a", "https://example.com/b"),
+            ChatLinks.extract(evs).map { it.url },
+        )
+    }
+
     /** A bracket is part of a link only in pairs, as in the chat (web/panellinks.test.ts). */
     @Test
     fun chatLinksKeepPairedBrackets() {

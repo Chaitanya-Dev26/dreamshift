@@ -107,6 +107,21 @@ final class MessageActionsTests: XCTestCase {
         XCTAssertEqual(ChatLinks.extract(evs).map(\.url), ["http://localhost:5173"])
     }
 
+    /// Chinese and Japanese punctuation ends a link, as in the chat (web/panellinks.test.ts, #7189).
+    func testChatLinksEndAtChineseAndJapanesePunctuation() {
+        let evs = [ChatEvent(id: "a1", at: 1, kind: "assistant", text: "请看 https://example.com/report，明天确认。詳細は https://example.com/a。見て（https://example.com/b）ください")]
+        XCTAssertEqual(ChatLinks.extract(evs).map(\.url), ["https://example.com/report", "https://example.com/a", "https://example.com/b"])
+    }
+
+    /// The chat's own Markdown ends a bare link there too: the rest of the sentence stays text, and a [label](…) link stays.
+    func testChatMarkdownEndsABareLinkAtChineseAndJapanesePunctuation() {
+        let text = "请看 https://example.com/report，明天确认。詳細は https://example.com/a。見て（https://example.com/b）ください"
+        let a = Markdown.inline(text)
+        XCTAssertEqual(String(a.characters), text)
+        XCTAssertEqual(a.runs.compactMap(\.link).map(\.absoluteString), ["https://example.com/report", "https://example.com/a", "https://example.com/b"])
+        XCTAssertEqual(Markdown.inline("[见这里，好](https://example.com/x)").runs.compactMap(\.link).map(\.absoluteString), ["https://example.com/x"])
+    }
+
     /// A bracket is part of a link only in pairs, as in the chat (web/panellinks.test.ts).
     func testChatLinksKeepPairedBrackets() {
         let evs = [ChatEvent(id: "a1", at: 1, kind: "assistant", text: "See https://en.wikipedia.org/wiki/Mercury_(planet), [Venus](https://en.wikipedia.org/wiki/Venus_(planet)) and (https://example.com/docs).")]
