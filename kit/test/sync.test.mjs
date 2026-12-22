@@ -25,3 +25,23 @@ test('an edited scheduled task reaches the account that still has the old copy (
   assert.deepEqual(tasks('acctB'), [{ id: 't1', cron: '30 8 * * 1-5', enabled: false }, { id: 't2' }, { id: 't3' }])
   assert.deepEqual(sync({ apply: true, quiet: true }), [])
 })
+
+test('a desktop config and ~/.claude.json kept as links (dotfiles) stay links: the new values go to the files they point at', () => {
+  const app = path.dirname(S)
+  const home = process.env.HOME
+  for (const acct of ['acctA', 'acctB']) fs.mkdirSync(path.join(S, acct, 'org1'), { recursive: true })
+  const dot = path.join(home, 'dotfiles')
+  fs.mkdirSync(dot, { recursive: true })
+  const desktop = path.join(dot, 'claude_desktop_config.json')
+  const claudeJson = path.join(dot, 'claude.json')
+  const ws = acct => path.join(app, 'scratch-workspaces', acct, 'org1', 'ws1')
+  fs.writeFileSync(desktop, JSON.stringify({ preferences: { bypassPermissionsByAccount: { acctA: true } } }))
+  fs.writeFileSync(claudeJson, JSON.stringify({ projects: { [ws('acctA')]: { allowedTools: [] } } }))
+  fs.symlinkSync(desktop, path.join(app, 'claude_desktop_config.json'))
+  fs.symlinkSync(claudeJson, path.join(home, '.claude.json'))
+  sync({ apply: true, quiet: true })
+  assert.ok(fs.lstatSync(path.join(app, 'claude_desktop_config.json')).isSymbolicLink())
+  assert.ok(fs.lstatSync(path.join(home, '.claude.json')).isSymbolicLink())
+  assert.equal(JSON.parse(fs.readFileSync(desktop, 'utf8')).preferences.bypassPermissionsByAccount.acctB, true)
+  assert.ok(ws('acctB') in JSON.parse(fs.readFileSync(claudeJson, 'utf8')).projects)
+})
