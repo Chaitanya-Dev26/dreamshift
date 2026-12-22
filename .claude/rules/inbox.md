@@ -69,4 +69,6 @@ Gmail body selection skips attached message parts and their descendants, even wh
 
 Calendar (`web/inboxcalendar.ts`): when two accounts contain the same provider event and occurrence, the agenda prefers a copy the person has not declined. The row opens that copy in its own account. Test `web/inboxcalendar.test.ts`.
 
+A plain-text mail folds its tail after a sign-off (`trimText` and `SIGNOFF` in `web/mailview.ts`); a German one is also known in Swiss spelling, "ss" for "ß" ("Freundliche Grüsse", "Mit freundlichen Grüssen", "Gruss"), as the Email channel's `SIGNOFF` in `server/email.ts` reads it. Test in `web/mailview.test.ts`.
+
 {first_name} (`firstNameOf` in `web/snippets.ts`, also the first names of a message's head in `web/mailview.ts`) skips a surname written first in capitals, as French directories and romanised Japanese names write it ("DUPONT Jean", "DE LA FONTAINE Jean", "YAMADA Taro"), when one of those words has three capitals or more; initials ("AJ Smith") and a name all in capitals stay. Test in `web/snippets.test.ts`.
