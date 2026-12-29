@@ -187,6 +187,18 @@ test('a new message from someone else ends a Later', async () => {
   assert.equal(back.unread, true);
 });
 
+test('Archive and Back to Inbox by the person end a Later, their Undo and an agent do not', async () => {
+  const src = inbox.readInbox(null).sources[0];
+  const { id } = inbox.upsertThread(null, { source: src.id, ext: 'later2', messages: [{ id: 'l3', from: 'Ann', at: 1, text: 'Lunch on Friday?' }] });
+  const until = Date.now() + 3600_000;
+  const edit = async (body: Record<string, unknown>, ctx = LOCAL_CTX) => (await api('POST', `/api/inbox/threads/${id}`, body, ctx)).body.snoozeUntil;
+  assert.equal(await edit({ snoozeUntil: until }), until);
+  assert.equal(await edit({ state: 'done' }, agentCtx), until, 'sorted by an agent');
+  assert.equal(await edit({ state: 'needs', unread: false }), undefined, 'Back to Inbox');
+  assert.equal(await edit({ state: 'done', unread: true, snoozeUntil: until }), until, 'Undo');
+  assert.equal(await edit({ state: 'done', unread: false }), undefined, 'Archive');
+});
+
 test('a new message from someone else: no session of its own; the Inbox manager takes it in its next round, on the cheaper model', async () => {
   assert.deepEqual(await draftModel(null), { provider: 'claude', model: 'sonnet' });
   await api('POST', '/api/inbox/auto', { on: true });

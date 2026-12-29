@@ -518,6 +518,8 @@ export function register(router: Router) {
         }
         if (parts.length === 4 && method === 'POST') {
           const body = await readBody(req);
+          // The person's Archive or Back to Inbox ends a Later too; an Undo names the time it puts back.
+          if (by === 'person' && body.state !== undefined) body.snoozeUntil ??= null;
           const was = stateOf(findThread(person, id));
           const t = updateThread(person, id, body, by);
           // Mirror to Gmail/Slack in the background so Archive, Later and Read/Unread return at once.
