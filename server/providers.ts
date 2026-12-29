@@ -1667,6 +1667,7 @@ export async function providerModels(p: Provider, person?: string | null): Promi
   if (DEMO && p.kind === 'ollama' && !ids.length) ids.push('qwen3-coder:30b', 'gpt-oss:20b', 'llama3.2:3b');
   if (DEMO && p.kind === 'lmstudio' && !ids.length) ids.push('qwen3-coder-30b', 'gpt-oss-20b');
   let agyList: AgyCatalog | undefined;
+  let unread = false;
   try {
     if (p.kind === 'acp') {
       // What the credential's sessions reported (the status probe, every turn): the shared source's list when that
@@ -1705,6 +1706,7 @@ export async function providerModels(p: Provider, person?: string | null): Promi
     }
   } catch {
     // offline or not running: only the favourites
+    unread = true;
   }
   // Codex: its live list with each model's options (favourites first); only the favourites when it does not answer.
   let codexListed: CodexListed[] = [];
@@ -1745,9 +1747,9 @@ export async function providerModels(p: Provider, person?: string | null): Promi
     const named = p.kind === 'acp' && !id && resolved && ids.includes(resolved) ? `Default (${label})` : label; // i18n-ignore: a model's name
     return { provider: p.id, id, ...(id === defaultId && id ? { isDefault: true } : {}), label: named, ...(options?.length ? { options } : {}) };
   });
-  // A Codex list that did not answer is kept for 30 s only (MODELS_EMPTY_MS): with the usual 5 minutes, one slow start of
+  // A list that did not answer is kept for 30 s only (MODELS_EMPTY_MS): with the usual 5 minutes, one slow start of
   // Codex left every picker with only "Default model" for that long.
-  const emptyList = !DEMO && ((p.kind === 'codex' && !codexListed.length) || (p.kind === 'antigravity' && !models.length));
+  const emptyList = !DEMO && (unread || (p.kind === 'codex' && !codexListed.length) || (p.kind === 'antigravity' && !models.length));
   modelCache.set(cacheKey, { at: emptyList ? Date.now() - (MODELS_CACHE_MS - MODELS_EMPTY_MS) : Date.now(), models });
   return models;
 }
