@@ -20,7 +20,7 @@ import { Label } from "./components/ui/label.tsx";
 import { MacLogins, SITE_LOGINS_EVENT } from "./Mac.tsx";
 import { PW_APPS, PwAppLogo, type PwApp } from "./pwapps.tsx";
 import { isTyping, inOverlay, escUsed, ownEnter } from "./typing.ts";
-import { cardExp, cardProblem } from "./pwcard.ts";
+import { cardExp, cardProblem, withSaved } from "./pwcard.ts";
 import { computerLabel } from "./device.ts";
 import { needsSwitch } from "./bindswitch.ts";
 import { BIND_SWITCH_CLOSED, openBindSwitch } from "./BindSwitch.tsx";
@@ -823,8 +823,7 @@ function ItemEditor({ vault, item, all, onClose, flash }: { vault: Vault; item: 
       .passwordReveal(vault.slug, item.id)
       .then((r) => {
         setSecrets(r.secrets);
-        const c = r.secrets.card;
-        setV({ ...v, username: r.secrets.username ?? "", password: r.secrets.password ?? "", otp: r.secrets.otp ?? "", notes: r.secrets.notes ?? "", ...(c ? { number: c.number, name: c.name ?? "", exp: c.expMonth && c.expYear ? `${c.expMonth}/${c.expYear}` : "", cvc: c.cvc ?? "", zip: c.zip ?? "" } : {}) });
+        setV(withSaved(v, touched, r.secrets));
       })
       .catch((e) => setError((e as Error).message));
   const save = () => {
