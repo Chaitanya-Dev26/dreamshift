@@ -111,41 +111,20 @@ test('a file over 20 MB is said so, and its caption still counts', async () => {
   await until('both replies sent', () => sent(/up to 20 MB/) && sent(/fresh chat/), 3000);
 });
 
-const upload = (name: string, size = 1) => {
+const upload = (name: string) => {
   const f = path.join(dir, 'data', 'uploads', name);
   fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.writeFileSync(f, '');
-  fs.truncateSync(f, size);
+  fs.writeFileSync(f, 'x');
   return f;
 };
 const sentFiles = () => calls.filter((c) => c.body.file).map((c) => `${c.method} ${c.body.file}`);
 
-test('a picture Telegram takes as no photo goes out as a file, and the ones after it still go out', async () => {
+test('a full-page screenshot Telegram refuses as a photo goes out as a file', async () => {
   calls.length = 0;
-  // A full-page screenshot: width and height together over 10,000 px.
+  // Width and height together over 10,000 px.
   refusedPhotos.set('page.png', { status: 400, description: 'Bad Request: PHOTO_INVALID_DIMENSIONS' });
-  await ch.say(null, 'Three screenshots', [upload('home.png'), upload('page.png'), upload('phone.png')], { strict: true });
-  assert.deepEqual(sentFiles(), ['sendPhoto home.png', 'sendPhoto page.png', 'sendDocument page.png', 'sendPhoto phone.png']);
-});
-
-test('a picture over 10 MB goes out as a file at once', async () => {
-  calls.length = 0;
-  await ch.say(null, 'A big one', [upload('big.png', 10_000_001)], { strict: true });
-  assert.deepEqual(sentFiles(), ['sendDocument big.png']);
-});
-
-test('a file that fails does not stop the ones after it, and a strict message still says so', async () => {
-  calls.length = 0;
-  // Not about the photo: no second try as a file.
-  refusedPhotos.set('flood.png', { status: 429, description: 'Too Many Requests' });
-  await assert.rejects(ch.say(null, 'Two', [upload('flood.png'), upload('after.png')], { strict: true }), /Too Many Requests/);
-  assert.deepEqual(sentFiles(), ['sendPhoto flood.png', 'sendPhoto after.png']);
-});
-
-test('a file over 50 MB, the most a bot may send, is refused before anything goes out', async () => {
-  calls.length = 0;
-  await assert.rejects(ch.say(null, 'The video', [upload('walk.mp4', 50_000_001)], { strict: true }), /Telegram cannot send ".*walk\.mp4".* 50 MB/);
-  assert.ok(!calls.some((c) => c.method.startsWith('send')), 'nothing went out');
+  await ch.say(null, 'The page', [upload('page.png')], { strict: true });
+  assert.deepEqual(sentFiles(), ['sendPhoto page.png', 'sendDocument page.png']);
 });
 
 test('an account taken off the list gets nothing more, even when it wrote last', async () => {

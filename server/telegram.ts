@@ -10,7 +10,7 @@
 // Data per person: <data>/channels/telegram/<person>/config.json (allowlist, the chat id, the bot's name) and
 // secret.json (the bot token), 0600 in a 0700 folder. Routes: routes/channels.ts. Plain fetch, no library.
 import path from 'node:path';
-import { readMediaFor } from './routes/media.ts';
+import { MEDIA_MAX, readMediaFor } from './routes/media.ts';
 import { addChannelApi } from './routes/channels.ts';
 import { getPerson, isMultiplayer } from './people.ts';
 import { asideUrls, BOLD, BOLD_ITALIC, BOLD_UNDER, MD_IMAGE, ITALIC_STAR, ITALIC_UNDER, setAsideCode, MD_WEB_LINK, botTaken, claimCode, dropCodes, inOrder, inbound, overMaxFile, keyOf, linkCode, ownWords, personOfKey, registerChannel, saveFile, say, store, unbold, type Channel, type InMsg } from './channels.ts';
@@ -315,9 +315,8 @@ async function update(person: string | null, token: string, u: TgUpdate) {
 // ---------- the adapter ----------
 
 const IMAGE = new Set(['.png', '.jpg', '.jpeg', '.webp']);
-/** The Bot API's limits: a photo up to 10 MB, any other file up to 50 MB. */
+/** The Bot API takes a photo up to 10 MB. */
 const PHOTO_MAX = 10_000_000;
-const FILE_MAX = 50_000_000;
 
 /** One file to the chat: a picture as a photo, or as a file when Telegram takes it as no photo (over 10 MB, width and
  *  height together over 10,000 px, longer than 20 times its width: a full-page screenshot). */
@@ -345,7 +344,6 @@ export const telegramChannel: Channel = {
   linked: isLinked,
   format: toTelegram,
   maxLen: 3800,
-  mediaMax: FILE_MAX,
   buttons: true,
   // A bot gets files up to 20 MB from Telegram.
   maxFile: 20_000_000,
@@ -368,13 +366,10 @@ export const telegramChannel: Channel = {
         await call(sec.token, 'sendMessage', { ...body, text: part.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'), parse_mode: undefined });
       }
     }
-    // A file that fails never takes the ones after it with it; the first error is told once all were tried.
-    const failed: unknown[] = [];
     for (const f of msg.media) {
-      const data = readMediaFor(person, f, FILE_MAX);
-      if (data) await sendFile(sec.token, chat, path.basename(f), data).catch((e) => failed.push(e));
+      const data = readMediaFor(person, f, MEDIA_MAX);
+      if (data) await sendFile(sec.token, chat, path.basename(f), data);
     }
-    if (failed.length) throw failed[0];
   },
   typing(person) {
     const sec = files.secret(person);
