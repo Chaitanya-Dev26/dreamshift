@@ -8507,7 +8507,7 @@ export function App() {
       ),
     openSide: (id: string) => setSelected(id),
     newSide: () => void newSideChat(),
-    closeSide: (t: Task) => (t.id === task?.id ? void archive() : void mutate(t.id, patches.archive(), () => api.action(t.id, "archive")).catch((e) => flash((e as Error).message))),
+    closeSide: (t: Task) => (t.id === task?.id ? void archive() : archiveSideChat(t)),
     expandBot: (view?: BentoViewKind, param?: string) => {
       setBotInitialView(view ? { view, param, nonce: Date.now() } : null);
       setPanel(true);
