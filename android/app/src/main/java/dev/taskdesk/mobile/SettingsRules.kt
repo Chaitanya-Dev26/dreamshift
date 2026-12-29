@@ -129,8 +129,7 @@ object SettingsRules {
 
     fun tasksRunning(n: Int): String = when {
         n <= 0 -> tr("No chat running")
-        n == 1 -> tr("1 chat running")
-        else -> tr("{n} chats running", "n" to n)
+        else -> plural("1 chat running", "{n} chats running", n)
     }
 
     /** "checked 5 min ago"; null when the numbers were never read. */
@@ -203,10 +202,10 @@ object SettingsRules {
     /** A provider limited as a whole; `resetsAt`: when it is usable again (null: not known). */
     data class Limit(val resetsAt: Double?)
 
-    /** Provider-wide limit (runtime, or every group at 100 %); null: not limited. */
+    /** Provider-wide limit (runtime, or every group at 100 %, without a meter of one model); null: not limited. */
     fun limit(p: ProviderUsage, now: Double = System.currentTimeMillis().toDouble()): Limit? {
         p.limitedUntil?.takeIf { it > now }?.let { return Limit(it) }
-        val g = groups(p, now)
+        val g = groups(p.copy(usage = p.usage?.filterNot { it.oneModel }), now)
         if (g.isEmpty() || !g.all { it.limited }) return null
         val resets = g.mapNotNull { it.limitedUntil }.filter { it > now }
         return Limit(if (resets.size == g.size) resets.min() else null)

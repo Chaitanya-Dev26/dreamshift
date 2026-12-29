@@ -10,7 +10,7 @@ import { Button, Dot, Empty, IconButton, Select, Kbd } from "./ui.tsx";
 import { Omnibox } from "./Omnibox.tsx";
 import { HeadMenu } from "./HeadMenu.tsx";
 import { foldLevel, useWidth } from "./fold.ts";
-import { addressOrSearch, looksLikeUrl, matches, recordVisit, searchUrl, type HistEntry } from "./omnibox.ts";
+import { addressOrSearch, looksLikeUrl, matches, recordVisit, type HistEntry } from "./omnibox.ts";
 import { Button as UiButton } from "./components/ui/button.tsx";
 import { Textarea } from "./components/ui/textarea.tsx";
 import { isServerMode, linkTarget } from "./mode.ts";
@@ -26,7 +26,7 @@ import { attachShot, flashNote, shotName } from "./shot.ts";
 import { AreaSelect, type Rect } from "./AreaSelect.tsx";
 import { pickScript, type Picked } from "./picker.ts";
 import { quietInPage } from "./quiet.ts";
-import { isTyping } from "./typing.ts";
+import { isTyping, escUsed } from "./typing.ts";
 import { t, useT, useTN } from "./i18n.ts";
 import { localBrowserAddress, localBrowserFailure, restartAsk } from "./localbrowser.ts";
 import { claudeSignInPage, isArtifact } from "./artifacts.ts";
@@ -117,6 +117,7 @@ const sharePage = (url: string) => !inElectron && typeof location !== "undefined
  *  this computer like the page itself, and it is an origin of its own, so it frames safely. */
 const SHARE_LOCAL = /^http:\/\/[a-f0-9]{12,32}\.share\.localhost(:\d+)?(\/|$)/;
 const inFrame = (url: string) => isFilePreview(url) || sharePage(url) || (!inElectron && SHARE_LOCAL.test(url));
+// COMPAT-UNTIL 2027-07-06: desktop apps that refuse http(s) sites (no localBrowser/webPreview)
 /** The desktop app shows any http(s) site in a session of its own (electron/main.cjs WEB_PARTITION); an older app
  *  refuses them, so only one that says it can. */
 const webInApp = inElectron && typeof window !== "undefined" && (typeof (window as Window & { dreamshiftApp?: { localBrowser?: unknown; webPreview?: unknown } }).dreamshiftApp?.localBrowser === "function" || typeof (window as Window & { dreamshiftApp?: { webPreview?: unknown } }).dreamshiftApp?.webPreview === "function");
@@ -1097,9 +1098,10 @@ export function ArtifactPane({ preview: given, onClose, hidden, onFail, onLoadin
   const openAddress = (text: string) => {
     const want = text.trim();
     if (!want) return;
-    // Words (not an address or a file path): a Google search, as in a browser's address bar.
+    // Words (not an address or a file path): searched, as in a browser's address bar (a foreign scheme opens nothing).
     if (!looksLikeUrl(want) && (/\s/.test(want) || !/[./]/.test(want))) {
-      const q = searchUrl(want);
+      const q = addressOrSearch(want);
+      if (!q) return;
       if (framed) openExternal(q);
       else {
         try {
@@ -1127,7 +1129,7 @@ export function ArtifactPane({ preview: given, onClose, hidden, onFail, onLoadin
       return;
     }
     const url = addressOrSearch(want);
-    if (!/^https?:\/\//i.test(url)) return;
+    if (!url) return;
     try {
       void ref.current?.loadURL(url).catch(() => {});
     } catch {
@@ -1557,12 +1559,11 @@ function PickComment({ pick, view, onDone }: { pick: Picked; view: HTMLElement |
           aria-label={tr("Comment for the agent")}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               send();
             } else if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
+              escUsed(e);
               onDone(null);
             }
           }}

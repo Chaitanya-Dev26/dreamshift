@@ -106,6 +106,14 @@ export function reviews(exceptions, diff) {
   return Object.entries(exceptions).filter(([, e]) => e.watch?.some(word => lines.includes(word.toLowerCase()))).map(([id]) => id);
 }
 
+// A review holds the latest finding only (replaced, never appended to): the earlier ones are in git log.
+export const REVIEW_MAX = 400;
+/** The start of one finding: its date, maybe a topic, and a colon ("2026-12-27 (App.tsx audit cleanup): …",
+ * "2026-12-22: …"), at the start of the review or of a sentence. A date inside a sentence ("since 2026-12-20 (…)") is none. */
+const FINDING = /(?:^|[.;!?]\s+)\d{4}-\d{2}-\d{2}(?: \([^()]*\))?:/g;
+/** How many findings `review` holds. */
+export const findings = (review = '') => review.match(FINDING)?.length ?? 0;
+
 // Look at the previous watch list too. A PR cannot silence its own review by deleting a keyword.
 // A change of approval scope needs a new, item-specific decision. Technical rechecks keep the
 // existing decision and explain why it still applies. Removing an obsolete exception needs neither.
@@ -114,6 +122,10 @@ export function reviewChanges(previous, exceptions, diff, entries, base, trusted
   const errors = [];
   for (const [id, e] of Object.entries(exceptions)) {
     const old = previous[id];
+    if ((e.review?.length ?? 0) > REVIEW_MAX)
+      errors.push(id + ' review is longer than ' + REVIEW_MAX + ' characters. Replace it with the latest finding; git log keeps the earlier ones.');
+    if (findings(e.review) > 1)
+      errors.push(id + ' review holds more than one finding. Keep only the latest; git log keeps the earlier ones.');
     if (!e.decision?.trim() || !e.why?.trim()) errors.push(id + ' lacks an individual decision reference');
     if (!old || old.decision !== e.decision || old.why !== e.why || !isDeepStrictEqual(sorted(old.on), sorted(e.on))) {
       if (!trusted) errors.push(id + ' needs the maintainer to record this decision');
@@ -123,7 +135,7 @@ export function reviewChanges(previous, exceptions, diff, entries, base, trusted
     if (!isDeepStrictEqual(old.watch, e.watch) || old.reviewWhen !== e.reviewWhen ||
         !isDeepStrictEqual(entries.get(id), base.get(id))) due.add(id);
     if (due.has(id) && (!e.review?.trim() || e.review.trim() === old.review?.trim()))
-      errors.push(id + ' needs review. Remove the exception if obsolete, otherwise update its review with the finding.');
+      errors.push(id + ' needs review. Remove the exception if obsolete, otherwise replace its review with the new finding.');
   }
   return { errors, due: [...due].filter(id => exceptions[id]) };
 }

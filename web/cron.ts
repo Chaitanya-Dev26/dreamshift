@@ -1,6 +1,7 @@
 // A cron line in plain words for the schedule pill, the Details panel and the work list (see cronText), and when a
 // job runs next (nextRunText).
-import { t, uiLocale } from './i18n.ts';
+import { t, uiLocale, langLocale } from './i18n.ts';
+import { clockText, dayText, stampText } from './dayyear.ts';
 
 /** A cron line in plain words: "Every day at 8:00", "Every weekday at 9:00", "Every 20 min", "Monthly on the 1st at 9:00".
  *  `brief`: no minute offset for runs more often than daily ("Every hour", not "Hourly at :20"): only a day time shows its time.
@@ -18,7 +19,8 @@ export function cronText(cron: string, brief = false) {
       if (!(from <= to)) return null;
       for (let i = from; i <= to; i++) out.push(i);
     }
-    return out;
+    // In time order and each value once, as cron runs them: "0 13,8" is 8:00 and 13:00, "0 8,8" only 8:00.
+    return [...new Set(out)].sort((a, b) => a - b);
   };
   // A step starts over at the next hour, day or year. */45 gives gaps of 45 and 15 minutes.
   const step = (f: string, cycle: number) => {
@@ -30,7 +32,7 @@ export function cronText(cron: string, brief = false) {
   const dayName = (d: number, style: 'long' | 'short') => new Intl.DateTimeFormat(uiLocale(), { weekday: style, timeZone: 'UTC' }).format(new Date(Date.UTC(2024, 0, 7 + (d % 7))));
   // The ordinal is its own text, as in repeat.ts: German "1.", French "1er", Spanish "1", English "1st".
   const ordinal = (n: number) => t(n === 1 ? '{n}st##1' : `{n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th')}`, { n });
-  const monthDay = (m: number, d: number) => new Intl.DateTimeFormat(uiLocale(), { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(new Date(Date.UTC(2024, m - 1, d)));
+  const monthDay = (m: number, d: number) => dayText(Date.UTC(2024, m - 1, d), false, langLocale(), 'UTC');
   const wd = dow === '*' ? null : list(dow);
   if (dow !== '*' && !wd) return cron;
   const seven = wd ? [...new Set(wd.map((d) => d % 7))].sort((x, y) => x - y) : null;
@@ -40,8 +42,7 @@ export function cronText(cron: string, brief = false) {
   // Which days, as a lead ("Every weekday") and as a tail (", weekdays").
   const lead = !days ? t('Every day') : key === '1,2,3,4,5' ? t('Every weekday') : key === '0,6' ? t('Every weekend day') : days.length === 1 ? t('Every {day}', { day: dayName(days[0], 'long') }) : and(days.map((d) => dayName(d, 'short')));
   const tail = !days ? '' : key === '1,2,3,4,5' ? `, ${t('weekdays')}` : key === '0,6' ? `, ${t('weekends')}` : `, ${and(days.map((d) => dayName(d, 'short')))}`;
-  const minutes = list(mi);
-  const m = minutes && [...new Set(minutes)].sort((a, b) => a - b);
+  const m = list(mi);
   const everyMin = step(mi, 60);
   const dated = dom !== '*' || mon !== '*';
   if (dated) {
@@ -89,17 +90,15 @@ export function cronText(cron: string, brief = false) {
   return cron;
 }
 
-/** "now", "in 5 min", "at 14:30", "Tue 3 Feb 09:00": the next run of a scheduled job. Whole minutes left, as the
- *  Scheduled row's own "in 25 min" (App.tsx): 59 min 40 s is "in 59 min", never "in 60 min". */
+/** "now", "in 5 min", "at 14:30", "Tue 09:00", "3 Feb 09:00": the next run of a scheduled job. Whole minutes left, as
+ *  the Scheduled row's own "in 25 min" (App.tsx): 59 min 40 s is "in 59 min", never "in 60 min". Past today the stamp
+ *  the phones show for a Bot's next run (dayyear.ts stampText): a weekday within six days, else the day, another
+ *  year's with its year. */
 export function nextRunText(at: number, now = Date.now()) {
   const left = at - now;
   if (left <= 60_000) return t('now');
   if (left < 3600_000) return t('in {n} min', { n: Math.floor(left / 60_000) });
-  const d = new Date(at);
-  const time = d.toLocaleTimeString(uiLocale() ?? [], { hour: '2-digit', minute: '2-digit', hour12: false });
   // The time alone only for today's run: at 23:00, tomorrow's 09:00 would read as today's (already past).
-  if (d.toDateString() === new Date(now).toDateString()) return t('at {time}', { time });
-  // A run in another year names it: a yearly job's next run reads "Fri, 17 Dec 2027", never "Fri, 17 Dec" (a past day).
-  const year = d.getFullYear() !== new Date(now).getFullYear() ? { year: 'numeric' as const } : {};
-  return `${d.toLocaleDateString(uiLocale() ?? [], { weekday: 'short', day: 'numeric', month: 'short', ...year })} ${time}`;
+  if (new Date(at).toDateString() === new Date(now).toDateString()) return t('at {time}', { time: clockText(at) });
+  return stampText(at, now, langLocale());
 }

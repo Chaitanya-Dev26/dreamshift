@@ -119,6 +119,7 @@ struct MacView: View {
     private var computerSection: some View {
         Section {
             if let m = mac {
+                // COMPAT-UNTIL 2027-07-12: older servers that send only paired (no macs list)
                 // One row per paired computer (web/Mac.tsx); an older server sends only `paired` (one line).
                 let computers = m.macs ?? []
                 if computers.isEmpty {
@@ -200,6 +201,7 @@ struct MacView: View {
     /// display here, never about a grant).
     private func pairedHere(_ g: VaultMac) -> Bool { g.paired && g.phone != nil && g.phone == myKey }
 
+    /// COMPAT-UNTIL 2027-07-12: older servers without the computer's platform (a Mac)
     /// The guard's computer's platform (/api/vault's `mac`, else /api/mac `macs`; older servers: a Mac).
     private var platform: String {
         if let p = guardState?.platform { return p }
@@ -675,7 +677,7 @@ struct MacView: View {
         defer { busy = nil }
         do {
             let r = try await api.macClosing()
-            note = (true, r.moving == 0 ? tr("No chat runs on your computer: close it whenever you like.") : r.working > 0 ? (r.moving == 1 ? tr("Moving 1 chat to the server: the working one finishes its step, pushes and goes on there (up to a minute).") : tr("Moving {n} chats to the server: working ones finish their step, push and go on there (up to a minute).", ["n": r.moving])) : (r.moving == 1 ? tr("Moving 1 chat to the server.") : tr("Moving {n} chats to the server.", ["n": r.moving])))
+            note = (true, r.moving == 0 ? tr("No chat runs on your computer: close it whenever you like.") : r.working > 0 ? (plural("Moving 1 chat to the server: the working one finishes its step, pushes and goes on there (up to a minute).", "Moving {n} chats to the server: working ones finish their step, push and go on there (up to a minute).", r.moving)) : (plural("Moving 1 chat to the server.", "Moving {n} chats to the server.", r.moving)))
         } catch {
             note = (false, error.localizedDescription)
         }

@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master, 'release/*']
+    # queue-batch/*: several queued PRs merged on top of master by the merge queue bot, tested once for all of them
+    # (scripts/merge-queue/README.md, "Batches"). Only people who may push here can make such a branch.
+    branches: [master, 'release/*', 'queue-batch/**']
   pull_request:
   # GitHub's merge queue runs the core checks on the combined state (trunk + the PRs ahead + this PR) before it merges.
   merge_group:
@@ -30,15 +32,27 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read # the CI runs of the queue's batches (scripts/merge-queue/batch-covers.sh)
     outputs:
       core: ${{ steps.files.outputs.core }}
+      base: ${{ steps.files.outputs.base }}
+      inside: ${{ steps.files.outputs.inside }}
       mac_cua: ${{ steps.files.outputs.mac_cua }}
       native: ${{ steps.files.outputs.native }}
       win_import: ${{ steps.files.outputs.win_import }}
       chat_e2e: ${{ steps.files.outputs.chat_e2e }}
+      server_install: ${{ steps.files.outputs.server_install }}
       check_shards: ${{ steps.files.outputs.check_shards }}
       server_shards: ${{ steps.files.outputs.server_shards }}
+      android: ${{ steps.files.outputs.android }}
+      ios: ${{ steps.files.outputs.ios }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'merge_group'
+        with:
+          # master's own script: a PR must not decide with its own version that its tests are skipped.
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts/merge-queue
       - id: files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -55,6 +69,12 @@ jobs:
           WIN_IMPORT: '^(server/ps/|server/computerimport|server/winfile|kit/lib/(wincomputer|memstore|memory-io)\.|electron/computeragent\.cjs$|\.github/workflows/ci\.yml$)'
           # Web-UI chat e2e (scripts/chat-e2e.mjs): web, server, shared contracts or the chat test scripts.
           CHAT_E2E: '^(web/|server/|shared/|scripts/(chat-|headless)|package\.json$|pnpm-lock\.yaml$|\.nvmrc$|\.github/workflows/ci\.yml$)'
+          # A server's install and update (the units, the installer, the updater, how the service and gateways take their
+          # ports): a pull request touching them is installed on a fresh VM over its base and must answer after the update.
+          SERVER_INSTALL: '^(deploy/|scripts/(install-server|update-server|update-channel|person-gateway|smoke-server-upgrade)\.|scripts/server/|server/index\.ts$|kit/lib/(gateway|loopowner)\.mjs$|\.github/actions/server-upgrade/|\.github/workflows/ci\.yml$)'
+          # The phone apps' unit tests: the app, and what it shares with the server (every *.cases.json, the chat item
+          # contract, the phone listener and its task list). android.yml and ios.yml build the whole app after the merge.
+          PHONE_SHARED: '(^|/)[^/]*\.cases\.json$|^shared/contracts/|^server/(mobile|tasklist)\.ts$|^\.github/workflows/ci\.yml$'
         run: |
           # A merge-queue fast-forward onto master already passed `CI passed` on this exact commit SHA in merge_group:
           # skip the redundant third run of the core jobs while still letting post-merge macOS jobs (`native`, `mac-cua`)
@@ -67,7 +87,19 @@ jobs:
               core=false
             fi
           fi
+          # A merge_group whose files are exactly a state inside a batch the queue bot already tested green: the core jobs
+          # ran on them once. Anything else (a PR alone, a batch that master overtook) runs in full.
+          if [ "$EVENT" = merge_group ] && covered="$(scripts/merge-queue/batch-covers.sh "$AFTER")"; then
+            core=false
+            echo "$covered"
+            case "$covered" in *"inside the batch"*) echo "inside=true" >> "$GITHUB_OUTPUT" ;; esac
+          fi
           echo "core=$core" >> "$GITHUB_OUTPUT"
+          # A batch's branch is new, so the push has no commit before it: it is compared with the master it was built on.
+          case "$GITHUB_REF" in
+            refs/heads/queue-batch/*) BEFORE="$(gh api "repos/$GITHUB_REPOSITORY/compare/master...$AFTER" --jq .merge_base_commit.sha)" ;;
+          esac
+          echo "base=$BEFORE" >> "$GITHUB_OUTPUT"
           if [ "${{ vars.RUNNERS }}" = github ]; then
             # GitHub's free public pool caps concurrent jobs at 20 across the organization while merge_group builds up to
             # 4 entries in parallel alongside PRs: 2+2 test shards (5 parallel core VMs per merge_group instead of 9) fit
@@ -84,6 +116,9 @@ jobs:
             echo "native=true" >> "$GITHUB_OUTPUT"
             echo "win_import=true" >> "$GITHUB_OUTPUT"
             echo "chat_e2e=true" >> "$GITHUB_OUTPUT"
+            echo "server_install=true" >> "$GITHUB_OUTPUT"
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            echo "ios=true" >> "$GITHUB_OUTPUT"
             echo "check_shards=$FULL_CHECK" >> "$GITHUB_OUTPUT"
             echo "server_shards=$FULL_SERVER" >> "$GITHUB_OUTPUT"
             exit 0
@@ -111,6 +146,18 @@ jobs:
           else
             echo "chat_e2e=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ "$file_count" -ge 300 ] || printf '%s\n' "$files" | grep -qE "$SERVER_INSTALL"; then
+            echo "server_install=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "server_install=false" >> "$GITHUB_OUTPUT"
+          fi
+          for app in android ios; do
+            if [ "$file_count" -ge 300 ] || printf '%s\n' "$files" | grep -qE "^$app/|$PHONE_SHARED"; then
+              echo "$app=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$app=false" >> "$GITHUB_OUTPUT"
+            fi
+          done
           # Full-suite runs (merge_group, push, or PRs touching global files / >=300 files) shard across runners;
           # normal targeted PRs stay on 1 runner each so concurrent PRs never saturate the 20-runner free pool.
           if [ "$EVENT" != pull_request ] || [ "$file_count" -ge 300 ] || printf '%s\n' "$files" | grep -qE "$GLOBAL_FILES"; then
@@ -124,7 +171,7 @@ jobs:
   lint-build:
     name: Checks, build, server smoke
     needs: changes
-    if: github.event_name != 'push' || needs.changes.outputs.core == 'true'
+    if: needs.changes.outputs.core == 'true'
     runs-on: ${{ vars.RUNNERS != 'github' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'depot-ubuntu-24.04' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     env:
@@ -149,14 +196,25 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Fetch base commit
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          BASE: ${{ needs.changes.outputs.base }}
         run: |
           if [ "$BASE" = 0000000000000000000000000000000000000000 ]; then BASE=""; fi
           if [ -n "$BASE" ]; then git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE" || true; fi
+      - name: No unnamed undo of a recent merge
+        # A squash onto a trunk that moved on (git reset --soft origin/master after a fetch) quietly undoes what landed in
+        # between, as #8306 undid #8232. A pull request that undoes a recent trunk commit must name it (scripts/silent-revert.mjs).
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TEXT: ${{ github.event.pull_request.title }} ${{ github.event.pull_request.body }}
+        run: |
+          git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null || git fetch --no-tags origin "$HEAD_SHA"
+          node scripts/silent-revert.mjs --base "$BASE" --head "$HEAD_SHA"
       - run: pnpm licenses:check
       - name: Check platform parity and review exceptions
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          BASE: ${{ needs.changes.outputs.base }}
           # Only the maintainer who records individual decisions can add or widen an exception.
           PARITY_MAINTAINER: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.id == 10620257 }}
         run: |
@@ -164,12 +222,18 @@ jobs:
           node scripts/parity.mjs "$BASE"
       - name: Design check
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          BASE: ${{ needs.changes.outputs.base }}
         run: |
           if [ "$BASE" = 0000000000000000000000000000000000000000 ]; then BASE=""; fi
           node scripts/tokens.mjs --check
           node scripts/design-lint.mjs ${BASE:+--base "$BASE"}
       - run: pnpm typecheck
+      - name: Compat paths within their end date
+        # The compat markers (scripts/compat-until.mjs): this step fails once a date has passed; `pnpm typecheck` only
+        # warns, so a passed date shows here by name and never as a type error. On release/* "today" is the day the
+        # branch left master: on a push the pushed branch, in a pull request the branch it goes into (GITHUB_BASE_REF),
+        # so a hotfix pull request into release/X.Y is measured like the branch (needs fetch-depth 0 above).
+        run: node scripts/compat-until.mjs
       - name: Shell scripts
         # Every tracked *.sh, plus the shell scripts without the extension (a sh/bash shebang: deploy/taskdesk-as,
         # .githooks/pre-commit, …), so a new script is checked without editing this list. android/gradlew is generated.
@@ -212,7 +276,7 @@ jobs:
   check:
     name: Tests (${{ matrix.shard }})
     needs: changes
-    if: github.event_name != 'push' || needs.changes.outputs.core == 'true'
+    if: needs.changes.outputs.core == 'true'
     strategy:
       matrix:
         shard: ${{ fromJson(needs.changes.outputs.check_shards) }}
@@ -251,7 +315,9 @@ jobs:
   server:
     name: Server mode (${{ matrix.shard }})
     needs: changes
-    if: github.event_name != 'push' || needs.changes.outputs.core == 'true'
+    # Not on a fork's pull request: the merge queue runs all of it on the combined state before anything lands, and of
+    # 1,698 fork runs in a week only 11 failed here or in the chat e2e while the default tests passed.
+    if: needs.changes.outputs.core == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       matrix:
         shard: ${{ fromJson(needs.changes.outputs.server_shards) }}
@@ -294,7 +360,7 @@ jobs:
     name: Swift helpers (macOS)
     needs: changes
     # Only on master, after the merge, like the desktop jobs: macOS runners are few and PRs wait only for the core.
-    if: github.event_name == 'push' && needs.changes.outputs.native == 'true'
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/queue-batch/') && needs.changes.outputs.native == 'true'
     # macOS/long jobs on master: at most one running and one waiting (the newest commit) per job. A started run always
     # finishes; a waiting run of an older commit drops out, since the newer run checks its code too. macOS runners are
     # 5 at a time for the whole organization.
@@ -321,7 +387,7 @@ jobs:
   mac-cua:
     name: Desktop app (Mac) Cua Driver
     needs: changes
-    if: github.event_name == 'push' && needs.changes.outputs.mac_cua == 'true'
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/queue-batch/') && needs.changes.outputs.mac_cua == 'true'
     # macOS/long jobs on master: at most one running and one waiting (the newest commit) per job. A started run always
     # finishes; a waiting run of an older commit drops out, since the newer run checks its code too. macOS runners are
     # 5 at a time for the whole organization.
@@ -354,7 +420,7 @@ jobs:
     # Only when those files change; GitHub's own Windows runner (free for a public repository).
     name: Import from a Windows PC
     needs: changes
-    if: needs.changes.outputs.win_import == 'true' && (github.event_name != 'push' || needs.changes.outputs.core == 'true')
+    if: needs.changes.outputs.win_import == 'true' && needs.changes.outputs.core == 'true'
     runs-on: windows-2025
     timeout-minutes: 15
     permissions:
@@ -370,7 +436,8 @@ jobs:
   chat-e2e:
     name: Chat Web UI e2e
     needs: changes
-    if: (github.event_name != 'push' || needs.changes.outputs.core == 'true') && needs.changes.outputs.chat_e2e == 'true'
+    # Not on a fork's pull request, as Server mode above.
+    if: needs.changes.outputs.core == 'true' && needs.changes.outputs.chat_e2e == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # Depot's and GitHub's ubuntu-24.04 images ship google-chrome preinstalled (scripts/headless.mjs); a fork's PR stays on
     # GitHub's runner, Depot takes no fork jobs (#2033).
     runs-on: ${{ vars.RUNNERS != 'github' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'depot-ubuntu-24.04' || 'ubuntu-24.04' }}
@@ -401,18 +468,160 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # A mark on commits that are a state between two PRs of a batch: only the state with the whole batch was tested, so no
+  # release is made of such a commit (scripts/release-gh.mjs, ciOf).
+  inside:
+    name: Tested only with the PRs behind it
+    needs: changes
+    if: needs.changes.outputs.inside == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "Tested only together with the PRs behind it in its batch."
+
+  android-unit:
+    # The Android app's unit tests (gradle testDebugUnitTest: the shared cases, the chat page and its requests) on a
+    # pull request and in the merge queue (a queue batch, or a merge_group no batch covered), when the app or what it
+    # shares with the server changes. No APK, no emulator: android.yml builds the app and takes its screenshots after the
+    # merge. Skipped when nothing of it changed, which `CI passed` counts as passed.
+    name: Android unit tests
+    needs: changes
+    if: needs.changes.outputs.core == 'true' && needs.changes.outputs.android == 'true'
+    runs-on: ${{ vars.RUNNERS != 'github' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'depot-ubuntu-24.04' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      # Checks gradle-wrapper.jar against Gradle's published checksums; reads the Gradle cache android.yml writes on master.
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - name: 1Password SDK (website logins)
+        run: ../scripts/onepassword-sdk-android.sh
+      - name: Dreamshift network from the cache
+        # The .aar android.yml saves on master; a miss builds it (scripts/mesh-android.sh checks its stamp).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: android/app/build/mesh
+          key: mesh-android-${{ runner.os }}-${{ hashFiles('mesh/**/*.go', 'mesh/go.mod', 'mesh/go.sum', 'scripts/mesh-go.sh', 'scripts/mesh-android.sh') }}
+      - name: Dreamshift network (gomobile .aar)
+        run: ../scripts/mesh-android.sh
+      - name: Robolectric's Android jars from the cache
+        # The android-all jars Robolectric fetches from Maven Central at test time (not through Gradle); android.yml
+        # saves them on master. Without them a throttled Maven Central (429) failed most tests of a run.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('android/gradle/libs.versions.toml') }}
+          restore-keys: robolectric-${{ runner.os }}-
+      - name: Unit tests
+        run: ./gradlew --no-daemon testDebugUnitTest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        continue-on-error: true
+        with:
+          name: android-unit-tests
+          path: android/app/build/reports/tests/
+          retention-days: 7
+
+  ios-unit:
+    # The iPhone app's unit tests (DreamshiftTests: the shared cases, the chat page and its requests) on a pull request,
+    # when the app or what it shares with the server changes: one simulator, no UI tests, no screenshots. Always on
+    # GitHub's own macOS runner, never a team Mac (their job guard takes only master). Not in the merge queue (macOS
+    # runners are few, and ios.yml tests master after the merge). Skipped when nothing of it changed.
+    name: iPhone unit tests
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.ios == 'true'
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # For scripts/ios-test-failures.mjs only (no pnpm install).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+      - run: command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Boot the simulator while the app builds
+        run: |
+          DEV="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone 16") or x["name"].startswith("iPhone 17")))')"
+          echo "DEV=$DEV" >> "$GITHUB_ENV"
+          xcrun simctl boot "$DEV" || true
+      - name: Dreamshift network from the cache
+        # The framework ios.yml saves on master; a miss builds it (about 10 min, scripts/mesh-ios.sh checks its stamp).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ios/DreamshiftNet.xcframework
+          key: mesh-ios-${{ runner.os }}-${{ hashFiles('mesh/**/*.go', 'mesh/go.mod', 'mesh/go.sum', 'scripts/mesh-go.sh', 'scripts/mesh-ios.sh') }}
+      - name: Dreamshift network and 1Password SDK
+        working-directory: ios
+        run: |
+          "$(git rev-parse --show-toplevel)/scripts/onepassword-sdk-ios.sh"
+          "$(git rev-parse --show-toplevel)/scripts/mesh-ios.sh"
+      - name: Build and run the unit tests
+        working-directory: ios
+        run: |
+          TASKDESK_TEAM="" TASKDESK_ENTITLEMENTS="" TASKDESK_BUNDLE_ID=dev.taskdesk.mobile xcodegen generate --quiet
+          # -quiet prints only the failing tests' names: their messages come from the result bundle, into the log and
+          # the run's summary (scripts/ios-test-failures.mjs).
+          set +e
+          xcodebuild test -project Dreamshift.xcodeproj -scheme Dreamshift -configuration Debug -destination "id=$DEV" -derivedDataPath build \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= -only-testing:DreamshiftTests -testLanguage en -testRegion US \
+            -resultBundlePath "$RUNNER_TEMP/unit-tests.xcresult" -quiet
+          code=$?
+          set -e
+          [ "$code" = 0 ] || node ../scripts/ios-test-failures.mjs "$RUNNER_TEMP/unit-tests.xcresult" "iPhone unit tests"
+          exit "$code"
+
+  server-upgrade:
+    name: Server answers after an update
+    # A pull request that touches a server's install or update: its base is installed on a fresh VM (systemd, real units),
+    # then updated to the pull request by the real updater, and the service must answer on its port again. #8306 passed
+    # every other check while it left servers unable to take their port.
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.server_install == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Deploy checkout with the base and the pull request
+        id: refs
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          sudo git clone --quiet --no-checkout "https://github.com/${{ github.repository }}.git" /opt/taskdesk-deploy
+          sudo git -C /opt/taskdesk-deploy fetch --quiet origin "refs/pull/$PR/merge:refs/remotes/pull/merge"
+          echo "candidate=$(sudo git -C /opt/taskdesk-deploy rev-parse refs/remotes/pull/merge)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/server-upgrade
+        with:
+          baseline: ${{ github.event.pull_request.base.sha }}
+          candidate: ${{ steps.refs.outputs.candidate }}
+
   # The one required check of this file: it passes when every blocking job above passed (or was skipped on purpose).
   # Post-merge macOS jobs (`native`, `mac-cua`) run on master only and stay out of `needs` so macOS runner queues never
   # hold or turn `CI passed` red. The private data scan has its own workflow (private-scan.yml).
   passed:
     name: CI passed
     if: always()
-    needs: [changes, lint-build, check, server, win-import, chat-e2e]
+    needs: [changes, lint-build, check, server, win-import, chat-e2e, server-upgrade, android-unit, ios-unit]
     runs-on: ${{ vars.RUNNERS != 'github' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'depot-ubuntu-24.04' || 'ubuntu-24.04' }}
     timeout-minutes: 2
     steps:
       - env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          IOS_UNIT: ${{ needs.ios-unit.result }}
         run: |
           echo "$RESULTS"
+          # GitHub cancels a macOS job that no runner took (its capacity, "not acquired by Runner"): the iPhone unit tests
+          # then do not hold the pull request, their failure does. Every other cancelled job still counts.
+          if [ "$IOS_UNIT" = cancelled ]; then
+            echo "::warning::iPhone unit tests got no macOS runner and were not counted; run them again when the runners are free."
+            RESULTS="${RESULTS/cancelled/skipped}"
+          fi
           case " $RESULTS " in *" failure "*|*" cancelled "*) echo "A job of CI failed or was cancelled." >&2; exit 1;; esac

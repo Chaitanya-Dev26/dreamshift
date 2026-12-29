@@ -28,6 +28,7 @@ import { defaultProvider, looksReady } from './modelready.ts';
 import { getProvider, tierModelsFor, type Provider } from './providers.ts';
 import { tierModels } from './fallback.ts';
 import { extract } from '../kit/retro/extract.mjs';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 export const RETRO_CRON = '30 3 * * *';
 const FILE = path.join(DATA_DIR, 'retro.json');
@@ -49,25 +50,25 @@ function load(): Record<string, Entry> {
     return v as Record<string, Entry>;
   } catch (e) {
     // Only a missing file starts empty; a file that does not read is kept aside, not saved over.
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(FILE, e);
+    setAside(FILE, e);
     return {};
   }
 }
-/** Through a temp file and a rename, so a stop in the middle of a save leaves the old file, not a cut-off one. */
+/** Written whole, so a stop in the middle of a save leaves the old file, not a cut-off one. */
 function save(s: Record<string, Entry>) {
-  const tmp = `${FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
-  fs.renameSync(tmp, FILE);
+  writeFileAtomic(FILE, JSON.stringify(s, null, 2));
 }
 
 /** A task's retro job: a workflow job that runs the nightly retro. */
 export const isRetroJob = (prompt: string) => prompt.includes('kit/retro/NIGHTLY.md');
 const hasRetroJob = (t: Task | undefined) => !!t && !!t.workflow?.jobs?.some((j) => isRetroJob(j.prompt));
 
+/** No nightly care on this install: turned off for everyone, or a computer linked to a server (the server runs it there). */
+export const nightlyOffHere = () => process.env.TASKDESK_RETRO === 'off' || (!isServer() && !!linkedServer());
+
 /** Makes sure every person has their nightly retro task (once; never again after they turned it off). */
 export function ensureRetro(): string[] {
-  // A computer linked to a server: the server runs the person's nightly care.
-  if (process.env.TASKDESK_RETRO === 'off' || (!isServer() && linkedServer())) return [];
+  if (nightlyOffHere()) return [];
   const state = load();
   const made: string[] = [];
   const people = isMultiplayer() ? listPeople().map((p) => p.id) : [SINGLE];
@@ -267,6 +268,7 @@ export type NightSignals = { episodes: number; messages: number; openFailures: n
 /**
  * Whether tonight's care run has work (pure): a quiet night (no interruptions, no messages of the person, no open
  * failure, the update fine) costs no model call. It still runs once a week. Returns the reason, or null to skip.
+ * Nightly care's own chat (its morning card, the answer to it) does not count toward a quiet night.
  */
 export function nightWork(s: NightSignals, now = Date.now()): string | null {
   if (s.episodes > 0) return `${s.episodes} interruption(s)`;
@@ -278,10 +280,10 @@ export function nightWork(s: NightSignals, now = Date.now()): string | null {
 }
 
 /** The signals for one person's nightly care since its last run (all local reads, no model call). */
-export function nightSignals(owner: string | null, lastRunAt: number | undefined, now = Date.now()): NightSignals {
+export function nightSignals(owner: string | null, lastRunAt: number | undefined, now = Date.now(), nightlyTask?: string): NightSignals {
   const since = lastRunAt ?? now - 864e5;
-  const episodes = retroEpisodes(owner, since, now).episodes.length;
-  const tasks = listTasks().filter((t) => !t.incognito && (owner === null || t.owner === owner));
+  const tasks = listTasks().filter((t) => !t.incognito && (owner === null || t.owner === owner) && t.id !== nightlyTask);
+  const episodes = extract({ tasks, eventsOf: (id) => getEvents(id), person: owner, since, until: now }).episodes.length;
   const messages = dayMessages(tasks, (id) => getEvents(id), owner, since, { max: 1 }).messages;
   const openFailures = loadCare(owner).failures.filter((f) => !f.fixedAt && !f.cause).length;
   let updateProblem = false;

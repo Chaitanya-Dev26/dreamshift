@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { makeHistory, quiet, quote, record, recordCant, history, undoable, undoLast, UNDO_MAX } from "./undo.ts";
+import { chatWentOn, makeHistory, quiet, quote, record, recordCant, history, samePick, undoable, undoLast, undoNewChat, UNDO_MAX } from "./undo.ts";
+import { FORKED_FROM, forkedFromNote } from "../shared/items/noteitem.ts";
+import { clip } from "../shared/text/clip.ts";
 
 test("undo: Z takes steps back newest first, many in a row", async () => {
   const h = makeHistory();
@@ -79,4 +82,51 @@ test("quote: short, one line", () => {
   assert.equal(quote("x".repeat(50), 10), `“${"x".repeat(9)}…”`);
   // A title cut at the limit keeps a whole emoji: half a surrogate is invalid text for the toast.
   assert.equal(quote(`${"a".repeat(38)}📅tail`), `“${"a".repeat(38)}…”`);
+});
+
+test("chatWentOn: every case of web/undo.cases.json (the phones run the same)", () => {
+  const file = JSON.parse(readFileSync(new URL("./undo.cases.json", import.meta.url), "utf8"));
+  assert.equal(file.forkedFrom, FORKED_FROM);
+  assert.ok(file.cases.length > 5);
+  for (const c of file.cases) assert.equal(chatWentOn(c.chat), c.wentOn, c.name);
+  for (const c of file.clip) assert.equal(clip(c.text, c.max), c.out, c.name);
+  // A fork of a chat with no title, before a message with no text: the server still sets the key (forkedFromNote).
+  assert.equal(chatWentOn([{ kind: "user" }, { kind: "assistant" }, forkedFromNote("", "")]), false);
+});
+
+test("undoNewChat: Z on a new chat deletes it without new steps, and refuses once it has work", async () => {
+  history.clear();
+  const done: string[] = [];
+  // Like web/api.ts: each call records its own step when it starts (undoapi.ts withUndo).
+  const calls = (chat: { kind: string }[]) => ({
+    events: async () => chat,
+    action: async (id: string, a: "stop" | "delete") => {
+      recordCant(a, "the api's own step");
+      done.push(`${a} ${id}`);
+    },
+  });
+  const removeChat = async (id: string, call: () => Promise<void>) => {
+    done.push(`remove ${id}`);
+    await call();
+  };
+  record("Started the new chat", async () => {
+    await Promise.resolve();
+    await undoNewChat("t1", calls([{ kind: "user" }]), removeChat);
+  });
+  assert.equal((await undoLast()).ok, true);
+  assert.deepEqual(done, ["remove t1", "stop t1", "delete t1"]);
+  assert.equal(history.size(), 0, "no Stopped the agent or Deleted a chat step");
+  await assert.rejects(undoNewChat("t2", calls([{ kind: "user" }, { kind: "assistant" }]), removeChat), /has work in it now/);
+  assert.deepEqual(done, ["remove t1", "stop t1", "delete t1"]);
+});
+
+test("undo: a setting picked with the value it has already records no step (samePick)", () => {
+  const cap = { fiveHour: 80, sevenDay: null };
+  assert.equal(samePick(cap, { fiveHour: 80, sevenDay: null }), true);
+  assert.equal(samePick({ fiveHour: 80 }, { fiveHour: 80, sevenDay: null }), true, "a cap never set equals one that is off");
+  assert.equal(samePick(cap, { fiveHour: 90, sevenDay: null }), false);
+  // A care switch compares only the field it sends.
+  assert.equal(samePick({ repair: true }, { repair: true }), true);
+  assert.equal(samePick({ nightly: false }, { nightly: true }), false);
+  assert.equal(samePick(null, { nightly: true }), false, "nothing known yet: send it");
 });

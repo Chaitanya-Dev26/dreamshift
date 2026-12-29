@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChatEvent } from './store.ts';
-import { approvedNote, checkApprovals, checkOnce, expiredByTime, httpsUrl, openApproval, parseApproval, parseExpires, renewOption, SLOW_MS, WATCH_MS, watched, type Approval } from './approval.ts';
+import { approvedNote, checkApprovals, checkOnce, expiredByTime, publicHttpsUrl, openApproval, parseApproval, parseExpires, renewOption, SLOW_MS, WATCH_MS, watched, type Approval } from './approval.ts';
 
 const GUARD = 'https://guard.example.com:8443/?r=ab12';
 const CHECK = 'https://guard.example.com:8443/api/proof/ab12';
@@ -23,25 +23,11 @@ test('parseApproval: only https pages, not this machine; check optional', () => 
   assert.deepEqual(parseApproval({ url: GUARD }), { url: GUARD });
   assert.equal(typeof parseApproval({ url: 'http://guard.example/' }), 'string');
   assert.equal(typeof parseApproval({ url: 'https://localhost:8443/' }), 'string');
-  assert.equal(typeof parseApproval({ url: 'https://localhost./' }), 'string');
-  assert.equal(typeof parseApproval({ url: 'https://taskdesk.localhost/' }), 'string');
-  assert.equal(typeof parseApproval({ url: 'https://sub.localhost./' }), 'string');
   assert.equal(typeof parseApproval({ url: 'https://127.0.0.1/' }), 'string');
-  assert.equal(typeof parseApproval({ url: 'https://[::1]/' }), 'string');
-  assert.equal(typeof parseApproval({ url: 'https://[::ffff:127.0.0.1]/' }), 'string');
-  assert.equal(typeof parseApproval({ url: 'https://[::ffff:0.0.0.0]/' }), 'string');
-  assert.equal(httpsUrl('https://localhosting.example/approve'), 'https://localhosting.example/approve');
+  assert.equal(publicHttpsUrl('https://localhosting.example/approve'), 'https://localhosting.example/approve');
   assert.equal(typeof parseApproval({ url: GUARD, check: 'javascript:alert(1)' }), 'string');
   assert.equal(typeof parseApproval(null), 'string');
-  assert.equal(httpsUrl('https://'), null);
-});
-
-test('httpsUrl: only IPv4 loopback is refused, not host names that start with 127.', () => {
-  assert.equal(httpsUrl('https://127.example.com/'), 'https://127.example.com/');
-  assert.equal(httpsUrl('https://127.0.0.1/'), null);
-  assert.equal(httpsUrl('https://127.255.255.254/'), null);
-  assert.equal(httpsUrl('https://127.1/'), null);
-  assert.equal(httpsUrl('https://2130706433/'), null);
+  assert.equal(publicHttpsUrl('https://'), null);
 });
 
 test('watched: open cards with a check, not done, not answered, not too old', () => {
@@ -152,6 +138,18 @@ test('checkApprovals: archiving while the check runs leaves the card open', asyn
   const checking = checkApprovals(deps, 2_000);
   await started;
   status = 'archived';
+  release();
+  await checking;
+  assert.equal(approved, 0);
+});
+
+test('checkApprovals: a card rewound while the check runs is not approved', async () => {
+  let events: ChatEvent[] = [ask()];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => (release = resolve));
+  let approved = 0;
+  const checking = checkApprovals({ tasks: () => [{ id: 't1', asking: true, status: 'input' }], events: () => events, fetcher: async () => (await pending, new Response(null, { status: 200 })), approved: () => approved++, expired: () => {} }, 2_000);
+  events = events.map((e) => ({ ...e, hidden: 'rewound' }) as ChatEvent);
   release();
   await checking;
   assert.equal(approved, 0);

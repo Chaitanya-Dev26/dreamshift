@@ -30,9 +30,42 @@ export function inOverlay(e?: Event | null): boolean {
   return !!key && OPEN_KEYS.has(key) && (inside(e?.target, OPENER) || (typeof document !== "undefined" && inside(document.activeElement, OPENER)));
 }
 
+/** Esc in a field that cancels by itself (`data-own-esc`: a new group or a tag, which save when they lose the focus).
+ *  A handler in the capture phase runs before the field, so it leaves this key alone. */
+export function ownEsc(e: KeyboardEvent): boolean {
+  return e.key === "Escape" && e.target instanceof Element && !!e.target.closest("[data-own-esc]");
+}
+
+/** An Escape a handler acted on (closed, cancelled, cleared, went back) is used up: preventDefault, so Safari does not
+ *  also leave full screen, and no handler further up (App's Escape chain, a page under a sheet) closes a second thing.
+ *  A window or document listener also stops the others on the same target; a React handler stops the bubbling. */
+export function escUsed(e: Event | { preventDefault(): void; stopPropagation(): void }): void {
+  e.preventDefault();
+  if (typeof Event !== "undefined" && e instanceof Event) e.stopImmediatePropagation();
+  else e.stopPropagation();
+}
+
+// A focused link or button (or a control with such a role) takes Enter and Space itself: it follows the link or clicks.
+const OWN_ENTER = "a[href], button, [role=button], [role=radio], [role=checkbox], [role=switch]";
+
+/** Enter or Space (without ⌘, Ctrl or ⌥) on a link or button the keyboard focused (:focus-visible): the element's own
+ *  key, never a page's shortcut (open the selected row, run the list's active item), so every window key handler leaves
+ *  it to the element. A button focused by a mouse click keeps no claim on Enter: click a chat row, J to the next, Enter
+ *  opens that one. */
+export function ownEnter(e: KeyboardEvent): boolean {
+  if ((e.key !== "Enter" && e.key !== " ") || e.metaKey || e.ctrlKey || e.altKey || !(e.target instanceof Element)) return false;
+  return !!e.target.closest(OWN_ENTER)?.matches(":focus-visible");
+}
+
 /** Whether a key now is typing: the event's target or the focused element is a field or an embedded page. */
 export function isTyping(e?: Event | null): boolean {
   return inField(e?.target) || (typeof document !== "undefined" && inField(document.activeElement)) || inOverlay(e);
+}
+
+/** Whether a page's shortcut leaves this key to the field being typed in: every key but Esc while typing. Esc still
+ *  reaches the page, which then leaves the field (blur) or closes. `useKeys` (web/Team.tsx) asks this for every page. */
+export function fieldKey(e: KeyboardEvent): boolean {
+  return e.key !== "Escape" && isTyping(e);
 }
 
 // The terminal reads the keys of a composition itself (xterm.js).

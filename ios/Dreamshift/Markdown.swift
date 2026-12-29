@@ -13,7 +13,8 @@ struct Markdown: View {
         case heading(String, Int)
         case list([Item])
         case table([String], [[String]])
-        case quote([Block])
+        /// The quote's blocks and its Markdown (what a card's Copy writes, `CardParts.quoteCopy`).
+        case quote([Block], String)
         case rule
         case code(String)
         case paragraph(String)
@@ -48,7 +49,10 @@ struct Markdown: View {
     }
 
     static func parse(_ text: String) -> [Block] {
-        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\t", with: "    ").components(separatedBy: "\n")
+        let unix = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = unix.replacingOccurrences(of: "\t", with: "    ").components(separatedBy: "\n")
+        // As written, tabs too: a quote's Markdown for Copy (`CardParts.quoteAt`).
+        let written = unix.components(separatedBy: "\n")
         var out: [Block] = []
         var para: [String] = []
         var items: [Item] = []
@@ -88,6 +92,7 @@ struct Markdown: View {
             }
             if line.hasPrefix(">") {
                 flush()
+                let start = i
                 var q: [String] = []
                 while i < lines.count {
                     let l = lines[i].trimmingCharacters(in: .whitespaces)
@@ -95,7 +100,7 @@ struct Markdown: View {
                     q.append(String(l.dropFirst().drop { $0 == " " }))
                     i += 1
                 }
-                out.append(.quote(parse(q.joined(separator: "\n"))))
+                out.append(.quote(parse(q.joined(separator: "\n")), CardParts.quoteAt(written, start).source))
                 continue
             }
             if line.contains("|"), i + 1 < lines.count, isTableRule(lines[i + 1]) {
@@ -172,8 +177,55 @@ struct Markdown: View {
         return a
     }
 
+    /// Code spans, bare links, escaped characters and `~~`, which stay as they are, or (without group 1) a single `~`.
+    private static let tilde = try! NSRegularExpression(pattern: #"((?<!`)(`+)(?!`)[\s\S]+?(?<!`)\2(?!`)|(?:https?://|www\.)\S+|\\.|~~+)|~"#)
+
+    /// Only `~~two tildes~~` cross text out, as on the web (web/strike.ts): Apple's parser also takes single ones, so
+    /// "3~5 days, 10~20 dollars" lost both. A single `~` is escaped here. AttachmentsTests runs the cases of
+    /// web/strike.cases.json.
+    static func twoTildes(_ s: String) -> String {
+        guard s.contains("~") else { return s }
+        let out = NSMutableString(string: s)
+        for m in tilde.matches(in: s, range: NSRange(location: 0, length: out.length)).reversed() where m.range(at: 1).location == NSNotFound {
+            out.insert("\\", at: m.range.location)
+        }
+        return out as String
+    }
+
+    /// Where a bare link in a message ends, as on the web (markedLinkEnd in web/urlfind.ts) and Android: the longest
+    /// start of it made of `UrlFind.char()`, then `UrlFind.end(…, md: true)` (the "markdown" cases of
+    /// web/urlfind.cases.json).
+    static func bareLinkEnd(_ s: String) -> String {
+        let ns = s as NSString
+        let prefix = address.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range) } ?? ""
+        return UrlFind.end(prefix, md: true)
+    }
+
+    private static let address = try! NSRegularExpression(pattern: "^" + UrlFind.char() + "+")
+    private static let labeledLink = try! NSRegularExpression(pattern: #"\[([^\]]*)\]\("#)
+
+    /// A bare link ("https://…", "www.…") cut at `bareLinkEnd`: the address keeps the link, the text after it is text.
+    /// Apple's parser runs a bare link to the next space.
+    private static func endBareLinks(_ a: inout AttributedString, source: String) {
+        // A [label](url) whose label is an address keeps its url: only bare links are cut.
+        let ns = source as NSString
+        let labels = Set(labeledLink.matches(in: source, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) })
+        for run in a.runs where run.link != nil {
+            let text = String(a[run.range].characters)
+            let lower = text.lowercased()
+            guard lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("www."), !labels.contains(text) else { continue }
+            let address = bareLinkEnd(text)
+            guard !address.isEmpty, address.count < text.count else { continue }
+            let full = address.lowercased().hasPrefix("www.") ? "http://" + address : address
+            let cut = a.characters.index(run.range.lowerBound, offsetBy: address.count)
+            a[cut..<run.range.upperBound].link = nil
+            a[run.range.lowerBound..<cut].link = URL(string: full) ?? full.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+        }
+    }
+
     private static func renderInline(_ s: String) -> AttributedString {
-        var a = (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+        var a = (try? AttributedString(markdown: twoTildes(s), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+        endBareLinks(&a, source: s)
         for run in a.runs {
             if run.link != nil { a[run.range].underlineStyle = .single }
             if let p = run.inlinePresentationIntent, p.contains(.code) {
@@ -243,9 +295,9 @@ private struct BlocksView: View {
             }
         case let .table(head, rows):
             TableView(head: head, rows: rows)
-        case let .quote(inner) where card:
-            CardQuote(blocks: inner)
-        case let .quote(inner):
+        case let .quote(inner, source) where card:
+            CardQuote(blocks: inner, source: source)
+        case let .quote(inner, _):
             BlocksView(blocks: inner)
                 .foregroundStyle(Palette.inkMuted)
                 .padding(.leading, 12)
@@ -596,17 +648,11 @@ private struct CardSteps: View {
 /// A quote in a card: a callout when it starts with [!WARNING] etc., else a text to send or keep, with Copy.
 private struct CardQuote: View {
     let blocks: [Markdown.Block]
+    /// Its Markdown: Copy writes what it says (`CardParts.quoteCopy`, the same rule as the web and Android).
+    let source: String
     @State private var copied = false
 
-    private var plain: String {
-        blocks.compactMap { b -> String? in
-            switch b {
-            case let .paragraph(t), let .heading(t, _), let .code(t): return t
-            case let .list(items): return items.map { "\($0.marker) \($0.text)" }.joined(separator: "\n")
-            default: return nil
-            }
-        }.joined(separator: "\n\n")
-    }
+    private var plain: String { CardParts.quoteCopy(source) }
 
     var body: some View {
         if case let .paragraph(first)? = blocks.first, let call = CardParts.calloutOf(first) {

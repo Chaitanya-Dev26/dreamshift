@@ -5,6 +5,11 @@
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 
+// Ending a child (SIGTERM, then SIGKILL; its process group, its tree on Windows): one helper for the service, the kit, the
+// scripts and the desktop app, in kit/lib.
+import { endProcess } from '../kit/lib/endprocess.cjs';
+export { endProcess, signalGroup } from '../kit/lib/endprocess.cjs';
+
 export type CappedOutput = {
   /** What came in, at most `cap` bytes (as text). */
   readonly text: string;
@@ -66,8 +71,8 @@ export function runCapped(cmd: string, args: string[], opts: { cwd?: string; env
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
-      // Its own process group to end it whole; Windows has none (and a detached child there gets a console window), so
-      // there `child.kill` below ends git alone.
+      // Its own process group to end it whole; Windows has none (and a detached child there gets a console window):
+      // there `endProcess` below ends its tree.
       child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch {
       return resolve({ code: null, out: '', over: false, timedOut: false });
@@ -79,27 +84,16 @@ export function runCapped(cmd: string, args: string[], opts: { cwd?: string; env
       for (const t of timers) clearTimeout(t);
       resolve({ code, out: out.text, over: out.over, timedOut });
     };
-    const killGroup = (signal: NodeJS.Signals) => {
-      try {
-        process.kill(-child.pid!, signal);
-      } catch {
-        child.kill(signal);
-      }
-    };
     timers.push(
       setTimeout(() => {
         timedOut = true;
-        killGroup('SIGTERM');
+        void endProcess(child, { group: true, graceMs: 1000 });
+        // Its output may never close (a child of it holds the pipe): the run ends anyway.
         timers.push(
           setTimeout(() => {
-            killGroup('SIGKILL');
-            timers.push(
-              setTimeout(() => {
-                child.stdout?.destroy();
-                finish(null);
-              }, 1000),
-            );
-          }, 1000),
+            child.stdout?.destroy();
+            finish(null);
+          }, 2000),
         );
       }, opts.timeoutMs),
     );

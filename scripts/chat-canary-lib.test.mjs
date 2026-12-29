@@ -77,6 +77,8 @@ test('the done card counts until the next message, not past a question on a card
   assert.equal(lastDone([done('d'), user('u')]), null);
   assert.equal(lastDone([done('d'), user('q', { explain: true })])?.id, 'd');
   assert.equal(lastDone([done('d', { hidden: 'rewound' })]), null);
+  assert.equal(lastDone([user('u'), done('d', { deciding: true })]), null, 'still with the orchestrator');
+  assert.equal(lastDone([user('u'), done('a'), done('d', { closed: 'Not done yet.', turnedBack: true })])?.id, 'a', 'turned back');
 });
 
 test('what the agent said: text, card questions, summaries and card answers', () => {
@@ -143,6 +145,15 @@ test('a used-up plan is a skip, any other failure is red', () => {
   assert.match(capacityReason({}, [{ id: 'e', kind: 'error', text: 'Antigravity: quota reached for this model' }], 'antigravity'), /quota/);
   assert.equal(capacityReason({}, [{ id: 'e', kind: 'error', text: 'TypeError: outcome.shellCalls.add is not a function' }], 'codex'), null);
   assert.equal(capacityReason({}, [{ id: 'e', kind: 'error', text: 'listen on port 4290 failed' }], 'codex'), null, 'a number is not a 429');
+});
+
+test('a busy provider does not skip the rest of the canary', () => {
+  const reason = (text) => capacityReason({}, [{ id: 'e', kind: 'error', text }], 'claude');
+  assert.equal(reason('API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited'), null);
+  assert.equal(reason('429 Too Many Requests'), null);
+  assert.match(reason("You've hit your session limit · resets 3pm"), /session limit/);
+  assert.match(reason('Weekly limit reached'), /Weekly limit/);
+  assert.match(reason('Error 429: Individual quota reached. Resets in 4h.'), /quota reached/);
 });
 
 test('no capacity before the run: every account used up, or limited until a reset', () => {

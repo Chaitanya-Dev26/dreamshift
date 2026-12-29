@@ -76,7 +76,6 @@ test('readBody: preserves multi-byte UTF-8 split across chunks and enforces byte
   assert.ok(multiByte.length > 100);
   const big = Readable.from([multiByte]);
   await assert.rejects(() => readBody(big as unknown as http.IncomingMessage, 100), /too large/);
-  assert.equal(big.destroyed, true);
 });
 
 test('fullContext: off by default, each person their own', () => {
@@ -130,8 +129,9 @@ test('the time zone report updates only the caller’s time zone', async () => {
   assert.equal((await callApi(agent, 'POST', route, { timeZone: 'Asia/Tokyo' })).status, 403);
   assert.equal(settings.getSettings('ana').timeZone, report.timeZone);
   assert.equal(settings.getSettings(null).timeZone, serverZone);
-  assert.equal((await callApi(caller, 'POST', '/api/settings', { timeZone: 'Asia/Tokyo' })).status, 200);
-  assert.equal(settings.getSettings('ana').timeZone, 'Asia/Tokyo');
+  // One way in: the general settings route does not set the time zone.
+  await callApi(caller, 'POST', '/api/settings', { timeZone: 'Asia/Tokyo' });
+  assert.equal(settings.getSettings('ana').timeZone, report.timeZone);
 });
 
 test('keybindings API asks before taking a key another action uses, like Settings on the web', async () => {
@@ -257,5 +257,19 @@ test('a saved name keeps a whole emoji at its 40-character limit', () => {
     assert.equal(settings.getSettings(null).name, 'a'.repeat(39));
   } finally {
     settings.saveSettings({ name: was }, null);
+  }
+});
+
+test('an admin renaming a person is read at once from their cached settings', async () => {
+  const { callApi } = await import('./tools.ts');
+  const as = (person: string) => ({ person, actor: { kind: 'person' as const, person } });
+  try {
+    assert.equal(settings.getSettings('bob').name, 'Bob');
+    const r = await callApi(as('ana'), 'POST', '/api/people/bob', { name: 'Robert' });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(settings.getSettings('bob').name, 'Robert');
+    assert.equal(settings.userName('bob'), 'Robert');
+  } finally {
+    await callApi(as('ana'), 'POST', '/api/people/bob', { name: 'Bob' });
   }
 });

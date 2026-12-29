@@ -38,10 +38,30 @@ object Cards {
         for (e in events.asReversed()) {
             if (e.hidden != null) continue
             if (movesOn(e)) return null
-            if (e.kind == "done") return if (e.chosen == null && e.chosenMany.isNullOrEmpty() && e.closed == null) e else null
+            if (e.kind == "done") return if (e.chosen == null && e.chosenMany.isNullOrEmpty() && e.closed == null && e.deciding != true) e else null
         }
         return null
     }
+
+    /** A done card that stands: not rewound, not one the orchestrator still decides on (`deciding`) nor one it turned
+     *  back (`turnedBack`, "Not done yet"). Only such a card is the done report: it closes a bug-report offer before it
+     *  and ends a decision stack's watch. `doneStands` in shared/items/chatitem.ts. */
+    fun doneStands(e: ChatEvent): Boolean = e.kind == "done" && e.hidden == null && e.deciding != true && e.turnedBack != true
+
+    /** The question card the priority banner's quick answer takes: the newest open one (`askIsOpen`), unless the done
+     *  report or an error came after it (rewound events, a question still deciding and a done card that does not stand
+     *  are passed over; web/dock.ts `peekEventOf`, the "peek" cases of web/dock.cases.json). */
+    fun peekAsk(events: List<ChatEvent>): ChatEvent? {
+        for (e in events.asReversed()) {
+            if (e.hidden != null) continue
+            if (askIsOpen(e)) return e
+            if (doneStands(e) || e.kind == "error") return null
+        }
+        return null
+    }
+
+    private fun closesCard(e: ChatEvent): Boolean =
+        e.kind == "user" && e.hidden == null && e.explain != true && e.by == "person" && e.voice?.state != "empty"
 
     private fun voiceOnItsWay(e: ChatEvent): Boolean =
         e.kind == "user" && e.hidden == null && e.explain != true && e.by != "system" && e.by != "orchestrator" && e.voice?.state == "pending"
@@ -52,16 +72,71 @@ object Cards {
         return (0 until maxOf(last, 0)).map { events[it] }.filter { askIsOpen(it) && it.proposal == null }.map { it.id }.toSet()
     }
 
+    /** Open bug-report offer cards (`proposal.kind == "bug"`) superseded by a later done report (`doneStands`) or by a
+     *  person's direct message while no plain question card consumed that message (web/dock.ts `supersededBugOffers`). */
+    fun supersededBugOffers(events: List<ChatEvent>): Set<String> {
+        val out = mutableSetOf<String>()
+        var waitingPlain = mutableListOf<ChatEvent>()
+        val openBugs = mutableListOf<String>()
+        for (e in events) {
+            if (e.hidden != null) continue
+            when {
+                e.kind == "ask" -> {
+                    val plainTakesReply =
+                        e.proposal == null &&
+                            e.closed == null &&
+                            e.byOrchestrator != true &&
+                            e.watch?.done == null &&
+                            e.approval?.done == null &&
+                            e.deciding != true &&
+                            !(e.answered == true && !e.commands.isNullOrEmpty() && e.options.isNullOrEmpty())
+                    if (plainTakesReply) waitingPlain += e
+                    else if (e.proposal?.kind == "bug" && askIsOpen(e)) openBugs += e.id
+                }
+                e.kind == "activity" && e.act == "remind" -> waitingPlain.removeAll { it.answered == true }
+                doneStands(e) -> {
+                    out += openBugs
+                    openBugs.clear()
+                    waitingPlain.clear()
+                }
+                closesCard(e) || voiceOnItsWay(e) -> {
+                    if (waitingPlain.isNotEmpty()) {
+                        waitingPlain = waitingPlain.filter { e.asks == true && sideQuestion(it, e.text.orEmpty()) }.toMutableList()
+                    } else if (openBugs.isNotEmpty()) {
+                        out += openBugs
+                        openBugs.clear()
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /** Open question cards and superseded bug-report offer cards closed by a person's message or done card below them. */
+    fun answeredBelow(events: List<ChatEvent>): Set<String> {
+        val last = events.indexOfLast(::closesCard)
+        // A reply answers the newest open question card above it: older open ones (a Mac-waiting card beside a newer
+        // ask) stay open. Already answered cards stay in the running, so the service's later `answered` patch does not
+        // shift it.
+        val answered = events.take(maxOf(last, 0)).lastOrNull { it.hidden == null && it.kind == "ask" && it.proposal == null }?.id
+        return setOfNotNull(answered) + voiceAnswered(events) + supersededBugOffers(events)
+    }
+
     /** The replies of a Bot takeover card's two buttons (server routes/tasks.ts answerProposal, web/takeover.ts). */
     const val TAKEOVER_YES = "takeover-yes"
     const val TAKEOVER_NO = "takeover-no"
 
     /**
      * Whether a card with this proposal shows to `me` (web/takeover.ts `proposalShown`, the cases of
-     * web/takeover.cases.json): a Bot takeover offer only for the person it is offered to (`me` null: single-user, no
-     * person, never); every other proposal and a plain question for everyone.
+     * web/takeover.cases.json): a Bot takeover offer only for the person it is offered to, a teammate's message held for
+     * the owner's OK (kind "teammate") only for the owner (`me` null: single-user, no person, never); every other
+     * proposal and a plain question for everyone.
      */
-    fun proposalShown(p: Proposal?, me: String?): Boolean = p?.kind != "takeover" || (me != null && p.to == me)
+    fun proposalShown(p: Proposal?, me: String?): Boolean = (p?.kind != "takeover" && p?.kind != "teammate") || (me != null && p.to == me)
+
+    /** The replies of a teammate's held message's two buttons (server teammatemsg.ts, web/takeover.ts). */
+    const val TEAMMATE_ALLOW = "teammate-allow"
+    const val TEAMMATE_DECLINE = "teammate-decline"
 
     /**
      * A handover offered to `me` that waits for their answer (web/takeover.ts `offeredToMe`, the `offered` cases of
@@ -75,8 +150,11 @@ object Cards {
      *  (null on a single-user Dreamshift): a takeover offer for someone else is never this person's card. */
     fun dockOf(events: List<ChatEvent>, live: Boolean, me: String? = null): Dock {
         if (!live) return Dock(proposal = events.lastOrNull { askIsOpen(it) && it.proposal?.kind == "takeover" && me != null && proposalShown(it.proposal, me) })
-        val byVoice = voiceAnswered(events)
-        val open = events.filter { askIsOpen(it) && it.id !in byVoice }
+        val closedBelow = answeredBelow(events)
+        val open = events.filter { askIsOpen(it) && it.id !in closedBelow }
+        // A teammate's message that waits for my OK comes first, the oldest first: before the agent's own question,
+        // which it may answer (web/dock.ts dockOf).
+        open.firstOrNull { it.proposal?.kind == "teammate" && proposalShown(it.proposal, me) }?.let { return Dock(proposal = it) }
         open.lastOrNull { it.proposal == null }?.let { return Dock(ask = it) }
         Stacks.openStack(events)?.let { return Dock(stack = it) }
         open.lastOrNull { it.proposal != null && proposalShown(it.proposal, me) }?.let { return Dock(proposal = it) }
@@ -89,6 +167,8 @@ object Cards {
     fun proposalResult(p: Proposal?, reply: String): String = when {
         p?.kind == "takeover" && reply == TAKEOVER_YES -> tr("Taken over")
         p?.kind == "takeover" && reply == TAKEOVER_NO -> tr("Said no")
+        p?.kind == "teammate" && reply == TEAMMATE_ALLOW -> tr("Allowed")
+        p?.kind == "teammate" && reply == TEAMMATE_DECLINE -> tr("Declined")
         else -> tr("Sent")
     }
 
@@ -136,7 +216,7 @@ object Cards {
     private val NOT_ASKING = Regex("```[\\s\\S]*?```|`[^`]*`|https?://\\S+")
 
     /** A question mark outside code and links: the message asks something (web/dock.ts `asksSomething`). */
-    fun asksSomething(text: String): Boolean = NOT_ASKING.replace(text, "").contains('?')
+    fun asksSomething(text: String): Boolean = TextIn.plain(NOT_ASKING.replace(text, "")).any { it == '?' || it == '\u061F' }
 
     /**
      * A side question while a choice card is open (web/dock.ts `sideQuestion`): it asks something, picks none of the
@@ -214,7 +294,8 @@ object Cards {
     fun replyArchive(events: List<ChatEvent>, dock: Dock, busy: Boolean, status: String): String? {
         // Whenever the agent is idle and no card is open, whatever the turn ended with (also a question or an error).
         if (busy || status != "input") return null
-        if (dock.card != null || events.any { it.kind == "ask" && it.answered != true && it.closed == null && it.hidden == null }) return null
+        val closedBelow by lazy { answeredBelow(events) }
+        if (dock.card != null || events.any { it.kind == "ask" && it.answered != true && it.closed == null && it.hidden == null && it.id !in closedBelow }) return null
         val last = events.lastOrNull {
             it.hidden == null &&
                 ((it.kind == "user" && it.by != "system" && it.by != "orchestrator") || it.kind in setOf("ask", "done", "assistant"))
@@ -242,22 +323,9 @@ object Cards {
     }
 
     /** Text without Markdown marks, line by line: `_` only as emphasis, `#`/`>` only where they start a heading or a
-     *  quote, so `parse_date`, "#4512" and "a > b" keep theirs (web/headline.ts `noMarks`, as `foldLineText`). */
+     *  quote, so `parse_date`, "#4512" and "a > b" keep theirs (web/headline.ts `noMarks`, as `firstLine`). */
     fun noMarks(text: String): String =
         text.lineSequence().joinToString("\n") { unmark(it.replace(LINE_MARK, "")) }
-
-    /** What the folded line of the open card says (web/dock.ts `foldLineText`). */
-    fun foldLineText(card: ChatEvent): String {
-        // `_` only as emphasis, `#`/`>` only where they start a heading or a quote: `parse_date`, "#4512" and "a > b" stay.
-        fun first(t: String?) = t.orEmpty().lineSequence().map { unmark(it.replace(LINE_MARK, "")).trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
-        return when {
-            card.kind == "done" -> "Done · " + first(card.summary)
-            card.kind == "stack" -> "Decisions · " + first(card.title)
-            card.proposal?.kind == "risky-login" || card.proposal?.kind == "hard-site" || card.proposal?.kind == "site-blocked" -> "Dreamshift warns · " + first(card.question)
-            card.proposal != null -> "Dreamshift suggests · " + first(card.question)
-            else -> first(card.question)
-        }
-    }
 
     /** The person's answer to a folded card: the picked options (or none) and their note. */
     data class FoldAnswer(val picked: List<Int>, val note: String)
@@ -271,8 +339,10 @@ object Cards {
     private val FOLD_WARNS = setOf("risky-login", "hard-site", "site-blocked")
     private val SPACES = Regex("\\s+")
 
+    /** The first line with text, without Markdown marks (web/dock.ts `firstLine`). */
+    private fun first(t: String?) = t.orEmpty().lineSequence().map { unmark(it.replace(LINE_MARK, "")).trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+
     fun foldLine(card: ChatEvent, answer: FoldAnswer? = null): FoldLine {
-        fun first(t: String?) = t.orEmpty().lineSequence().map { unmark(it.replace(LINE_MARK, "")).trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
         fun withNote(labels: List<String>, note: String?) = listOf(labels.joinToString(" · "), note.orEmpty().trim().replace(SPACES, " ")).filter { it.isNotEmpty() }.joinToString(" · ")
         if (card.kind == "done") {
             val steps = card.nextSteps.orEmpty()
@@ -310,35 +380,29 @@ object Cards {
 
     private val CODE = Regex("`[^`\n]*`")
 
-    /** Without `*`, backticks and `_`/`__` emphasis, and a link as its text (web/headline.ts `noMarks`); `marks`: the
-     *  signs that go outside code. Inline code keeps every sign it holds, only its backticks go: `__init__.py` stays
-     *  "__init__.py". */
-    private fun unmark(raw: String, marks: Regex = Regex("[*`]")): String {
+    /** Without `*`/`_` emphasis, a list's mark (`*`, `-`, `+`), lone backticks, and a link as its text (web/headline.ts `noMarks`, the
+     *  cases of web/headline.cases.json). A `*` without its pair (`*.tmp`) stays, and inline code keeps every sign it
+     *  holds, only its backticks go: `__init__.py` stays "__init__.py". */
+    internal fun unmark(raw: String): String {
         // A code span stays as it is; a link (or an image) becomes its text, which may hold code: [`user_id`](url).
-        val text = raw.replace(LINK_OR_CODE, "$1$2")
-        val out = StringBuilder()
-        var at = 0
-        for (m in CODE.findAll(text)) {
-            out.append(text.substring(at, m.range.first).replace(EMPHASIS, "$1$3").replace(marks, ""))
-            out.append(m.value, 1, m.value.length - 1)
-            at = m.range.last + 1
-        }
-        out.append(text.substring(at).replace(EMPHASIS, "$1$3").replace(marks, ""))
-        return out.toString()
+        // Code spans stand in as \u0000<n>\u0000 while the pairs go, so a pair around code ("**`npm test`**") goes too.
+        val code = mutableListOf<String>()
+        val held = raw.replace(LIST_STAR, "").replace(LINK_OR_CODE, "$1$2")
+            .replace(CODE) { m -> code.add(m.value.substring(1, m.value.length - 1)); "\u0000${code.size - 1}\u0000" }
+        return STARS.fold(unpair(held, EMPHASIS)) { s, re -> unpair(s, re) }.replace("`", "")
+            .replace(HELD) { m -> code.getOrNull(m.groupValues[1].toInt()) ?: m.value }
+    }
+
+    private tailrec fun unpair(s: String, re: Regex): String {
+        val t = s.replace(re, "$1$3")
+        return if (t == s) s else unpair(t, re)
     }
 
     private val LINK_OR_CODE = Regex("""(`[^`\n]*`)|!?\[((?:[^\[\]`\n]|`[^`\n]*`)*)\]\((?:[^()\n]|\([^()\n]*\))*\)""")
     private val EMPHASIS = Regex("""(^|[^\p{L}\p{N}_])(__?)(?=\S)(.+?)(?<=\S)\2(?![\p{L}\p{N}_])""")
-    private val LIST_MARK = Regex("""^[>+\-\s]*(?:\d{1,9}[.)]\s+)?""")
+    /** `*`/`**`/`***` pairs, inside a word too, longest first (web/headline.ts STARS). */
+    private val STARS = listOf(3, 2, 1).map { n -> Regex("""(^|[^*])(\*{$n})(?=[^\s*])(.+?)(?<=[^\s*])\*{$n}""") }
+    private val HELD = Regex("\u0000(\\d+)\u0000")
+    private val LIST_STAR = Regex("""(?m)^[ \t]*[*+-][ \t]+""")
     private val LINE_MARK = Regex("""^\s*(?:>\s*|#{1,6}(?:\s+|$))*""")
-
-    /** The first sentence of a done card's summary: what an older done card folds to. */
-    fun firstSentence(text: String): String {
-        // `_`/`__` only as emphasis: an underscore inside a name (`parse_date`) stays (web/headline.ts `noMarks`).
-        val t = unmark(text.trim(), Regex("[*`#]")).lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim()
-            // A list or quote mark ("- ", "1. ") is not the first sentence (web/headline.ts).
-            .replace(LIST_MARK, "")
-        val m = Regex("""^(.+?[.!?])(\s|$)""").find(t)
-        return m?.groupValues?.get(1) ?: t
-    }
 }

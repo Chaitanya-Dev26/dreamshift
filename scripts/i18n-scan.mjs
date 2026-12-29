@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const T_CALLS = new Set(['t', 'tr', 'translate', 'tn', 'tNodes', 'translateNodes']);
+const T_CALLS = new Set(['t', 'tr', 'translate', 'tn', 'tNodes', 'translateNodes', 'plural']);
 const ATTRS = new Set(['title', 'placeholder', 'aria-label', 'alt', 'label', 'data-tip', 'hint', 'tip', 'emptyText', 'sub', 'desc', 'heading', 'empty']);
 // Names and words that read the same in German: never flagged alone.
 const SAME = /^(Dreamshift|GitHub|Google|Microsoft|Apple|Slack|Telegram|Discord|WhatsApp|Linear|Claude|Claude Code|Codex|OpenRouter|Ollama|LM Studio|Chrome|Safari|Tailscale|iPhone|iPad|Android|Mac|Windows|Linux|OK|ID|URL|API|PR|CI|SSH|Opus|Sonnet|Haiku|Antigravity|Google Antigravity|OpenAI|E-?[Mm]ail|Bots?|Workflows?|To-dos?|Inbox|Passkey|Esc|Enter|Tab|Shift|Cmd|Ctrl|Alt|Option|esc|cron|Markdown|HTML|JSON|PDF|SVG|QR|1Password|Bitwarden|KeePassXC|Cua Driver|Touch ID|Face ID|Gmail|Notion|Sentry|Stripe|Cloudflare|Headscale|Xcode|TestFlight|Electron|Node|pnpm|git|gh|Admin|admin|Beta|beta|Stable|stable|Edge|edge|Status|Team|Workflow|Flows|Limit|Live|Online|Offline|offline|online|Name|Tags?|Labels?|Backlog|Board|Details|Chat|Agent|Agents|Server|Browser|Terminal|Model|Modell|Login|Logins|Token|Tokens|Cache|Push|Web Push)$/;
@@ -116,7 +116,8 @@ export function scanWeb(files) {
   return list.flatMap((f) => scanSource(f, readFileSync(join(root, f), 'utf8')));
 }
 
-// Every literal key passed to t()/tr()/tNodes() (translate(lang, key): the second argument), for the German check.
+// Every literal key passed to t()/tr()/tNodes()/plural() (translate(lang, key): the second argument; plural(one,
+// other, n): both), for the German check.
 export function keysUsed(files) {
   const list = files?.length ? files : webFiles();
   const out = [];
@@ -136,6 +137,8 @@ export function keysUsed(files) {
             else if (arg?.type === 'ParenthesizedExpression') add(arg.expression);
           };
           add(n.arguments[name === 'translate' || name === 'translateNodes' ? 1 : 0]);
+          // plural(one, other, n): both texts are keys.
+          if (name === 'plural') add(n.arguments[1]);
         }
       }
       for (const c of children(n)) visit(c);

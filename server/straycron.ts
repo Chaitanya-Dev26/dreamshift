@@ -2,33 +2,31 @@
 // any task can call `schedule` to watch a build or check a status, and then forget the cron is still
 // firing after the wait is over (even Archive leaves `workflow.jobs` running).
 // Bots (`task.bot`) and channel tasks (`task.channel`, e.g. WhatsApp/Inbox) are meant to have
-// standing schedules and are excluded, and so is the nightly care job of the nightly care task (retro.ts).
+// standing schedules and are excluded, and so is the nightly care job of the nightly care task (retro.ts) and a
+// job the person set up with New task's Repeat (addjob.ts).
 import type { Task } from './store.ts';
 import { isRetroJob } from './retro.ts';
 import { careForJob } from './care.ts';
+import { jobLabel } from '../shared/items/originsummary.ts';
 
 export type WorkflowJob = NonNullable<Task['workflow']>['jobs'][number];
 type ScheduleTask = Pick<Task, 'bot' | 'channel' | 'workflow' | 'owner' | 'quiet'>;
 
 /** Active (unpaused) scheduled jobs on a normal (non-Bot, non-channel) task; empty for Bots/channels. The nightly care
- *  job never counts: on the nightly care task (`quiet`), a retro job for the task's owner (the scheduler's check). */
+ *  job never counts: on the nightly care task (`quiet`), a retro job for the task's owner (the scheduler's check). Nor
+ *  does a job set up with New task's Repeat (`repeat`, addjob.ts): the person chose it, no agent forgot it. */
 export function activeNonBotJobs(task: ScheduleTask | undefined | null): WorkflowJob[] {
   if (!task || task.bot || task.channel) return [];
-  return (task.workflow?.jobs ?? []).filter((j) => !j.paused && !(task.quiet && isRetroJob(j.prompt) && careForJob(j.prompt, task.owner ?? null)));
+  return (task.workflow?.jobs ?? []).filter((j) => !j.paused && !j.repeat && !(task.quiet && isRetroJob(j.prompt) && careForJob(j.prompt, task.owner ?? null)));
 }
 
-/** Short human-readable label for a scheduled job: its title, or the first line of its prompt. */
-export function jobLabel(job: Pick<WorkflowJob, 'title' | 'prompt' | 'cron'>): string {
-  const title = job.title?.trim();
-  if (title) return title;
-  const first = (job.prompt ?? '').replace(/\s+/g, ' ').trim();
-  if (!first) return job.cron;
-  return first.length > 48 ? `${first.slice(0, 47)}…` : first;
-}
+/** A job's name for the agent: its one short name (jobLabel, the same as in the app), its cron when it has neither title
+ *  nor prompt. */
+const jobNameOrCron = (j: Pick<WorkflowJob, 'title' | 'prompt' | 'cron'>) => jobLabel(j) || j.cron;
 
 // One-line summary of active jobs, e.g. `"Master CI watch" (*/10 * * * *)`.
 export function formatJobList(jobs: Pick<WorkflowJob, 'title' | 'prompt' | 'cron'>[]): string {
-  return jobs.map((j) => `"${jobLabel(j)}" (${j.cron})`).join(', ');
+  return jobs.map((j) => `"${jobNameOrCron(j)}" (${j.cron})`).join(', ');
 }
 
 /** Key identifying the current set of active jobs so `report_done` turns back once per job set. */
@@ -43,7 +41,7 @@ export function jobSetKey(jobs: Pick<WorkflowJob, 'id'>[]): string {
 export function nonBotScheduleNote(task: ScheduleTask | undefined | null, n: string): string {
   const jobs = activeNonBotJobs(task);
   if (!jobs.length) return '';
-  const list = jobs.map((j) => `- ${jobLabel(j)} (\`${j.cron}\`)`).join('\n');
+  const list = jobs.map((j) => `- ${jobNameOrCron(j)} (\`${j.cron}\`)`).join('\n');
   return `\n\n# Active schedule on this chat\nThis is a normal chat (not a Bot), and it still has ${jobs.length === 1 ? 'a recurring scheduled job' : `${jobs.length} recurring scheduled jobs`} running in the background (even after \`report_done\` or Archive):\n${list}\nIf ${jobs.length === 1 ? 'this monitor is' : 'these monitors are'} no longer needed, call \`unschedule\` so it stops burning tokens, or ask ${n} whether to stop it. Standing monitors that should run indefinitely belong on a Bot, not on a one-off chat.`;
 }
 

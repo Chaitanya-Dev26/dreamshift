@@ -10,8 +10,8 @@ import { previewLink } from "./links.ts";
 import { PublishButton } from "./Publish.tsx";
 import { ago } from "./md.tsx";
 import { commentsText, embedAspect, fileName, readWidgetMsg, widgetDoc, type Picked, type WidgetComment, type WidgetTheme, type WidgetVersion } from "./widget.ts";
-import { isTyping } from "./typing.ts";
-import { useT } from "./i18n.ts";
+import { isTyping, escUsed } from "./typing.ts";
+import { useT, plural } from "./i18n.ts";
 import { isDark, useIsDark } from "./theme.ts";
 import { Count, Button, IconButton, Select } from "./ui.tsx";
 import { Textarea } from "./components/ui/textarea.tsx";
@@ -131,7 +131,7 @@ export function FullView({ id: startId, taskId, title, versions, onClose }: { id
     const key = (e: KeyboardEvent) => {
       const typing = isTyping(e);
       if (e.key === "Escape") {
-        e.stopPropagation();
+        escUsed(e);
         if (open) { tell({ unpin: open.n }); setOpen(null); setText(""); }
         else if (picking) setPicking(false);
         else onClose();
@@ -222,7 +222,7 @@ export function FullView({ id: startId, taskId, title, versions, onClose }: { id
                 </li>
               ))}
             </ol>
-            <Button variant="primary" onClick={toReply}>{comments.length === 1 ? tr("Add comment to reply") : tr("Add {n} comments to reply", { n: comments.length })}</Button>
+            <Button variant="primary" onClick={toReply}>{plural("Add comment to reply", "Add {n} comments to reply", comments.length)}</Button>
           </div>
         )}
       </div>

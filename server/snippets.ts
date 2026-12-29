@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { DATA_DIR } from './store.ts';
 import { setAside } from './setaside.ts';
 import { cleanSnippet, MAX_SNIPPETS, type Snippet } from '../web/snippets.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 export type { Snippet } from '../web/snippets.ts';
 
@@ -17,17 +18,13 @@ export function listSnippets(person: string | null): Snippet[] {
     const raw = JSON.parse(fs.readFileSync(fileOf(person), 'utf8')) as { snippets?: unknown };
     return Array.isArray(raw.snippets) ? (raw.snippets as Snippet[]).filter((s) => s && typeof s.id === 'string' && typeof s.name === 'string') : [];
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(fileOf(person), e);
+    setAside(fileOf(person), e);
     return [];
   }
 }
 
 function write(person: string | null, list: Snippet[]) {
-  const file = fileOf(person);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ snippets: list }, null, 1), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeFileAtomic(fileOf(person), JSON.stringify({ snippets: list }, null, 1), { mode: 0o600 });
 }
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;

@@ -24,6 +24,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.taskdesk.mobile.AccountMenu
+import dev.taskdesk.mobile.MailAddress
 import dev.taskdesk.mobile.ProviderWizard
 import dev.taskdesk.mobile.api.AccountUsage
 import dev.taskdesk.mobile.api.AddAccountFlow
@@ -58,8 +60,6 @@ import dev.taskdesk.mobile.tr
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val EMAIL = Regex("""^[^\s@]+@[^\s@]+\.[^\s@]{2,}$""")
-
 /**
  * Settings › AI providers › Add: the add-provider wizard (web/ProviderWizard.tsx) for Claude, Codex, Antigravity,
  * OpenRouter, Ollama, LM Studio, Anthropic-compatible endpoints, and ACP agents.
@@ -72,6 +72,7 @@ fun AddAccountScreen(api: Api, shared: Boolean, adds: Boolean = shared, connecto
     val p = LocalPalette.current
     val scope = rememberCoroutineScope()
     val clip = LocalClipboardManager.current
+    val uri = LocalUriHandler.current
     var catalog by remember { mutableStateOf<ProviderCatalog?>(null) }
     var existing by remember { mutableStateOf<List<ProviderStub>>(emptyList()) }
     fun finish(message: String) {
@@ -341,6 +342,11 @@ fun AddAccountScreen(api: Api, shared: Boolean, adds: Boolean = shared, connecto
                             Button(onClick = { onChanged(); onBack() }) { Text(tr("Done")) }
                         }
                     }
+                    e.turnedOff?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall, color = p.inkMuted) }
+                    e.training?.let { t ->
+                        Text(tr(t.note), style = MaterialTheme.typography.bodySmall, color = p.inkMuted)
+                        TextButton(onClick = { runCatching { uri.openUri(t.url) } }) { Text(tr("Privacy settings")) }
+                    }
                 }
             }
         }
@@ -546,7 +552,7 @@ internal fun AddClaude(
                 Button(onClick = {
                     val value = email.trim()
                     start(if (connectors) mapOf("email" to value, "connectors" to true) else mapOf("email" to value))
-                }, enabled = !busy && EMAIL.matches(email.trim())) { Text(if (busy) tr("Starting…") else tr("Next##step")) }
+                }, enabled = !busy && MailAddress.isEmail(email.trim())) { Text(if (busy) tr("Starting…") else tr("Next##step")) }
                 onCancel?.let { OutlinedButton(onClick = { cancel() }) { Text(tr("Cancel")) } }
             }
             f.state == "starting" || (f.state == "url" && f.url == null) -> Busy(tr("Getting the sign-in link from Claude…"))

@@ -28,7 +28,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 parse_dry "$@"
 set -- "${ARGS[@]+"${ARGS[@]}"}"
 
-usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,/^[^#]/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 2; }
 [ $# -eq 1 ] || usage
 case "$1" in -h | --help) usage ;; esac
 ID="$1"
@@ -66,6 +66,13 @@ if systemd_up; then
     ok "$GW stopped and disabled"
   else
     ok "$GW does not run"
+  fi
+  # Its port (deploy/taskdesk-gateway@.socket): let go, and free for the next person.
+  if [ -d "/etc/systemd/system/taskdesk-gateway@$U.socket.d" ]; then
+    run systemctl disable --now "taskdesk-gateway@$U.socket" >/dev/null 2>&1 || true
+    run rm -rf "/etc/systemd/system/taskdesk-gateway@$U.socket.d"
+    run systemctl daemon-reload
+    ok "taskdesk-gateway@$U.socket stopped and removed"
   fi
 else
   info "no systemd here: $GW skipped"

@@ -8,14 +8,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dreamshiftPaths from '../lib/dreamshift-paths.cjs';
+import { clip, clipDots, clipEnd } from '../lib/clip.mjs';
 
 const MAX = 600;
 const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
-// A forward cut never ends on the first half of an emoji (shortReply keeps both ends of a reply).
-const short = (s, n = MAX) => {
-  s = oneLine(s);
-  return s.length > n ? s.slice(0, n).replace(/[\uD800-\uDBFF]$/, '') + '…' : s;
-};
+const short = (s, n = MAX) => clipDots(oneLine(s), n + 1);
 
 // A request can come before or after a long paste. Keep the opening and give most of the space to the end.
 function shortReply(text) {
@@ -23,9 +20,8 @@ function shortReply(text) {
   if (s.length <= MAX) return s;
   const head = 100;
   const gap = ' … ';
-  // Drop a split surrogate pair at either cut.
-  const start = s.slice(0, head).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
-  const end = s.slice(-(MAX - head - gap.length)).replace(/^[\uDC00-\uDFFF]/, '').trimStart();
+  const start = clip(s, head).trimEnd();
+  const end = clipEnd(s, MAX - head - gap.length).trimStart();
   return start + gap + end;
 }
 
@@ -55,6 +51,8 @@ export function extract({ tasks, eventsOf, person = null, since, until = Date.no
       const win = e.at >= since && e.at <= until;
       if (e.kind === 'ask' || e.kind === 'done') {
         if (e.proposal) continue; // Dreamshift's own merge/split cards
+        // Not a done report: the orchestrator still decides on it or turned it back (shared/items/chatitem.ts doneStands).
+        if (e.kind === 'done' && (e.deciding === true || e.turnedBack === true)) continue;
         last = e;
         if (win) {
           if (e.kind === 'ask') { m.asks++; if (/^Waits for your Mac|^Run on your Mac/.test(e.question ?? '')) m.macWaits++; }

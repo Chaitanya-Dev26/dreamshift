@@ -19,7 +19,8 @@ process.env.PATH = `${bin}:${process.env.PATH}`;
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 beforeEach(() => fs.rmSync(file, { force: true }));
 
-const { fetchFiles, listPlaces, removePlace, savePlace } = await import('./places.ts');
+const { FORWARD, fetchFiles, listPlaces, removePlace, savePlace } = await import('./places.ts');
+const { TELEMETRY_OFF } = await import('./env.ts');
 
 const add = (name: string, n: number) => savePlace({ name, ssh: `user@192.0.2.${n}` });
 
@@ -85,4 +86,16 @@ test("a file from an SSH place is the place's, also when this computer has a fil
   fs.writeFileSync(path.join(dir, 'remote', f), 'new, the place');
   const [got] = await fetchFiles({ id: 'box', name: 'Build box', ssh: 'user@192.0.2.10' }, [f], 't1', null);
   assert.equal(fs.readFileSync(got, 'utf8'), 'new, the place');
+});
+
+test('a place name cut at 40 characters keeps whole characters', () => {
+  const p = add(`${'a'.repeat(39)}\u{1F600}tail`, 20);
+  assert.equal(p.name, 'a'.repeat(39));
+  assert.ok(!/[\uD800-\uDBFF]$/.test(p.name));
+});
+
+test('Claude Code on an SSH place gets every telemetry switch of the one list (env.ts TELEMETRY_OFF)', () => {
+  for (const k of Object.keys(TELEMETRY_OFF)) assert.ok(FORWARD.has(k), k);
+  // Never the Mac's own environment: paths and keys stay out.
+  for (const k of ['PATH', 'HOME', 'ANTHROPIC_API_KEY', 'GH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']) assert.equal(FORWARD.has(k), false, k);
 });

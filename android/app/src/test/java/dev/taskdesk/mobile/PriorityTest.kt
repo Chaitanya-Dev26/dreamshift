@@ -8,6 +8,15 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /** The rules of web/priority.ts (web/priority.test.ts), the list order and the in-app banner. */
 class PriorityTest {
@@ -92,5 +101,20 @@ class PriorityTest {
         assertNull(Priority.headsUp(listOf(task("r", TaskItem.PriorityMark(1.0, now - 1))), emptySet(), null, null, emptySet(), now).show)
         // A task put off in Later is not in Needs you: no banner.
         assertNull(Priority.headsUp(listOf(asks.copy(remindAt = now + 60_000)), emptySet(), null, null, emptySet(), now).show)
+    }
+
+    /** Undo of a priority change: every case of web/priority.cases.json, as web/priority.test.ts and the iPhone's. */
+    @Test fun `priority back puts back the priority before with the time it had left`() {
+        val file = Json.parseToJsonElement(javaClass.classLoader!!.getResource("priority.cases.json")!!.readText()).jsonObject
+        val at = file["now"]!!.jsonPrimitive.double
+        val cases = file["cases"]!!.jsonArray
+        assertTrue(cases.size >= 5)
+        for (c in cases.map { it.jsonObject }) {
+            val b = c["before"] as? JsonObject
+            val before = b?.let { TaskItem.PriorityMark(it["at"]!!.jsonPrimitive.double, it["until"]?.jsonPrimitive?.doubleOrNull) }
+            val back = c["back"]!!.jsonObject
+            val name = c["name"]!!.jsonPrimitive.content
+            assertEquals(name, Priority.Back(back["on"]!!.jsonPrimitive.boolean, back["minutes"]!!.jsonPrimitive.int), Priority.back(before, at))
+        }
     }
 }

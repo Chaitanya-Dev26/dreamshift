@@ -10,8 +10,8 @@
 // - live reads and changes: only for a request the iPhone signed (Face ID; checked here with the trusted key and this
 //   Mac's clock, each signature once) or that the person approved here with Touch ID (the helper's "confirm").
 import fs from 'node:fs';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
 import { type ItemChange, type ReleaseItem, changeLines, cleanChange, readChange, readRelease, sameItem } from './itemlogins.ts';
 import { hostMatch, siteOf } from './sitelogins.ts';
 import { type CardMeta, type CardSecrets, type ItemMeta, type ItemSecrets, slugOf } from './onepass.ts';
@@ -71,10 +71,7 @@ function loadVaults(): Saved {
   }
 }
 function saveVaults(s: Saved) {
-  fs.mkdirSync(path.dirname(tokensFile()), { recursive: true });
-  const tmp = `${tokensFile()}.${randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(s, null, 1), { mode: 0o600 });
-  fs.renameSync(tmp, tokensFile());
+  writeFileAtomic(tokensFile(), JSON.stringify(s, null, 1), { mode: 0o600 });
 }
 function helperCall(cmd: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
@@ -290,11 +287,7 @@ function loadSeen() {
 }
 function saveSeen() {
   if (!config) return;
-  const f = seenFile();
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  const tmp = `${f}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ person: config.person, vaults: Object.fromEntries([...seen].map(([slug, m]) => [slug, Object.fromEntries(m)])), paused: Object.fromEntries([...pausedUntil].filter(([, t]) => t > Date.now())) }), { mode: 0o600 });
-  fs.renameSync(tmp, f);
+  writeFileAtomic(seenFile(), JSON.stringify({ person: config.person, vaults: Object.fromEntries([...seen].map(([slug, m]) => [slug, Object.fromEntries(m)])), paused: Object.fromEntries([...pausedUntil].filter(([, t]) => t > Date.now())) }), { mode: 0o600 });
 }
 type Send = (m: Record<string, unknown>) => void;
 
@@ -387,10 +380,7 @@ function loadDone(): Record<string, Ran> {
 function saveDone(o: Record<string, Ran>) {
   const now = Date.now();
   for (const [k, v] of Object.entries(o)) if (now - (v?.at ?? 0) > 3 * 24 * 3600_000) delete o[k];
-  fs.mkdirSync(path.dirname(doneFile()), { recursive: true });
-  const tmp = `${doneFile()}.${randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(o), { mode: 0o600 });
-  fs.renameSync(tmp, doneFile());
+  writeFileAtomic(doneFile(), JSON.stringify(o), { mode: 0o600 });
 }
 const runningHere = new Set<string>();
 /** Runs `fn` for this request id only the first time; later calls get the first result (or "is running"). */

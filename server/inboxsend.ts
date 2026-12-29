@@ -17,11 +17,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DATA_DIR, broadcast } from './store.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
 import { setAside } from './setaside.ts';
 import { findThread, markSent, readInbox, updateThread, type InboxThread } from './inbox.ts';
 import { isMultiplayer, listPeople } from './people.ts';
+import { recipientsTooLong } from './inboxsync.ts';
+import { recipientsError } from '../kit/lib/inboxsync.mjs';
 import { cleanRemind, cleanSendAt, cleanZone, dueSends, followUpStep, pruneItems, remindAt, tooLate, undoSecondsOf, type FollowUp, type OutBody, type OutData, type OutItem, type UndoSeconds } from '../web/sendlater.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 export type { OutItem, FollowUp } from '../web/sendlater.ts';
 
@@ -55,7 +58,7 @@ export function readOut(person: string | null): OutData {
     const raw = JSON.parse(fs.readFileSync(fileOf(person), 'utf8')) as Partial<OutData>;
     data = { ...(raw.undoSeconds !== undefined ? { undoSeconds: undoSecondsOf(raw.undoSeconds) } : {}), items: Array.isArray(raw.items) ? raw.items : [], followups: Array.isArray(raw.followups) ? raw.followups : [] };
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(fileOf(person), e);
+    setAside(fileOf(person), e);
   }
   cache.set(k, data);
   return data;
@@ -65,16 +68,7 @@ export function readOut(person: string | null): OutData {
 function save(person: string | null, data: OutData) {
   data.items = pruneItems(data.items, clock());
   const file = fileOf(person);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  const fd = fs.openSync(tmp, 'w', 0o600);
-  try {
-    fs.writeSync(fd, JSON.stringify(data, null, 1));
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, JSON.stringify(data, null, 1), { mode: 0o600 });
   cache.set(person ?? '', data);
   broadcast({ type: 'inbox', person });
 }
@@ -89,20 +83,17 @@ export function setUndoSeconds(person: string | null, v: unknown): UndoSeconds {
   return data.undoSeconds;
 }
 
-// clip, not slice: a limit inside an emoji drops one character, never half a surrogate pair.
 const str = (v: unknown, max: number) => (typeof v === 'string' ? clip(v, max) : undefined);
-/** The person's send, only its known fields (exactly as typed: no trimming, Undo puts it back as it was). */
+/** The person's send, only its known fields (exactly as typed: no trimming, Undo puts it back as it was). A recipient
+ *  field longer than the one limit is refused, never cut: a cut address could be another real one. */
 function cleanBody(kind: 'reply' | 'compose', b: Record<string, unknown>): OutBody {
   const out: OutBody = {};
   const text = str(b.text, 50_000);
   if (text !== undefined) out.text = text;
-  for (const k of ['to', 'cc'] as const) {
-    const v = str(b[k], 4000);
-    if (v !== undefined) out[k] = v;
-  }
+  const many = recipientsTooLong(kind === 'compose' ? b : { to: b.to, cc: b.cc });
+  if (many) throw new Error(many);
+  for (const k of kind === 'compose' ? (['to', 'cc', 'bcc'] as const) : (['to', 'cc'] as const)) if (typeof b[k] === 'string') out[k] = b[k] as string;
   if (kind === 'compose') {
-    const bcc = str(b.bcc, 4000);
-    if (bcc !== undefined) out.bcc = bcc;
     const subject = str(b.subject, 500);
     if (subject !== undefined) out.subject = subject;
   } else {
@@ -150,6 +141,13 @@ export async function createSend(person: string | null, input: Record<string, un
     source = s.id;
     if (!body.text?.trim() && !body.subject?.trim()) throw new Error('Nothing to send: write a subject or a text.');
     if (!body.to?.trim()) throw new Error('Name who it goes to.');
+  }
+  // Every typed recipient is a mail address and there are not too many, checked as the send checks them (the kit's
+  // recipientsError), for a reply as for New mail: refused at Send, while the person still has
+  // the draft, never left out when it goes out (every app sends through here, also a Send later).
+  if (inbox.sources.find((x) => x.id === source)?.channel === 'email') {
+    const bad = recipientsError({ to: body.to, cc: body.cc, bcc: body.bcc });
+    if (bad) throw new Error(bad[0].toUpperCase() + bad.slice(1));
   }
   // Send later: the time the person picked (an instant, made in their own zone on their device). Else the undo window.
   let sendAt: number;
@@ -397,9 +395,10 @@ export async function settleFollowUps(person: string | null, now = clock()): Pro
   if (!changed) return 0;
   data.followups = keep;
   save(person, data);
-  for (const f of woke) {
+  // Reopen every due conversation before yielding to sync. A due reminder still in Done looks archived.
+  await Promise.all(woke.map(async (f) => {
     const t = findThread(person, f.thread);
-    if (!t) continue;
+    if (!t) return;
     const before = { state: t.state, unread: t.unread, snoozeUntil: t.snoozeUntil };
     try {
       const after = updateThread(person, t.id, { state: t.state === 'done' || t.state === 'fyi' || t.state === 'handled' ? 'needs' : t.state, unread: true, snoozeUntil: null }, 'person');
@@ -407,7 +406,7 @@ export async function settleFollowUps(person: string | null, now = clock()): Pro
     } catch (e) {
       console.error(`[inbox-out] remind ${f.thread}: ${(e as Error).message}`);
     }
-  }
+  }));
   return changed;
 }
 

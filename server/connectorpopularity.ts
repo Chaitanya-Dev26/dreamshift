@@ -20,6 +20,7 @@ import { DATA_DIR } from './store.ts';
 export { DOMAIN_RANKS_URL, KEEP_RANKS, LOW_USAGE_REACH, PICKS_SIZE, REACH_WEIGHT, SHARED_HOSTS, USAGE_FLOOR, hostOf, lowUsage, oneReachPerDomain, packageKey, popularityOf, rankOf, reachScore, readRanks, repoKey, trustedDomain, usageScore } from '../kit/lib/popularity.mjs';
 export type { Parts, Scored } from '../kit/lib/popularity.mjs';
 import { DOMAIN_RANKS_URL, readRanks } from '../kit/lib/popularity.mjs';
+import { writeFileAtomicAsync } from '../kit/lib/writeatomic.cjs';
 
 // --- The data ------------------------------------------------------------------------------------------------------
 
@@ -54,6 +55,8 @@ export class PopularityData implements PopularityLookup {
   private loaded: Promise<void> | null = null;
   private running: Promise<void> | null = null;
   private pending: { packages: Set<string>; repos: Set<string> } = { packages: new Set(), repos: new Set() };
+  /** When GitHub last refused for its hourly limit: the stars wait RETRY_MS, as the ranks do after a failed try. */
+  private starsLimited = 0;
   /** Goes up with every change (the catalog builds its rows again). */
   version = 0;
   private readonly dir: string;
@@ -102,7 +105,10 @@ export class PopularityData implements PopularityLookup {
         if (j?.v === 1) this.s = { v: 1, ranks: { ...NO_RANKS, ...j.ranks }, downloads: j.downloads ?? {}, stars: j.stars ?? {} };
       } catch {}
       try {
-        this.ranks = (await readRanks(new Blob([await fs.promises.readFile(this.ranksFile)]).stream())).ranks;
+        const url = this.ranksUrl();
+        // Never use saved ranks when reach is off (TASKDESK_DOMAIN_RANKS_URL=off) or from another list address.
+        if (url && (!this.s.ranks.url || this.s.ranks.url === url))
+          this.ranks = (await readRanks(new Blob([await fs.promises.readFile(this.ranksFile)]).stream())).ranks;
       } catch {}
       this.version++;
     })();
@@ -142,7 +148,7 @@ export class PopularityData implements PopularityLookup {
     const now = this.now();
     if (this.ranksDue(now)) return true;
     for (const p of this.pending.packages) if (this.stale(this.s.downloads[p])) return true;
-    for (const r of this.pending.repos) if (this.stale(this.s.stars[r])) return true;
+    if (now - this.starsLimited >= RETRY_MS) for (const r of this.pending.repos) if (this.stale(this.s.stars[r])) return true;
     return false;
   }
 
@@ -208,10 +214,7 @@ export class PopularityData implements PopularityLookup {
     // Kept as rank,domain lines (about 1.4 MB for the top 100,000), so a restart reads the same ranks back: a domain
     // per line alone would give each one its position, not its rank (the list has gaps).
     const lines = [...ranks.entries()].sort((a, b) => a[1] - b[1]).map(([d, r]) => `${r},${d}`);
-    await fs.promises.mkdir(this.dir, { recursive: true });
-    const tmp = `${this.ranksFile}.${process.pid}.tmp`;
-    await fs.promises.writeFile(tmp, `${lines.join('\n')}\n`);
-    await fs.promises.rename(tmp, this.ranksFile);
+    await writeFileAtomicAsync(this.ranksFile, `${lines.join('\n')}\n`);
     this.s.ranks = { at: this.now(), try: r0.try, url, etag: r.headers.get('etag'), modified: r.headers.get('last-modified'), bytes };
   }
 
@@ -262,23 +265,24 @@ export class PopularityData implements PopularityLookup {
   /** Stars of repositories the GitHub list does not carry (our setups, team files): GitHub's API without a token. */
   private async fetchStars() {
     const at = this.now();
+    if (at - this.starsLimited < RETRY_MS) return;
     for (const repo of [...this.pending.repos].filter((r) => this.stale(this.s.stars[r]))) {
       try {
         const j = (await this.getJson(GITHUB_REPO(repo))) as { stargazers_count?: unknown };
         this.s.stars[repo] = [typeof j?.stargazers_count === 'number' ? j.stargazers_count : null, at];
       } catch (e) {
         // Out of the 60 calls an hour without a token: the rest waits for the next round.
-        if ((e as { status?: number }).status === 403 || (e as { status?: number }).status === 429) break;
+        if ((e as { status?: number }).status === 403 || (e as { status?: number }).status === 429) {
+          this.starsLimited = at;
+          break;
+        }
         this.s.stars[repo] = [this.s.stars[repo]?.[0] ?? null, at];
       }
     }
   }
 
   private async save() {
-    await fs.promises.mkdir(this.dir, { recursive: true });
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    await fs.promises.writeFile(tmp, JSON.stringify(this.s));
-    await fs.promises.rename(tmp, this.file);
+    await writeFileAtomicAsync(this.file, JSON.stringify(this.s));
   }
 }
 

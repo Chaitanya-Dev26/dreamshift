@@ -6,11 +6,13 @@ import { PHONE_QUERY, useMedia } from "./useMedia.ts";
 import { ariaKeys, keyText, onlyModKey } from "./keys.ts";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { t as tt, useT } from "./i18n.ts";
+import { undoable } from "./undo.ts";
 import { api, type ProfilePicture } from "./api.ts";
 import { Avatar } from "./Team.tsx";
 import { firstChar, isMultiplayer, myId, personColor } from "./team.ts";
 import { forgetLinkChoice, linkChoice, rememberLinkChoice, type LinkHow } from "./links.ts";
-import { canNotify } from "./notify.ts";
+import type { canNotify } from "./notify.ts";
+import { Skeleton } from "./components/ui/skeleton.tsx";
 import { ensureWebPush, stopWebPush, webPushPossible } from "./webpush.ts";
 import { NOTIFY_KINDS, withKind } from "./notifykinds.ts";
 import { I } from "./icons.tsx";
@@ -19,7 +21,7 @@ import { useCatalogPage } from "./catalogstore.ts";
 import { catalogEntries, findRow, hitWhere, searchSettings, settingsRows, type SearchCtx } from "./settingssearch.ts";
 import { Badge, Button, InfoTip, StatusMark, Segmented, Switch, Kbd, shortNote, SearchField, SearchEmpty, Highlight } from "./ui.tsx";
 import { IconButton } from "./ui/parts.tsx";
-import { isTyping } from "./typing.ts";
+import { isTyping, escUsed } from "./typing.ts";
 import { Input } from "./components/ui/input.tsx";
 import { Label } from "./components/ui/label.tsx";
 
@@ -308,8 +310,7 @@ export function Settings({
   useLayoutEffect(() => {
     const on = (e: KeyboardEvent) => {
       if (e.key === "Escape" && document.activeElement === searchRef.current && qRef.current) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
+        escUsed(e);
         setQ("");
         return;
       }
@@ -713,25 +714,11 @@ export function LinkWhere() {
 }
 
 /** Browser notifications of this browser (the Mac app has none; the iPhone has its own switch). */
-export function BrowserNotify({ onChange }: { onChange: (on: boolean) => void }) {
+/** `state`: the app's reading of the permission (App.tsx, again on focus); `onRead` reads it again. */
+export function BrowserNotify({ state, onRead }: { state: ReturnType<typeof canNotify>; onRead: () => void }) {
   const tr = useT();
-  const [state, setState] = useState(() => canNotify());
-  const ask = () =>
-    void Notification.requestPermission().then((p) => {
-      setState(canNotify());
-      onChange(p === "granted");
-    });
-  // The browser says nothing when the person changes it in the site settings: read it again on demand and on return.
-  const recheck = () => {
-    const now = canNotify();
-    setState(now);
-    if (now === "on") onChange(true);
-  };
-  useEffect(() => {
-    const on = () => setState(canNotify());
-    window.addEventListener("focus", on);
-    return () => window.removeEventListener("focus", on);
-  }, []);
+  const ask = () => void Notification.requestPermission().then(onRead);
+  const recheck = onRead;
   return (
     <SetRow label={tr("This browser")} tip={tr("A system notification when a chat needs you and this tab is in the background")}>
       {state === "on" ? (
@@ -779,10 +766,11 @@ export function WebPushRow({ onEndpoint }: { /** this browser's subscription as 
         setEndpoint(null);
         fail(e);
       });
+  // App mounts this row only while the browser allows notifications (it reads the permission, #8453).
   useEffect(() => {
-    if (canNotify() === "on") void on();
+    void on();
   }, []);
-  if (!webPushPossible() || canNotify() !== "on") return null;
+  if (!webPushPossible()) return null;
   const test = () => {
     if (!endpoint) return;
     setNote({ text: tr("Sending…") });
@@ -804,7 +792,7 @@ export function WebPushRow({ onEndpoint }: { /** this browser's subscription as 
       )}
       {note && !note.warn && <span className="muted">{note.text}</span>}
       {endpoint === undefined ? (
-        <span className="muted">…</span>
+        <Skeleton shape="block" className="sk-badge" />
       ) : endpoint ? (
         <>
           <Badge tone="ok">{tr("On")}</Badge>
@@ -851,14 +839,14 @@ export function WebPushKinds({ endpoint }: { endpoint: string }) {
       live = false;
     };
   }, [endpoint]);
-  const flip = (id: string, on: boolean) => {
+  const flip = (id: string, on: boolean, title: string) => {
     if (!off) return;
     const before = off;
     const next = withKind(off, id, on);
     setOff(next);
     setError(null);
-    api
-      .webPushKinds(endpoint, next)
+    // Z puts back the kinds this browser had before.
+    undoable(tr(on ? "{name} on" : "{name} off", { name: tr(title) }), () => api.webPushKinds(endpoint, next), () => api.webPushKinds(endpoint, before).then((r) => setOff(r.off)))
       .then((r) => setOff(r.off))
       .catch((e) => {
         setOff(before);
@@ -868,7 +856,7 @@ export function WebPushKinds({ endpoint }: { endpoint: string }) {
   return (
     <SetGroup title={tr("What reaches this device")} foot={error ?? tr("What you turn off still waits in the app. This browser only.")}>
       {NOTIFY_KINDS.map((k) => (
-        <SetSwitch key={k.id} icon={KIND_MARK[k.id]} label={k.title} tip={k.detail} on={!!off && !off.includes(k.id)} disabled={!off} onChange={(on) => flip(k.id, on)} />
+        <SetSwitch key={k.id} icon={KIND_MARK[k.id]} label={k.title} tip={k.detail} on={!!off && !off.includes(k.id)} disabled={!off} onChange={(on) => flip(k.id, on, k.title)} />
       ))}
     </SetGroup>
   );

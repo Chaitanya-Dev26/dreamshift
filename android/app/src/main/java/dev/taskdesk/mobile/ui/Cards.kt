@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.material.icons.filled.Notifications
@@ -60,6 +61,7 @@ import dev.taskdesk.mobile.CardParts
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.height
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.runtime.DisposableEffect
@@ -215,8 +217,12 @@ private fun AskCard(card: ChatEvent, a: CardActions, runSecret: ((Int) -> Unit)?
     // The form field that takes the keyboard next (a field's Enter moves on); null: none asked.
     var focusField by remember(card.id) { mutableStateOf<Int?>(null) }
     fun withFields(reply: String) = CardParts.replyWithFields(labels, values, reply)
-    /** Sends the form: one "label: value" line per field. */
-    fun sendForm(all: List<String> = values) {
+    /** Sends the form: one "label: value" line per field. A value still in the reply box for the field it points at goes
+     *  along (never the message that was there before the form, ComposerLink.fieldText). */
+    fun sendForm(given: List<String> = values) {
+        val typed = link?.takeFieldDraft(key)
+        val all = if (typed == null) given else given.mapIndexed { k, x -> if (k == typed.first) typed.second else x }
+        if (typed != null) values = all
         if (all.none { it.isNotBlank() }) return
         link?.clear(key)
         a.answer(card, CardParts.fieldsReply(labels, all))
@@ -237,7 +243,8 @@ private fun AskCard(card: ChatEvent, a: CardActions, runSecret: ((Int) -> Unit)?
             }
             done(true)
         }
-        if (focus) { l.set(t); l.putDraft(values.getOrElse(i) { "" }) } else l.point(t)
+        l.pointField(t, focus)
+        if (focus && !l.holdsMessage()) l.putDraft(values.getOrElse(i) { "" })
     }
     // The reply box points at the first empty field once the card is there, without taking the focus.
     LaunchedEffect(card.id, link != null) {
@@ -254,9 +261,10 @@ private fun AskCard(card: ChatEvent, a: CardActions, runSecret: ((Int) -> Unit)?
         val l = link
         val t = l?.target()
         if (l != null && t != null && t.card == key && t.field != null) {
-            val v = l.takeDraft()
+            // The person's own message that waited in the box before the form came in stays there.
+            val typed = l.takeFieldDraft(key)
             l.clear(key)
-            val all = values.mapIndexed { k, x -> if (k == t.field && v.isNotEmpty()) v else x }
+            val all = values.mapIndexed { k, x -> if (k == typed?.first) typed.second else x }
             values = all
             a.answer(card, CardParts.replyWithFields(labels, all, reply))
             return
@@ -288,7 +296,7 @@ private fun AskCard(card: ChatEvent, a: CardActions, runSecret: ((Int) -> Unit)?
             approval != null -> CardTag(tr("Approval"), Icons.Filled.Lock, TagTone.lock)
             card.browser != null -> CardTag(tr("Sign-in"), Glyphs.Globe, TagTone.lock)
         }
-        if (!paged) Markdown(card.question.orEmpty(), card = true)
+        if (!paged) Markdown(card.question.orEmpty(), Modifier.semantics(mergeDescendants = true) { heading() }, card = true)
         card.context?.takeIf { it.isNotBlank() }?.let { Markdown(it, muted = true, card = true) }
         if (fields.isNotEmpty()) {
             val t = link?.target()
@@ -505,7 +513,7 @@ private fun PagedQuestions(card: ChatEvent, link: ComposerLink?, send: (String) 
     val multi = page.multi == true
     // The question with where the person is in the corner ("2 / 3"), like the decision stack's head.
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.weight(1f)) { Markdown(page.question, card = true) }
+        Box(Modifier.weight(1f)) { Markdown(page.question, Modifier.semantics(mergeDescendants = true) { heading() }, card = true) }
         Text(
             "${at + 1} / ${pages.size}", style = MaterialTheme.typography.bodySmall, color = p.inkFaint,
             modifier = Modifier.padding(top = 2.dp).semantics { contentDescription = tr("Question {n} of {of}", "n" to at + 1, "of" to pages.size) },
@@ -572,6 +580,7 @@ private fun PagedQuestions(card: ChatEvent, link: ComposerLink?, send: (String) 
 /** The icon of a proposal's tag (web PROPOSAL_ICON): a Bot takeover shows the Bot. */
 private fun proposalIcon(kind: String?): androidx.compose.ui.graphics.vector.ImageVector = when (kind) {
     "takeover" -> Glyphs.SmartToy
+    "teammate" -> Icons.Filled.Person
     "risky-login", "hard-site", "site-blocked" -> Glyphs.ErrorCircle
     "security-mode" -> Glyphs.Shield
     "merge" -> Glyphs.Merge
@@ -590,16 +599,18 @@ private fun ProposalCard(card: ChatEvent, a: CardActions) {
     val warns = kind == "risky-login" || kind == "hard-site" || kind == "site-blocked"
     val tag = when {
         kind == "takeover" -> tr("Handover from {name}", "name" to (card.proposal?.fromPerson?.takeIf { it.isNotEmpty() }?.let { dev.taskdesk.mobile.PeopleRules.name(it, emptyMap()) } ?: tr("Owner")))
+        kind == "teammate" -> tr("Message from {name}", "name" to (card.proposal?.fromPerson?.takeIf { it.isNotEmpty() }?.let { dev.taskdesk.mobile.PeopleRules.name(it, emptyMap()) } ?: ""))
         warns -> tr("Dreamshift warns")
         else -> tr("Dreamshift suggests")
     }
     val opts = card.options.orEmpty().mapIndexedNotNull { i, o -> if (o.isRemind) null else i to o }
     DecisionCard {
         CardTag(tag, proposalIcon(kind), if (warns) TagTone.warn else TagTone.info)
-        Markdown(card.question.orEmpty(), card = true)
+        Markdown(card.question.orEmpty(), Modifier.semantics(mergeDescendants = true) { heading() }, card = true)
         // A bug offer, a handover and a warning say what it means in their first paragraph; Server Security's three
         // choices say what each one does, in full.
-        if (kind == "security-mode") card.context?.takeIf { it.isNotBlank() }?.let { Markdown(it, muted = true, card = true) }
+        // A teammate's held message: all of what they sent.
+        if (kind == "security-mode" || kind == "teammate") card.context?.takeIf { it.isNotBlank() }?.let { Markdown(it, muted = true, card = true) }
         else if (kind == "bug" || kind == "takeover" || warns) card.context?.substringBefore("\n\n")?.trim()?.takeIf { it.isNotEmpty() }?.let {
             Text(it, style = MaterialTheme.typography.bodyMedium, color = p.inkMuted)
         }
@@ -640,7 +651,7 @@ private fun SplitCard(card: ChatEvent, a: CardActions) {
     val here = opts.indexOfFirst { it.replyText == "together" }.takeIf { it >= 0 } ?: 1
     DecisionCard {
         CardTag(tr("Suggested chat"), Glyphs.Split, TagTone.info)
-        Markdown(title, card = true)
+        Markdown(title, Modifier.semantics(mergeDescendants = true) { heading() }, card = true)
         if (whole) Markdown(brief, card = true)
         else Text(Cards.noMarks(brief), style = MaterialTheme.typography.bodyMedium, color = p.ink, maxLines = 3, overflow = TextOverflow.Ellipsis)
         if (whole && why.isNotEmpty()) Markdown(why, muted = true, card = true)

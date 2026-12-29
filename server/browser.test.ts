@@ -16,7 +16,7 @@ import type { LiveView as LiveViewT, ServerBrowser as ServerBrowserT } from './b
 // A throwaway data folder before anything reads it (people.json decides single-user or multiplayer).
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'td-browser-test-'));
 process.env.TASKDESK_DATA = path.join(TMP, 'data');
-const { LiveView, ServerBrowser, claimTab, onHandBack, findChrome, importLogin, navUrl, startEndpoint, desktopUA, webglArgs, hasGpu, profileNames, personProfiles, migrateDefaultProfile, ownedProfile, browserFor, activeProfileNames } = await import('./browser.ts');
+const { LiveView, ServerBrowser, claimTab, onHandBack, findChrome, importLogin, navUrl, startEndpoint, desktopUA, webglArgs, hasGpu, mockKeychainArgs, profileNames, personProfiles, migrateDefaultProfile, ownedProfile, browserFor, activeProfileNames } = await import('./browser.ts');
 const { reloadPeople, isMultiplayer, PEOPLE_FILE } = await import('./people.ts');
 
 const BIN = findChrome();
@@ -69,13 +69,17 @@ test('address bar: http(s) only', () => {
   assert.equal(navUrl('just words'), null);
   // A number or a version is searched, not opened as an IPv4 address (the URL parser makes 3.14 an IPv4 address).
   for (const w of ['3.14', '1.2.3', 'v1.2.3']) assert.equal(navUrl(w), null, w);
-  assert.equal(navUrl('10.0.0.1:80'), 'https://10.0.0.1:80/');
+  // The address bars' rule (web/omnibox.ts addressOf): an IP opens over http, like localhost.
+  assert.equal(navUrl('10.0.0.1:80'), 'http://10.0.0.1/');
+  assert.equal(navUrl('app.localhost:5173'), 'http://app.localhost:5173/');
+  assert.equal(navUrl('about:blank'), 'about:blank');
+  assert.equal(navUrl('https://example.com/?q=a b'), 'https://example.com/?q=a%20b');
   assert.match(desktopUA(150), /Chrome\/150\.0\.0\.0 Safari/);
   assert.doesNotMatch(desktopUA(150), /Headless/);
   assert.deepEqual(profileNames({ TASKDESK_BROWSER_PROFILES: 'default, Work examplecorp ../x' }), ['default', 'work', 'examplecorp']);
 });
 
-test('WebGL without a GPU: SwiftShader on a Linux host with no render node only (#5328)', () => {
+test('server browser flags: SwiftShader only on Linux without a GPU (#5328), mock Keychain only on macOS (#6292)', () => {
   const sw = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
   assert.deepEqual(webglArgs('linux', false), sw);
   assert.deepEqual(webglArgs('linux', true), []);
@@ -90,6 +94,7 @@ test('WebGL without a GPU: SwiftShader on a Linux host with no render node only 
   // ServerBrowser.args() carries them on this host, as webglArgs() says.
   const args = new ServerBrowser({ name: 'default', bin: path.join(TMP, 'no-chrome'), dir: path.join(TMP, 'args-profile') }).args();
   for (const a of sw) assert.equal(args.includes(a), webglArgs().includes(a), a);
+  assert.equal(args.includes('--use-mock-keychain'), process.platform === 'darwin');
   assert.equal(args.at(-1), 'about:blank');
 });
 
@@ -212,7 +217,7 @@ test('the Mac tunnel: /mac/<token> reaches the shared Chrome behind a Unix socke
   // Stand-in for the Mac: a second throwaway Chromium with a DevTools port on 127.0.0.1, put behind a Unix socket the
   // way the SSH reverse tunnel does it.
   const dir = path.join(TMP, 'mac-profile');
-  const mac = spawn(BIN!, [`--user-data-dir=${dir}`, '--headless=new', '--remote-debugging-port=0', '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+  const mac = spawn(BIN!, [`--user-data-dir=${dir}`, '--headless=new', '--remote-debugging-port=0', '--no-first-run', ...mockKeychainArgs, 'about:blank'], { stdio: 'ignore' });
   let port = 0;
   assert.ok(await until(() => {
     try {
@@ -365,7 +370,7 @@ test("browser_mac: an agent in the person's Chrome opens no file: page, uploads 
   await start();
   const { LIVE_VIDEO_DIR } = await import('./livevideo.ts');
   const dir = path.join(TMP, 'mac-profile-rules');
-  const mac = spawn(BIN!, [`--user-data-dir=${dir}`, '--headless=new', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+  const mac = spawn(BIN!, [`--user-data-dir=${dir}`, '--headless=new', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', '--no-first-run', ...mockKeychainArgs, 'about:blank'], { stdio: 'ignore' });
   let port = 0;
   assert.ok(await until(() => {
     try {
@@ -526,6 +531,11 @@ test('live view: a still page shows at once, also for a second viewer; clicks an
   // Scroll steps in a burst (a zoomed-in pan): waiting steps add up into one, none is lost.
   // One step first: the viewer's pixels are scaled to the page's, so the burst is measured in steps.
   const settled = async () => { let last = -1; for (let i = 0; i < 40; i++) { const y = await evalNum('scrollY'); if (y === last) return y; last = y; await new Promise((r) => setTimeout(r, 250)); } return last; };
+  // The touch drag can keep coasting to the bottom on some platforms. Let it settle, then start the wheel checks
+  // from the top so there is room to scroll.
+  await settled();
+  await evalNum('(window.scrollTo(0, 0), 0)');
+  assert.ok(await until(async () => (await evalNum('scrollY')) === 0), `scroll is back at the top before the wheel checks: ${await evalNum('scrollY')}`);
   const top0 = await settled();
   v2.send({ t: 'wheel', x: 200, y: 300, dx: 0, dy: 50 });
   assert.ok(await until(async () => (await evalNum('scrollY')) > top0), 'one wheel step scrolls');
@@ -535,8 +545,8 @@ test('live view: a still page shows at once, also for a second viewer; clicks an
   for (let i = 0; i < 20; i++) v2.send({ t: 'wheel', x: 200, y: 300, dx: 0, dy: 50 });
   assert.ok(await until(async () => (await evalNum('scrollY')) - before >= 19 * step), `wheel steps add up: ${(await evalNum('scrollY')) - before} of ${20 * step}`);
   v2.send({ t: 'viewport', on: false });
-  // The address bar refuses javascript:
-  v2.send({ t: 'nav', url: 'javascript:alert(1)' });
+  // The address bar refuses another scheme
+  v2.send({ t: 'nav', url: 'file:///etc/passwd' });
   assert.ok(await until(() => v2.got.some((x) => x.t === 'error' && /web address/.test(x.text))));
   probe.client.close();
   v1.close();
@@ -875,9 +885,15 @@ function jpegWidth(b64: string) {
 }
 
 test('live view: a still page gets one sharp picture; a change brings quick frames, then sharp again', { skip }, async (t) => {
-  await start();
+  const m = await start();
   const view = new LiveView('default', () => browser!.mux);
   const v = await viewer(view, pageUrl);
+  // The size below restarts the screencast; Chrome refuses that while the tab still loads ("Not attached to an active
+  // page"), so it goes to the tab once it has loaded.
+  assert.ok(await until(() => lastState(v)?.url === pageUrl));
+  const tab = await probeTab(m, pageUrl);
+  assert.ok(await until(async () => (await tab.read('document.readyState').catch(() => '')) === 'complete'), 'the tab did not load');
+  tab.close();
   v.send({ t: 'size', ack: true, w: 800, h: 600, dpr: 2 });
   const acked = new Set<unknown>();
   const ack = setInterval(() => { for (const x of v.got) if (x.t === 'frame' && !acked.has(x)) { acked.add(x); v.send({ t: 'ack' }); } }, 20);
@@ -1213,6 +1229,44 @@ test('live view touch drag: a screenshot clearing inputK mid-drag does not re-pr
   assert.equal(view.touchK, null);
 });
 
+test('address bar: ↵ opens or searches as the list under it shows (looksLikeUrl), another scheme is refused', async () => {
+  const view = new LiveView('default', () => null) as any;
+  let opened = '';
+  view.client = { closed: false };
+  view.session = 's1';
+  view.cdp = { call: async (_method: string, params: any) => { opened = params.url; return {}; } };
+  const go = async (url: string) => {
+    opened = '';
+    await view.input({}, { t: 'nav', url });
+    return opened;
+  };
+  assert.equal(await go('TypeError: x is not a function'), 'https://duckduckgo.com/?q=TypeError%3A%20x%20is%20not%20a%20function');
+  assert.equal(await go('site:github.com dreamshift'), 'https://duckduckgo.com/?q=site%3Agithub.com%20dreamshift');
+  assert.equal(await go('localhost:5173'), 'http://localhost:5173/');
+  assert.equal(await go('about:blank'), 'about:blank');
+  await assert.rejects(go('chrome://settings'), /web address/);
+});
+
+test('live view: a restart Chrome refuses (the tab moves to another process) is tried again, the pictures come back', async () => {
+  const view = new LiveView('default', () => null) as any;
+  let starts = 0;
+  view.client = { closed: false };
+  view.session = 's1';
+  view.casting = true;
+  view.cdp = {
+    call: async (method: string) => {
+      if (method === 'Page.startScreencast' && ++starts === 1) throw new Error('Not attached to an active page');
+      return {};
+    },
+  };
+  const v = { ws: { readyState: WebSocket.OPEN, send: () => {} }, fit: null };
+  view.viewers.add(v);
+  // The viewer zooms in: the screencast stops and starts again at the new size.
+  await view.input(v, { t: 'size', w: 800, h: 600, dpr: 2, zoom: 2 });
+  assert.ok(await until(() => view.casting, 3_000), 'the live view stays frozen');
+  assert.equal(starts, 2);
+});
+
 test('live view snapshot: a pending initial snapshot does not block pointer input', async () => {
   const view = new LiveView('default', () => null) as any;
   const clicks: string[] = [];
@@ -1241,4 +1295,43 @@ test('live view snapshot: a pending initial snapshot does not block pointer inpu
   assert.deepEqual(clicks, ['mousePressed'], 'click reached the page while snapshot() was still pending');
   releaseShot();
   await snap;
+});
+
+test('live view remove: closing the last active viewer while a parked viewer remains unpauses agents and stops screencast', async () => {
+  let paused = false;
+  const mux = { get paused() { return paused; }, setPaused(on: boolean) { paused = on; }, agentActive: () => false, listClients: () => [] };
+  const calls: string[] = [];
+  const view = new LiveView('default', () => mux as any) as any;
+  view.client = { closed: false };
+  view.session = 's1';
+  view.casting = true;
+  view.cdp = { call: async (method: string) => (calls.push(method), {}) };
+  const parked = { ws: { readyState: WebSocket.OPEN, send: () => {} }, fit: null, parked: true };
+  const active = { ws: { readyState: WebSocket.OPEN, send: () => {} }, fit: { w: 390, h: 700, dpr: 2, mobile: true } };
+  view.viewers.add(parked);
+  view.viewers.add(active);
+  await view.input(active, { t: 'pause', on: true, task: 't1' });
+  assert.equal(paused, true);
+  await view.remove(active);
+  assert.deepEqual([paused, view.manualPause, view.takenFrom, view.casting], [false, false, null, false]);
+  assert.ok(calls.includes('Page.stopScreencast'));
+  assert.ok(!calls.includes('Page.startScreencast'));
+});
+
+test("live view: closing the watched tab shows the chat's other tab, not the newest tab of another chat", async () => {
+  const view = new LiveView('default', () => null) as any;
+  const attached: string[] = [];
+  // Chrome has no tab a2 any more (alive), so the view picks another.
+  view.cdp = { call: async (method: string, params: any) => (method === 'Target.getTargets' ? { targetInfos: [] } : method === 'Target.attachToTarget' ? (attached.push(params.targetId), { sessionId: `s-${params.targetId}` }) : {}) };
+  // Chat A's tab, then a tab chat B's agent opened, then chat A's second tab, the one shown.
+  for (const [id, task] of [['a1', 'chat-a'], ['b1', 'chat-b'], ['a2', 'chat-a']]) {
+    view.tabs.set(id, { id, url: `https://example.com/${id}`, title: id });
+    claimTab('default', id, task);
+  }
+  view.target = 'a2';
+  view.session = 's-a2';
+  view.viewers.add({ ws: { readyState: WebSocket.OPEN, bufferedAmount: 0, send: () => {} }, fit: null });
+  view.onEvent('Target.targetDestroyed', { targetId: 'a2' });
+  await view.busy;
+  assert.deepEqual(attached, ['a1']);
 });

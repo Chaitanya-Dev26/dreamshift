@@ -31,6 +31,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { CONFIG_DIR } from './util.mjs'
+import { writeFileAtomic } from './writeatomic.cjs'
 import { DEFAULT_APP, appProblem, installUrl } from './githubapp.mjs'
 
 export { DEFAULT_APP, appProblem, installUrl }
@@ -73,9 +74,7 @@ export function setApp(app, { file = TOKEN_FILE, cli = ghCli } = {}) {
   const before = appFor(file)
   if (next && next.clientId !== DEFAULT_APP.clientId) {
     fs.mkdirSync(path.dirname(conf), { recursive: true, mode: 0o700 })
-    const tmp = `${conf}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 })
-    fs.renameSync(tmp, conf)
+    writeFileAtomic(conf, JSON.stringify(next, null, 2), { mode: 0o600 })
   } else {
     fs.rmSync(conf, { force: true })
   }
@@ -112,6 +111,7 @@ async function post(url, params, fetchImpl = fetch) {
 
 async function api(token, route, fetchImpl = fetch) {
   const res = await fetchImpl(`https://api.github.com${route}`, {
+    signal: AbortSignal.timeout(REQUEST_MS),
     headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'User-Agent': 'taskdesk', 'X-GitHub-Api-Version': '2022-11-28' },
   })
   if (!res.ok) throw new Error(`GitHub ${route}: ${res.status}`)
@@ -130,9 +130,7 @@ export function loadToken(file = TOKEN_FILE) {
 
 function saveToken(t, file = TOKEN_FILE) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-  const tmp = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify(t, null, 2), { mode: 0o600 })
-  fs.renameSync(tmp, file)
+  writeFileAtomic(file, JSON.stringify(t, null, 2), { mode: 0o600 })
 }
 
 /**

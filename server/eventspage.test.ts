@@ -15,7 +15,7 @@ process.env.TASKDESK_MOBILE = '0';
 const store = await import('./store.ts');
 const { callApi } = await import('./tools.ts');
 const { LOCAL_CTX } = await import('./ctx.ts');
-const { foldSteps } = await import('./foldedchat.ts');
+const { foldedPage, foldSteps } = await import('./foldedchat.ts');
 const { slimEvents } = await import('./mobile.ts');
 type ChatEvent = ReturnType<typeof store.getEvents>[number];
 
@@ -42,7 +42,9 @@ test("the chat's end: the last events, and how many are older", () => {
   assert.equal(all.older, 0);
 });
 
-test('the end brings the newest older question and done card along, in chat order', () => {
+// The wiring of the shared rule (web/chattail.ts chatEnd, cases web/chatend.cases.json): the end brings the open cards
+// along, `from` is where the page's own run starts, and an older page brings none.
+test('the end brings the newest older question and done card along; an older page brings no card', () => {
   const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm' });
   store.addEvent(t.id, card);
   store.addEvent(t.id, done);
@@ -53,30 +55,7 @@ test('the end brings the newest older question and done card along, in chat orde
   assert.equal(p.older, 2);
   // The next older page starts before the page's own run, not before the cards it brought along.
   assert.equal(p.from, p.events[2].id);
-  assert.deepEqual(texts(store.eventsPage(t.id, { limit: 10, before: p.from }).events), ['ask', 'done', 'ask', 'm0']);
-  // No older card of a kind the page already has.
-  store.addEvent(t.id, card);
-  assert.deepEqual(texts(store.eventsPage(t.id, { limit: 2 }).events), ['done', 'm2', 'ask']);
-});
-
-test('the end also brings the newest older decision stack along, in chat order', () => {
-  const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm' });
-  store.addEvent(t.id, stack);
-  for (let i = 0; i < 4; i++) say(t.id, `m${i}`);
-  const p = store.eventsPage(t.id, { limit: 2 });
-  assert.deepEqual(texts(p.events), ['stack', 'm2', 'm3']);
-  assert.equal(p.older, 2);
-});
-
-test('the end also brings a suggestion that still waits, before a newer question', () => {
-  const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm' });
-  const split = { ...card, proposal: { kind: 'split' as const, title: 'Docs', brief: 'b' } };
-  store.addEvent(t.id, split);
-  store.addEvent(t.id, { ...split, answered: true });
-  store.addEvent(t.id, { ...card, answered: true });
-  for (let i = 0; i < 3; i++) say(t.id, `m${i}`);
-  const p = store.eventsPage(t.id, { limit: 1 });
-  assert.deepEqual([p.events.map((e) => store.rawEvents(t.id).findIndex((x) => x.id === e.id)), p.older], [[0, 2, 5], 3]);
+  assert.deepEqual(texts(store.eventsPage(t.id, { limit: 2, before: p.from }).events), ['ask', 'm0']);
 });
 
 test('older pages: the events before an event, until the start', () => {
@@ -116,11 +95,27 @@ test('folded pages hold whole turns, and a short one reads on until it has enoug
   assert.deepEqual([rows(end), end.older], [['q3', 'fold', 'a3'], 10]);
   const before = await get(id, `limit=3&before=${end.from}&folded=1`);
   assert.deepEqual(rows(before), ['q2', 'fold', moved, 'a2']);
-  assert.deepEqual(rows(await get(id, 'tail=4&folded=1')), ['q1', 'fold', 'a1', 'q2', 'fold', moved, 'a2', 'q3', 'fold', 'a3']);
+  // Reads on in proportion to the rows it got (three of four), not fourfold: the turn before is enough here.
+  assert.deepEqual(rows(await get(id, 'tail=4&folded=1')), ['q2', 'fold', moved, 'a2', 'q3', 'fold', 'a3']);
   // A fold's id leads on without folding too, and opens its steps, the same on the phones.
   const fold = before.events[1].id;
   assert.deepEqual(rows(await get(id, `limit=2&before=${fold}`)), ['a1', 'q2']);
   assert.deepEqual([await get(id, `fold=${fold}`), foldSteps(store.getTask(id)!, fold, slimEvents)].map((l) => (l as ChatEvent[]).length), [2, 2]);
+});
+
+test("the phones' page: the chat's end in the phone's shape (a step without its input), folded like the web's", () => {
+  const id = chat(0);
+  store.updateTask(id, { status: 'input' });
+  for (const n of [1, 2]) {
+    ask(id, `q${n}`);
+    store.addEvent(id, step);
+    store.addEvent(id, step);
+    say(id, `a${n}`);
+  }
+  const p = foldedPage(store.getTask(id)!, { limit: 3 }, slimEvents);
+  assert.deepEqual([rows(p as { events: ChatEvent[] }), p.older], [['q2', 'fold', 'a2'], 4]);
+  const whole = foldedPage({ ...store.getTask(id)!, busy: true, status: 'working' } as never, { limit: 2 }, slimEvents);
+  assert.ok((whole.events as ChatEvent[]).some((e) => e.kind === 'tool' && !('input' in e)), 'a step of the running turn goes out slim');
 });
 
 test('a chat opened inside a running turn: a short page, and the older rows once that turn has ended and folded', async () => {
@@ -146,16 +141,6 @@ test('a chat opened inside a running turn: a short page, and the older rows once
   const up = await get(id, `limit=3&before=${open.from}&folded=1`);
   assert.deepEqual([rows(up), up.older], [['q1', 'fold', 'a1', 'q2', 'tool'], 0]);
   assert.deepEqual(rows(await get(id, `limit=2&before=${short.from}&folded=1`)), ['tool']);
-});
-
-test('hidden events are in no page and do not count', () => {
-  const id = chat(6);
-  const evs = store.getEvents(id);
-  store.patchEvent(id, evs[4].id, { hidden: 'rewound' });
-  store.patchEvent(id, evs[1].id, { hidden: 'cancelled' });
-  const p = store.eventsPage(id, { limit: 3 });
-  assert.deepEqual(texts(p.events), ['m2', 'm3', 'm5']);
-  assert.equal(p.older, 1);
 });
 
 test('the version moves with every new or changed event', () => {
@@ -202,4 +187,13 @@ test('a version of another process or a bad one asks for a reload', () => {
   for (const bad of [`zzzzzzzz.${rev}`, 'nonsense', `${store.eventsVersion(id).split('.')[0]}.999999`, `${store.eventsVersion(id).split('.')[0]}.-1`]) {
     assert.ok('reset' in store.eventsSince(id, bad), bad);
   }
+});
+
+test('eventBefore: the visible event before one, without a copy of the chat', () => {
+  const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm' });
+  const a = say(t.id, 'a');
+  store.patchEvent(t.id, say(t.id, 'rewound').id, { hidden: 'rewound' });
+  const retry = store.addEvent(t.id, { kind: 'status', text: 'Trying again in 30 s (2/3).' });
+  assert.equal(store.eventBefore(t.id, retry.id)?.id, a.id, 'skips the hidden one');
+  assert.equal(store.eventBefore(t.id, a.id), undefined, 'the first has none');
 });

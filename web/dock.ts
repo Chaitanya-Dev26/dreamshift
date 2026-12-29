@@ -1,11 +1,14 @@
 // The open cards (docs/cards.md §1): what in a task needs the person. They show at the end of the chat's stream, right
 // above the reply box. Which ones, given the task's events. Pure, tested in dock.test.ts.
+import { doneStands, movesOn, openDoneAt } from '../shared/items/chatitem.ts';
+export { movesOn };
 import { perList } from './evcache.ts';
 import type { ChatEvent, NextStep } from './api.ts';
-import { noMarks } from './headline.ts';
+import { plainLines } from './headline.ts';
 import { isPagedAnswer } from './multiask.ts';
 import { monitorStackOf, openStackOf, type StackEv } from './stack.ts';
 import { proposalShown } from './takeover.ts';
+import { plainInput } from './textin.ts';
 
 type Ev<K extends ChatEvent['kind']> = Extract<ChatEvent, { kind: K }>;
 export type AskEv = Ev<'ask'>;
@@ -27,21 +30,24 @@ export type Dock = {
 export const isOpenAsk = (e: ChatEvent): e is AskEv => e.kind === 'ask' && askIsOpen(e);
 export const askIsOpen = (e: AskEv): boolean => !e.answered && !e.closed && !e.hidden && !(e as { deciding?: boolean }).deciding;
 
-/** A person's message that moves the work on (the done card is then no longer open): not a question only (wait), not
- *  an Explain, not a question the agent only answered, and not a voice message in which nothing was said (the service
- *  gives it to nobody, as for the open question card: `closesCard`). Dreamshift's note of a person's act (`handover`: a
- *  merge) counts as theirs (`asks`, stamped by the service when the turn ends: the task went back to its done card,
- *  server runner.ts). */
-export const movesOn = (e: ChatEvent): boolean =>
-  e.kind === 'user' && !e.hidden && (e.by === 'person' || e.by === 'coordinator' || !!e.handover) && !e.explain && !e.asks && e.mode !== 'wait' && e.voice?.state !== 'empty';
-
-/** The newest done card when no person message moved on after it and none of its next steps was chosen. */
+/** The newest done card when no person message moved on after it and none of its next steps was chosen
+ *  (`openDoneAt`, the one rule of shared/items/chatitem.ts). */
 export function openDoneOf(events: ChatEvent[]): DoneEv | null {
+  const i = openDoneAt(events);
+  return i < 0 ? null : (events[i] as DoneEv);
+}
+
+/** What the priority peek (Peek.tsx) shows of a chat: its newest open question card (`askIsOpen`), done report or
+ *  error, whichever came last. Rewound events, a question still deciding and a done card that does not stand
+ *  (`doneStands`: still deciding, turned back) are passed over, so what came before them still shows. The phones' quick
+ *  answer (iOS `DockRules.peekAsk`, Android `Cards.peekAsk`) stops at the same rows; all three run the "peek" cases of
+ *  web/dock.cases.json. */
+export function peekEventOf(events: readonly ChatEvent[]): AskEv | DoneEv | Ev<'error'> | null {
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (e.hidden) continue;
-    if (movesOn(e)) return null;
-    if (e.kind === 'done') return e.chosen === undefined && !e.chosenMany?.length && !e.closed ? e : null;
+    if (e.kind === 'ask' && askIsOpen(e)) return e;
+    if ((e.kind === 'done' && doneStands(e)) || e.kind === 'error') return e;
   }
   return null;
 }
@@ -50,22 +56,72 @@ export function openDoneOf(events: ChatEvent[]): DoneEv | null {
  *  question the agent only answers or a voice message whose transcript is not ready yet). The card goes off the screen at once, before
  *  the service's copy says `answered`. Not an Explain, not Dreamshift's or an agent's messages, not a voice message in
  *  which nothing was said (the service gives it to nobody). */
-const closesCard = (e: ChatEvent): boolean => e.kind === 'user' && !e.hidden && !e.explain && e.by === 'person' && e.voice?.state !== 'empty';
+const closesCard = (e: ChatEvent): e is Ev<'user'> => e.kind === 'user' && !e.hidden && !e.explain && e.by === 'person' && e.voice?.state !== 'empty';
 
-/** The open question cards a person's message below them answers: every one before the newest such message. */
+/** Open bug-report offer cards (`proposal.kind === 'bug'`) superseded by a later done report (`doneStands`) or by a person's direct
+ *  message while no plain question card consumed that message, mapped to their close reason. */
+export function supersededBugOffers(events: readonly ChatEvent[]): Map<string, 'No longer needed.' | 'Closed with the done report.'> {
+  const out = new Map<string, 'No longer needed.' | 'Closed with the done report.'>();
+  let waitingPlain: AskEv[] = [];
+  let openBugs: string[] = [];
+  for (const e of events) {
+    if (e.hidden) continue;
+    if (e.kind === 'ask') {
+      const plainTakesReply =
+        !e.proposal &&
+        !e.closed &&
+        !e.byOrchestrator &&
+        !e.watch?.done &&
+        !e.approval?.done &&
+        !(e as { deciding?: boolean }).deciding &&
+        !(e as { macJob?: boolean }).macJob &&
+        !(e as { signIn?: unknown }).signIn &&
+        !(e.answered && e.commands.length > 0 && e.options.length === 0);
+      if (plainTakesReply) waitingPlain.push(e);
+      else if (e.proposal?.kind === 'bug' && askIsOpen(e)) openBugs.push(e.id);
+    } else if (e.kind === 'activity' && e.act === 'remind') {
+      waitingPlain = waitingPlain.filter((a) => !a.answered);
+    } else if (e.kind === 'done' && doneStands(e)) {
+      // Only the done report closes them (the service's report_done, once the orchestrator took it: `doneStands`).
+      for (const id of openBugs) out.set(id, 'Closed with the done report.');
+      openBugs = [];
+      waitingPlain = [];
+    } else if (closesCard(e)) {
+      if (waitingPlain.length) {
+        waitingPlain = waitingPlain.filter((a) => !!e.asks && sideQuestion(a, e.text));
+      } else {
+        for (const id of openBugs) out.set(id, 'No longer needed.');
+        openBugs = [];
+      }
+    }
+  }
+  return out;
+}
+
+/** The open question cards (and superseded bug-report offer cards) a person's message or done card below them closes. */
 // Once per events list (web/evcache.ts): the chat, its dock and the app shell ask for the same list. The web's lists never
 // change in place; the server, whose events are patched in place, uses neither.
 export const answeredBelow = perList(answeredWalk);
 function answeredWalk(events: ChatEvent[]): Set<string> {
   const out = new Set<string>();
   const last = events.findLastIndex(closesCard);
-  for (let i = 0; i < last; i++) if (isOpenAsk(events[i]) && !(events[i] as AskEv).proposal) out.add(events[i].id);
+  // A reply answers the newest open question card above it: older open ones (a Mac-waiting card beside a newer ask)
+  // stay open. Already answered cards stay in the running, so the service's later `answered` patch does not shift it.
+  for (let i = last - 1; i >= 0; i--) {
+    const e = events[i];
+    if (!e.hidden && e.kind === 'ask' && !(e as AskEv).proposal) {
+      out.add(e.id);
+      break;
+    }
+  }
+  for (const id of supersededBugOffers(events).keys()) out.add(id);
   return out;
 }
 
 /** The open cards. `live`: the task is not archived (an archived task has none, but a takeover card offered to me:
  *  its owner may archive it after the offer, and it is my only way to take it). `me`: the viewer (null: single-user);
- *  a task takeover card shows only to the person it is offered to (takeover.ts). */
+ *  a task takeover card shows only to the person it is offered to, a teammate's held message only to the owner, first
+ *  of all, the oldest first (takeover.ts). The same order on the iPhone (ChatModel) and Android (Dock.kt). */
 export const dockOf = perList(dockWalk, (live: boolean, me: string | null = null) => `${live}|${me ?? ''}`);
 function dockWalk(events: ChatEvent[], live: boolean, me: string | null = null): Dock {
   if (!live) {
@@ -74,6 +130,10 @@ function dockWalk(events: ChatEvent[], live: boolean, me: string | null = null):
   }
   const byMsg = answeredBelow(events);
   const open = events.filter((e): e is AskEv => isOpenAsk(e) && !byMsg.has(e.id) && proposalShown(e.proposal, me));
+  // A teammate's message waits for my OK (takeover.ts proposalShown: mine alone): before the agent's own question, which
+  // it may answer.
+  const held = open.find((a) => a.proposal?.kind === 'teammate');
+  if (held) return { asks: [], proposal: held, done: null };
   const asks = open.filter((a) => !a.proposal);
   if (asks.length) return { asks: asks.slice(-1), proposal: null, done: null };
   const stack = openStackOf(events);
@@ -144,7 +204,6 @@ export function cardFolded(cardId: string, sent: number, f: CardFold): boolean {
   return sent > 0 || f.fold === cardId;
 }
 
-/** What the folded line of the open card says. `t`: the app's translator (Dock.tsx passes useT's). */
 /** Tab and Shift+Tab in a card's form field go to the next or the previous field (#5733): the field's mic sits between
  *  them in the page, and a letter typed after Tab landed on the mic ran the chat's one-key shortcuts (E archived the
  *  chat). Null at the ends: there the browser's own Tab order goes on (to Send, or before the form). */
@@ -153,11 +212,6 @@ export function fieldTabTarget(index: number, count: number, back: boolean): num
   return to >= 0 && to < count ? to : null;
 }
 
-export function foldLineText(card: AskEv | DoneEv, t: (k: string, v?: Record<string, string>) => string = (k, v) => k.replace(/\{(\w+)\}/g, (_, n) => v?.[n] ?? '')): string {
-  if (card.kind === 'done') return t('Done · {text}', { text: firstLine(card.summary) });
-  if (card.proposal?.kind === 'risky-login' || card.proposal?.kind === 'hard-site' || card.proposal?.kind === 'site-blocked') return t('Dreamshift warns · {text}', { text: firstLine(card.question) });
-  return card.proposal ? t('Dreamshift suggests · {text}', { text: firstLine(card.question) }) : firstLine(card.question);
-}
 /** What a card folded in the chat shows (docs/cards.md "Folded cards"): its kind's icon, the question (or the done
  *  card's first line) and, on the right, what came of it. `answer` is the person's own text (picked labels, their
  *  note); `answerKey` a status to translate (`n` fills "{n}"). Shared with the phones: cardfold.cases.json "line". */
@@ -192,9 +246,8 @@ export function foldLine(card: AskEv | DoneEv, answer?: { picked?: number[]; not
   if (labels.length) return { ...base, answer: withNote(labels, answer.note) };
   return { ...base, answerKey: 'You replied below' };
 }
-// The first line with text, without Markdown marks: `_` only as emphasis, so `parse_date` keeps it (`noMarks`, as the
-// done card's headline), and `#`/`>` only where they start a heading or a quote, so "#4512" and "a > b" keep theirs.
-const firstLine = (t: string): string => t.split('\n').map((l) => noMarks(l.replace(/^\s*(?:>\s*|#{1,6}(?:\s+|$))*/, '')).trim()).find(Boolean) ?? '';
+// The first line with text, without Markdown marks (`plainLines` of headline.ts).
+const firstLine = (t: string): string => plainLines(t)[0] ?? '';
 
 type CardShape = Pick<AskEv, 'options' | 'input' | 'commands' | 'browser'> & { proposal?: unknown; question?: string; more?: AskEv['more'] };
 
@@ -202,9 +255,10 @@ type CardShape = Pick<AskEv, 'options' | 'input' | 'commands' | 'browser'> & { p
 export const wantsText = (a: CardShape): boolean =>
   !a.proposal && (!!a.input || (a.options.every((o) => o.kind === 'remind') && a.commands.length === 0 && !a.browser));
 
-/** A question mark outside code and links: the message asks something (server asks.ts uses the same rule). */
+/** A question mark outside code and links, also the Persian and Arabic "؟" and the full-width one of a Chinese or
+ *  Japanese keyboard (plainInput): the message asks something (server asks.ts uses the same rule). */
 export function asksSomething(text: string): boolean {
-  return text.replace(/```[\s\S]*?```|`[^`]*`|https?:\/\/\S+/g, '').includes('?');
+  return /[?؟]/.test(plainInput(text.replace(/```[\s\S]*?```|`[^`]*`|https?:\/\/\S+/g, '')));
 }
 
 /**

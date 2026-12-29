@@ -7,6 +7,14 @@ import SwiftUI
 /// people (`whoShown`); a tap opens the to-do, a swipe marks it done. What agents do (a task's own issue) never shows
 /// (`forPeople`). Same words and rules as web/issues.ts.
 enum IssueRules {
+    /// A new to-do's page closes only once the add went through (web `addThenClear`): a failed add keeps the page open
+    /// with the typed title, and its error shows there. True when it was added.
+    static func addThenClose(_ error: String?, close: () -> Void) -> Bool {
+        guard error == nil else { return false }
+        close()
+        return true
+    }
+
     static func previousFields(_ i: Issue, keys: Set<String>) -> [String: Any] {
         let values: [String: Any] = [
             "title": i.text, "notes": i.notes ?? "", "status": i.status, "priority": i.priority,
@@ -16,6 +24,42 @@ enum IssueRules {
             "blockedBy": i.blockedBy ?? [], "agentWhenReady": i.agentWhenReady ?? false
         ]
         return values.filter { keys.contains($0.key) || ($0.key == "remind" && keys.contains("due")) }
+    }
+
+    /// A new group's key from its name (web/issues.ts groupKeyFor, the "groupKeys" cases of web/issues.cases.json):
+    /// initials of several words, else the first letters, a letter first, made unique against `taken` with a digit.
+    static func groupKeyFor(_ name: String, taken: [String]) -> String {
+        let plain = String(CatalogRules.asciiLower(name).unicodeScalars.map { ("a" ... "z").contains($0) || ("0" ... "9").contains($0) ? Character($0) : " " })
+        let words = plain.split(separator: " ").map(String.init)
+        var base = (words.count > 1 ? String(words.map { $0.prefix(1) }.joined().prefix(4)) : String((words.first ?? "g").prefix(3))).uppercased()
+        if !(base.unicodeScalars.first.map { ("A" ... "Z").contains($0) } ?? false) { base = String(("G" + base).prefix(4)) }
+        if base == "I" { base = "IS" }
+        var k = base
+        var n = 2
+        while taken.contains(k) { k = "\(base)\(n)"; n += 1 }
+        return k
+    }
+
+    /// The spaces of JavaScript's `\s`, which the web's rule folds.
+    private static let spaces = "[\(TextIn.jsSpace)]+"
+
+    /// A group's key as a person may type it (web/issues.ts isGroupKey): 1 to 6 capital letters or digits, a letter first.
+    static func isGroupKey(_ k: String) -> Bool { k.range(of: "^[A-Z][A-Z0-9]{0,5}$", options: .regularExpression) != nil }
+
+    /// The colours a group or tag can have (web/todos.ts GROUP_COLORS), and a new one's: the first not in use (nextColor).
+    static let groupColors = ["#2563eb", "#16a34a", "#d97706", "#9333ea", "#dc2626", "#0891b2", "#db2777", "#65a30d"] // i18n-ignore: colours
+    static func nextColor(_ used: [String]) -> String { groupColors.first { !used.contains($0) } ?? groupColors[used.count % groupColors.count] }
+
+    /// A label's name (`max` 30, web/issues.ts cleanLabel) or a group's (40, web/todos.ts cleanGroupName): one line,
+    /// spaces folded, trimmed, never half an emoji; nil when nothing is left (the "cleanNames" cases).
+    static func cleanName(_ v: String?, max: Int) -> String? {
+        guard let v else { return nil }
+        let s = v.replacingOccurrences(of: Self.spaces, with: " ", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        let u = Array(s.utf16)
+        guard u.count > max else { return s.isEmpty ? nil : s }
+        let n = max > 0 && UTF16.isLeadSurrogate(u[max - 1]) ? max - 1 : max
+        let cut = String(decoding: u[0 ..< n], as: UTF16.self)
+        return cut.isEmpty ? nil : cut
     }
 
     // MARK: Waits for (web/issues.ts blockState, waitsFor, canceledBlockers, makesLoop, blockerChoices;
@@ -450,6 +494,7 @@ extension Store {
         do {
             let t = try await api.todoTask(["id": i.id], note: note)
             await refresh()
+            newChatMade(tr("Handed “{text}” to an agent", ["text": UndoText.clip(i.text, 40)]), t.id) { [weak self] in Task { await self?.loadIssues() } }
             return t.id
         } catch {
             notice = error.localizedDescription
@@ -468,12 +513,13 @@ extension Store {
         return issueList?.people.first { $0.id == a }?.name ?? a
     }
 
-    func issueUndo(_ text: String, action: @escaping (API) async throws -> Void) {
+    /// An Undo toast for a to-do change; `todos`: the To-dos page's list reloads after it, else the issues.
+    func issueUndo(_ text: String, todos: Bool = false, action: @escaping (API) async throws -> Void) {
         show(text, undo: { [weak self] in
             guard let self, let api = self.api else { return }
             Task {
                 do { try await action(api) } catch { self.notice = error.localizedDescription }
-                await self.loadIssues()
+                if todos { await self.refresh() } else { await self.loadIssues() }
             }
         }, reopen: nil)
     }
@@ -554,16 +600,16 @@ extension Store {
         }
     }
 
-    func addIssue(_ fields: [String: Any]) async -> Issue? {
-        guard let api else { return nil }
+    /// A new to-do; nil once it is added, else why not (the new to-do page shows it and stays open).
+    func addIssue(_ fields: [String: Any]) async -> String? {
+        guard let api else { return tr("Not connected") }
         do {
             let i = try await api.addIssue(fields)
             await loadIssues()
             issueUndo(tr("{key} added", ["key": i.key])) { try await $0.deleteIssue(i.id) }
-            return i
-        } catch {
-            notice = error.localizedDescription
             return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
@@ -982,7 +1028,7 @@ struct IssuesView: View {
                     Chip(g.name, on: groupFilter == g.id, lead: .dot(Color(personHex: g.color))) { groupFilter = groupFilter == g.id ? "all" : g.id }
                 }
                 Button { newGroup = true } label: { Label(tr("New group"), systemImage: "plus").labelStyle(.iconOnly).frame(width: 32, height: 32) }
-                Button { tagsOpen = true } label: { Label(tr("Manage tags"), systemImage: "tag").labelStyle(.iconOnly).frame(width: 32, height: 32) }
+                if !simple { Button { tagsOpen = true } label: { Label(tr("Manage tags"), systemImage: "tag").labelStyle(.iconOnly).frame(width: 32, height: 32) } }
             }
             .padding(.horizontal, 16)
         }
@@ -1276,7 +1322,8 @@ struct IssueRow: View, Equatable {
 /// An issue's page (sheet), laid out like Linear's: the key, a large title, the notes, then the properties as chips
 /// (status, priority, who does it, due date, group, tags; each a menu; the simple style only who does it, due date and
 /// group, web/Issues.tsx) and the chat a done card's to-do came from. Save (top right) closes the page at once and saves
-/// behind it; a failed save shows as the app's notice.
+/// behind it; a failed save shows as the app's notice. Add (a new one) waits for the save: the page closes once it went
+/// through, a failed one keeps the page and the typed title with the error.
 /// `issue` nil: a new issue (left without group and labels, a small model files and labels it, like the web's quick add).
 struct IssueEditor: View {
     @EnvironmentObject var store: Store
@@ -1307,6 +1354,8 @@ struct IssueEditor: View {
     @State private var newName = ""
     @State private var day = Date()
     @State private var busy = false
+    /// Why a new to-do was not added (the page stays open with it).
+    @State private var addError: String?
     @FocusState private var titleFocus: Bool
     /// The simple style: no status, priority or tags (web/Issues.tsx).
     private var simple: Bool { store.todoSimple }
@@ -1324,6 +1373,7 @@ struct IssueEditor: View {
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(Palette.ink)
                         .focused($titleFocus)
+                    if let addError { Text(addError).font(.footnote).foregroundStyle(Palette.danger) }
                     TextField(tr("Add notes…"), text: $notes, axis: .vertical)
                         .font(.body)
                         .foregroundStyle(Palette.inkMuted)
@@ -1356,14 +1406,18 @@ struct IssueEditor: View {
             .background(Palette.bg)
             .navigationTitle(issue == nil ? tr("New to-do") : "")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(busy)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button { dismiss() } label: { Image(systemName: "xmark") }
                         .accessibilityLabel(tr("Cancel"))
+                        // Not while a new to-do saves: its error shows on this page.
+                        .disabled(busy)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(issue == nil ? tr("Add") : tr("Save")) { save() }
                         .fontWeight(.semibold)
+                        .busy(busy)
                         .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
                 }
             }
@@ -1406,7 +1460,7 @@ struct IssueEditor: View {
                 let event = ordered[index]
                 VStack(alignment: .leading) {
                     Text(store.assigneeName(event.by) + ((event.text ?? "").isEmpty ? "" : " " + (event.text ?? "")))
-                    Text(Date(timeIntervalSince1970: event.at / 1000), format: .dateTime.day().month().year().hour().minute()).foregroundStyle(Palette.inkMuted)
+                    Text(DateText.stamp(Date(timeIntervalSince1970: event.at / 1000))).foregroundStyle(Palette.inkMuted)
                 }.font(.caption)
             }
         }
@@ -1687,8 +1741,13 @@ struct IssueEditor: View {
             if due == nil { f.removeValue(forKey: "due") }
             // Like the web's quick add: without a group or labels a small model names, files and labels it.
             if group == nil && labels.isEmpty { f["tidy"] = true }
-            dismiss()
-            Task { _ = await store.addIssue(f) }
+            busy = true
+            addError = nil
+            Task {
+                let e = await store.addIssue(f)
+                if !IssueRules.addThenClose(e, close: { dismiss() }) { addError = e }
+                busy = false
+            }
         }
     }
 }

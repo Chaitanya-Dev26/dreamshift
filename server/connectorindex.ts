@@ -15,6 +15,7 @@ import { githubList } from './connectorgithub.ts';
 import { popularityData } from './connectorpopularity.ts';
 import { ROOT } from './routes/router.ts';
 import { DATA_DIR } from './store.ts';
+import { writeFileAtomicAsync } from '../kit/lib/writeatomic.cjs';
 
 export const REGISTRY = 'https://registry.modelcontextprotocol.io/v0.1/servers';
 const META = 'io.modelcontextprotocol.registry/official';
@@ -221,8 +222,10 @@ export class ConnectorIndex {
       if (cursor) u.searchParams.set('cursor', cursor);
       const r = await doFetch(u, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       if (!r.ok) throw new Error(`registry answered ${r.status}`);
-      const j = (await r.json()) as { servers?: unknown; metadata?: { nextCursor?: unknown } };
-      for (const item of Array.isArray(j?.servers) ? j.servers : []) {
+      const j = (await r.json()) as { servers?: unknown; metadata?: { nextCursor?: unknown } } | null;
+      // A malformed page is a failed fetch (keep the last index), never an empty one.
+      if (!j || !Array.isArray(j.servers)) throw new Error('the registry did not answer a list of servers');
+      for (const item of j.servers) {
         const server = item && typeof item === 'object' ? ((item as Record<string, unknown>).server as Record<string, unknown> | undefined) : undefined;
         const meta = ((item as Record<string, unknown>)?._meta as Record<string, unknown> | undefined)?.[META] as Record<string, unknown> | undefined;
         const name = typeof server?.name === 'string' ? server.name : null;
@@ -258,10 +261,7 @@ export class ConnectorIndex {
 
   private async save() {
     const s: Stored = { v: 2, fullAt: this.fullAt ? new Date(this.fullAt).toISOString() : null, startedAt: this.startedAt ? new Date(this.startedAt).toISOString() : null, entries: this.entries() };
-    await fs.promises.mkdir(path.dirname(this.file), { recursive: true });
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    await fs.promises.writeFile(tmp, JSON.stringify(s));
-    await fs.promises.rename(tmp, this.file);
+    await writeFileAtomicAsync(this.file, JSON.stringify(s));
   }
 }
 

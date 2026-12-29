@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { until } from './testuntil.ts';
-import { Acp, BRIDGE, acpErrorMessage, unwrapJsonError, Updates, agySupportsSteer, isAcpSteerBusy, isAcpSteerDeclined, allowPermission, guardedPermission, isReadOnlyPermission, permissionCall, readOnlyPermission, rejectPermission, bridgeServer, parseAgyWarning, parseModels, parseUsage, toolEvent, stoppedLastTurn, isPiPrelude, type AcpPromptResult, type ToolEv } from './antigravity.ts';
+import { Acp, BRIDGE, acpErrorMessage, unwrapJsonError, Updates, agySupportsSteer, isAcpSteerBusy, isAcpSteerDeclined, allowPermission, guardedPermission, isReadOnlyPermission, permissionCall, readOnlyPermission, rejectPermission, bridgeServer, parseAgyWarning, parseModels, parseUsage, toolEvent, type AcpPromptResult, type ToolEv } from './antigravity.ts';
 
 test('parseModels reads the id and label lines of agy models', () => {
   const out = 'Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n';
@@ -83,6 +83,13 @@ test('toolEvent maps shell, edits, the plan and MCP tools; the taskdesk tools ar
 
   assert.equal(toolEvent({ name: 'mcp_taskdesk_ask_user', status: 'in_progress', rawInput: { question: '?' } }), null);
   assert.equal(toolEvent({ name: 'mcp_linear_list_issues', status: 'in_progress', rawInput: { query: 'x' } })?.name, 'mcp__linear__list_issues');
+});
+
+test('toolEvent keeps a long tool input JSON whole at the cut', () => {
+  const start = JSON.stringify({ command: '' }, null, 2).indexOf('"command": "') + '"command": "'.length;
+  const command = `${'x'.repeat(3999 - start)}\u{1F600}tail`;
+  const ev = toolEvent({ name: 'run_command', kind: 'execute', rawInput: { CommandLine: command } });
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(ev?.input ?? ''), 'no half of a surrogate pair');
 });
 
 test('toolEvent reads an MCP tool from the title of Gemini CLI and Qwen Code', () => {
@@ -422,18 +429,6 @@ test('permissionCall names the call as Claude Code would; guardedPermission reje
   assert.deepEqual(await guardedPermission(bash, async () => { throw new Error('x'); }), { outcome: { outcome: 'selected', optionId: 'yes' } });
 });
 
-test('Updates ignores pi-acp extension notifications tagged with _meta.piAcp.notify', () => {
-  const texts: string[] = [];
-  const u = new Updates({ text: (t) => texts.push(t), tool: () => {}, context: () => {} });
-  u.on({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Extension toast' }, _meta: { piAcp: { notify: { level: 'info' } } } });
-  u.on({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Extension error' }, _meta: { piAcp: { notify: { level: 'error' } } } });
-  u.on({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Real reply.' } });
-  u.on({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' Still real.' }, _meta: { other: true } });
-  u.flush();
-  assert.deepEqual(texts, ['Real reply. Still real.']);
-  assert.equal(u.last, 'Real reply. Still real.');
-});
-
 test('guardedPermission allows a checked call once, so the next one is asked (and checked) again', async () => {
   const opts = [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }, { optionId: 'no', kind: 'reject_once' }];
   const bash = { options: opts, toolCall: { kind: 'execute', title: 'gh pr view 1', rawInput: { CommandLine: 'gh pr view 1' } } };
@@ -637,6 +632,10 @@ test('Updates.replaceHeld strips a trailing warning before flush without emittin
   assert.equal(u.last, 'Checked the diff.');
 });
 
+test('acpErrorMessage keeps an emoji at the cut whole', () => {
+  assert.equal(acpErrorMessage({ message: `${'x'.repeat(498)}😀 and more` }), `${'x'.repeat(498)}…`);
+});
+
 test('acpErrorMessage adds the agent\'s own words to a bare internal error', () => {
   // Qwen Code: the API's answer only in data.details.
   assert.equal(
@@ -666,32 +665,4 @@ test('acpErrorMessage reads the message out of an API error passed on as JSON (G
   assert.equal(unwrapJsonError('Rate limited'), 'Rate limited');
   assert.equal(unwrapJsonError('{"error": {"code": 403, "mess'), '{"error": {"code": 403, "mess');
   assert.equal(unwrapJsonError('{"error":{"code":500}}'), '{"error":{"code":500}}');
-});
-
-test('stoppedLastTurn: the turn before the current message ended with Stop', () => {
-  const u = { kind: 'user' };
-  const a = { kind: 'assistant' };
-  const stop = { kind: 'activity', act: 'stop' };
-  assert.equal(stoppedLastTurn([u, a, stop, u]), true);
-  assert.equal(stoppedLastTurn([u, a, stop, u, u]), true);
-  assert.equal(stoppedLastTurn([u, a, u]), false);
-  // A stop two turns back no longer counts.
-  assert.equal(stoppedLastTurn([u, stop, u, a, u]), false);
-  assert.equal(stoppedLastTurn([u]), false);
-  assert.equal(stoppedLastTurn([]), false);
-});
-
-test("pi-acp's start banner is no part of the answer", () => {
-  assert.equal(isPiPrelude('pi v1.8.0\n---\n\n---\nNew version available: v1.10.0 (installed v1.8.0). Run: `npm i -g @earendil-works/pi-coding-agent`\n'), true);
-  assert.equal(isPiPrelude('pi v1.8.0\n---\n\n## Context\n- /w/AGENTS.md\n'), true);
-  assert.equal(isPiPrelude('New version available: v1.10.0 (installed v1.8.0). Run: `npm i -g @earendil-works/pi-coding-agent`\n'), true);
-  assert.equal(isPiPrelude('PONG'), false);
-  assert.equal(isPiPrelude('pi v1.8.0 is installed.'), false);
-  const said: string[] = [];
-  const u = new Updates({ text: (t) => said.push(t), tool: () => {}, context: () => {} });
-  u.on({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'pi v1.8.0\n---\n\n' } });
-  u.on({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PONG' } });
-  u.flush();
-  assert.deepEqual(said, ['PONG']);
-  assert.ok(!said.join('').includes('pi v1.8.0'), said.join(''));
 });

@@ -8,6 +8,7 @@ const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { endProcess } = require('./endprocess.cjs');
 
 const PREPARE_TIMEOUT = 10 * 60_000; // the first time in a language downloads Apple's model
 const TRANSCRIBE_TIMEOUT = 2 * 60_000;
@@ -176,7 +177,7 @@ function create(o = {}) {
     }
   }
 
-  /** Each locale in parallel with `score`; null when the helper has no `score` yet (an older build). */
+  /** Each locale in parallel with `score`; null when the helper has no `score` yet (an older build). COMPAT-UNTIL 2027-07-06: helpers without `score` */
   async function detectAndTranscribe(bin, wav, options) {
     const ready = [];
     for (const l of options) ready.push(await prepare(bin, l).catch(() => null));
@@ -216,6 +217,7 @@ function create(o = {}) {
     let streamOk = false;
     let pcmChunks = [];
     let pcmBytes = 0;
+    let totalPcmBytes = 0;
     let lastFallbackBytes = 0;
     let fallbackBusy = false;
     let fallbackTimer = null;
@@ -232,9 +234,9 @@ function create(o = {}) {
     });
 
     const runFallback = () => {
-      if (stopped || fallbackBusy || pcmBytes <= lastFallbackBytes || pcmBytes < 16000) return;
+      if (stopped || fallbackBusy || totalPcmBytes <= lastFallbackBytes || pcmBytes < 16000) return;
       fallbackBusy = true;
-      lastFallbackBytes = pcmBytes;
+      lastFallbackBytes = totalPcmBytes;
       const wav = pcmToWav(Buffer.concat(pcmChunks));
       const p = transcribe(wav, wanted, detect)
         .then((r) => {
@@ -264,6 +266,7 @@ function create(o = {}) {
               streamOk = true;
               pcmChunks = [];
               pcmBytes = 0;
+              totalPcmBytes = 0;
             }
             if (!stopped) onText(v.live);
           }
@@ -273,7 +276,7 @@ function create(o = {}) {
 
     void exited.then((code) => {
       if (stopped || streamOk || code === 0) return;
-      // Older helper binary without `stream`: fall back to periodic `transcribe`.
+      // Older helper binary without `stream`: fall back to periodic `transcribe`. COMPAT-UNTIL 2027-07-06: helpers without `stream`
       fallbackTimer = setInterval(runFallback, o.liveFallbackMs || LIVE_FALLBACK_MS);
       fallbackTimer.unref?.();
       runFallback();
@@ -286,6 +289,7 @@ function create(o = {}) {
         if (!streamOk) {
           pcmChunks.push(b);
           pcmBytes += b.length;
+          totalPcmBytes += b.length;
           while (pcmBytes > LIVE_MAX_BYTES && pcmChunks.length > 1) {
             pcmBytes -= pcmChunks.shift().length;
           }
@@ -305,18 +309,14 @@ function create(o = {}) {
         }
         pcmChunks = [];
         pcmBytes = 0;
+        totalPcmBytes = 0;
         try {
           child.stdin.end();
         } catch {}
         stopPromise = (async () => {
-          const killer = setTimeout(() => {
-            try {
-              if (child.exitCode === null) child.kill('SIGKILL');
-            } catch {}
-          }, 600);
-          killer.unref?.();
+          // Closed stdin asks it to finish; one that does not end in 600 ms gets SIGKILL.
+          void endProcess(child, { graceMs: 600, asked: true });
           await exited;
-          clearTimeout(killer);
           if (fallbackInFlight) {
             await Promise.race([fallbackInFlight, new Promise((r) => setTimeout(r, 1500))]);
           }

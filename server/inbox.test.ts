@@ -87,12 +87,6 @@ test('a draft the person edited stays; Send on a channel without sending in code
   let full = (await api('GET', `/api/inbox/threads/${t.id}`)).body;
   assert.equal(full.draft.text, 'Sure, Friday 10:00?');
   assert.equal(full.draft.by, 'person');
-  // A long draft cut at 20,000 keeps a whole emoji: half a surrogate is invalid text for the apps.
-  await api('POST', `/api/inbox/threads/${t.id}`, { draft: `${'d'.repeat(19_999)}📅tail` });
-  full = (await api('GET', `/api/inbox/threads/${t.id}`)).body;
-  assert.equal(full.draft.text.length, 19_999);
-  assert.ok(!/[\uD800-\uDBFF]/.test(full.draft.text));
-  await api('POST', `/api/inbox/threads/${t.id}`, { draft: 'Sure, Friday 10:00?' });
   // An agent may never press Send itself. The person's Send goes to the Inbox manager (no session per conversation).
   assert.equal((await api('POST', `/api/inbox/threads/${t.id}/send`, {}, agentCtx)).status, 403);
   const sent = await api('POST', `/api/inbox/threads/${t.id}/send`, {});
@@ -116,29 +110,14 @@ test('a draft the person edited stays; Send on a channel without sending in code
   assert.equal(full.state, 'done');
   assert.equal(full.messages.at(-1).fromMe, true);
   assert.equal(full.messages.at(-1).text, 'Sure, Friday 10:00?');
-  // The agent's own message, without a draft: cut at 20,000 keeping a whole emoji.
-  await api('POST', `/api/inbox/threads/${t.id}/sent`, { text: `${'g'.repeat(19_999)}📅tail` }, agentCtx);
-  const sentLong = (await api('GET', `/api/inbox/threads/${t.id}`)).body.messages.at(-1);
-  assert.equal(sentLong.text.length, 19_999);
-  assert.ok(!/[\uD800-\uDBFF]/.test(sentLong.text));
 });
 
-test('a message cut at 20,000 keeps a whole emoji', async () => {
-  const src = (await api('POST', '/api/inbox/sources', { channel: 'email', account: 'long@example.com' })).body.source;
-  const text = `${'m'.repeat(19_999)}📅tail`;
-  const t = (await api('POST', '/api/inbox/threads', { source: src.id, ext: 'long1', messages: [{ id: 'm1', from: 'Bob', at: 5, text }] })).body;
-  const full = (await api('GET', `/api/inbox/threads/${t.id}`)).body;
-  assert.equal(full.messages[0].text.length, 19_999);
-  assert.ok(!/[\uD800-\uDBFF]/.test(full.messages[0].text));
-});
-
-test('a recorded sent message cut at 20,000 keeps a whole emoji', async () => {
-  const src = (await api('POST', '/api/inbox/sources', { channel: 'email', account: 'record@example.com' })).body.source;
-  const t = (await api('POST', '/api/inbox/threads', { source: src.id, ext: 'record1', messages: [{ id: 'r1', from: 'Bob', at: 5, text: 'hi' }] })).body;
-  inbox.recordSent(null, t.id, { text: `${'f'.repeat(19_999)}📅tail` });
-  const last = inbox.findThread(null, t.id)!.messages.at(-1)!;
-  assert.equal(last.text.length, 19_999);
-  assert.ok(!/[\uD800-\uDBFF]/.test(last.text));
+test('a mail with only a subject is a message: it has its own time, and the conversation is not taken as answered', () => {
+  const s = inbox.addSource(null, { channel: 'email', account: 'subject-only@x.y' }).source;
+  const messages = [{ id: 'm1', from: 'Me', fromMe: true, at: 1.8e12, text: 'Did it arrive?' }, { id: 'm2', from: 'Jane', at: 1.8e12 + 60_000, text: '' }];
+  const t = inbox.upsertThread(null, { source: s.id, ext: 'only', subject: 'Please call me back', messages });
+  assert.equal(t.lastAt, 1.8e12 + 60_000);
+  assert.equal(inbox.isAnswered(t), false);
 });
 
 test('the style profile: the agent saves it, the person edits it, the note carries it per channel', async () => {
@@ -156,14 +135,11 @@ test('the style profile: the agent saves it, the person edits it, the note carri
   const conv = { id: 'x1', people: ['Ann'] };
   assert.match(inboxThreadNote('Alex', conv, fresh.find((x) => x.id === src.id)), /Sign-off: VG/);
   assert.match(inboxThreadNote('Alex', conv, fresh.find((x) => x.id === slack.id)), /Not studied yet/);
+  assert.match(inboxThreadNote('Alex', conv, fresh.find((x) => x.id === src.id)), /"replace": true/);
   assert.equal((await api('POST', `/api/inbox/sources/${src.id}/study`)).status, 200, 'study runs in a session of its own');
   const prompt = rules.styleStudyPrompt(src, 'Alex');
   for (const s of rules.STYLE_SECTIONS) assert.ok(prompt.includes(s));
   assert.match(prompt, new RegExp(`/api/inbox/sources/${src.id}/style`));
-  // A long style sample cut at 8,000 keeps a whole emoji.
-  r = await api('POST', `/api/inbox/sources/${src.id}/style`, { style: ` ${'s'.repeat(7999)}📅tail ` }, agentCtx);
-  assert.equal(r.body.style.text.length, 7999);
-  assert.ok(!/[\uD800-\uDBFF]/.test(r.body.style.text));
 });
 
 test('views, order, snooze and neighbours', () => {
@@ -377,7 +353,7 @@ test('Send on Gmail and Slack: Dreamshift sends in code, Slack always into the t
 test('a Send too long for one message is refused before anything changes: the draft stays, nothing is cut', async () => {
   const src = (await api('POST', '/api/inbox/sources', { channel: 'slack', account: 'Long send', connector: 'slack-long-send' })).body.source;
   const th = (await api('POST', '/api/inbox/threads', { source: src.id, ext: 'D6', messages: [{ id: '100.6', from: 'Ann', at: 1000, text: 'ok?' }], draft: { text: 'keep me' } })).body;
-  for (const body of [{ text: 'a'.repeat(20_001) }, { text: 'x', to: 'a'.repeat(2001) }, { mode: 'forward', to: 'b@example.com', text: 'a'.repeat(20_001) }]) {
+  for (const body of [{ text: 'a'.repeat(20_001) }, { text: 'x', to: 'a'.repeat(4001) }, { mode: 'forward', to: 'b@example.com', text: 'a'.repeat(20_001) }]) {
     const r = await api('POST', `/api/inbox/threads/${th.id}/send`, body);
     assert.equal(r.status, 400);
     assert.match(r.body.error, /too long|Too many/);
@@ -398,10 +374,10 @@ test('Send is exactly once: a second Send while one runs is refused, nobody chan
   // An agent's recipient is never used for a send in code.
   const mail = (await api('POST', '/api/inbox/sources', { channel: 'email', account: 'once@example.com', connector: 'google-once' })).body.source;
   assert.equal('to' in sync.sendInput({ ext: 'g1', messages: [] }, mail, 'x'), false);
-  // The person's own compose: mode, a message of this thread only, typed recipients on one line.
+  // The person's own compose: mode, a message Gmail will check in the full thread, typed recipients on one line.
   const own = sync.sendInput({ ext: 'g1', messages: [{ id: 'm9', from: 'A', at: 1, text: 'x' }] }, mail, 'x', { mode: 'forward', msg: 'm9', to: 'boss@example.com\r\nBcc: evil@example.com', cc: ' ' });
   assert.deepEqual([own.mode, own.msg, own.to, 'cc' in own], ['forward', 'm9', 'boss@example.com Bcc: evil@example.com', false]);
-  assert.equal('msg' in sync.sendInput({ ext: 'g1', messages: [] }, mail, 'x', { msg: 'elsewhere' }), false);
+  assert.equal(sync.sendInput({ ext: 'g1', messages: [] }, mail, 'x', { msg: 'older' }).msg, 'older');
   // A forward's kept attachments: whole numbers only, once each; not for a reply.
   assert.deepEqual(sync.sendInput({ ext: 'g1', messages: [] }, mail, '', { mode: 'forward', to: 'b@example.com', files: [2, 0, 2, -1, 1.5, '3', 500] }).files, [2, 0]);
   assert.equal('files' in sync.sendInput({ ext: 'g1', messages: [] }, mail, 'x', { mode: 'reply', files: [0] }), false);
@@ -672,12 +648,34 @@ test('a message the agent sent itself shows at once, and the channel\'s own copy
   assert.equal((await api('GET', `/api/inbox/threads/${id}`)).body.messages.length, 2);
 });
 
+test('one Inbox echo leaves another identical send until its copy arrives', (t) => {
+  const source = inbox.addSource(null, { channel: 'slack', account: 'Echo workspace' }).source.id;
+  const ext = 'matching-replies';
+  const thread = inbox.upsertThread(null, { source, ext });
+  const first = Date.now();
+  const second = first + 60_000;
+  let now = first;
+  t.mock.method(Date, 'now', () => now);
+  const text = 'Thanks!';
+  inbox.recordSent(null, thread.id, { text });
+  now = second;
+  inbox.recordSent(null, thread.id, { text });
+  const sync = (id: string, at: number) => inbox.upsertThread(null, { source, ext, messages: [{ id, text, at, from: 'Me', fromMe: true }] }).messages.map((m) => m.id);
+
+  assert.deepEqual(sync('slack-second', second - 1_000), [`sent-${first}`, 'slack-second']);
+  assert.deepEqual(sync('slack-first', first - 1_000), ['slack-first', 'slack-second']);
+});
+
 test('isSentCopy: only a recorded send with the same words, close in time', () => {
   const mine = (id: string, text: string, at = 1_000_000) => ({ id, from: 'Me', fromMe: true, at, text });
   assert.equal(inbox.isSentCopy(mine('sent-1', 'Hallo &amp; danke!'), mine('171.1', 'Hallo & danke')), true);
   assert.equal(inbox.isSentCopy(mine('171.0', 'Hallo'), mine('171.1', 'Hallo')), false, 'a real message is never replaced');
   assert.equal(inbox.isSentCopy(mine('sent-1', 'Hallo'), mine('171.1', 'Hallo du')), false);
   assert.equal(inbox.isSentCopy(mine('sent-1', 'Hallo'), mine('171.1', 'Hallo', 1_000_000 + 20 * 60_000)), false);
+  // Slack gives an emoji back by its name.
+  for (const [sent, read] of [['Done 👍', 'Done :+1:'], ['On it 🙏🏽', 'On it :pray::skin-tone-4:'], ['👍', ':+1:']]) assert.equal(inbox.isSentCopy(mine('sent-1', sent), mine('171.1', read)), true, read);
+  assert.equal(inbox.isSentCopy(mine('sent-1', '👍'), mine('171.1', '')), false, 'a file without text');
+  assert.equal(inbox.isSentCopy(mine('sent-1', 'At 10:30:45'), mine('171.1', 'At 10:31:45')), false, 'a time is no emoji');
 });
 
 test('the conversation agent is told to record its own sends', () => {
@@ -713,6 +711,17 @@ test('Done by the person puts the conversation\'s session away too; back from Do
   assert.notEqual(getTask(task)?.status, 'archived');
   await api('POST', `/api/inbox/threads/${id}`, { state: 'done' });
   assert.equal(getTask(task)?.status, 'archived');
+  // The draft it stopped is over: back in the Inbox, the conversation no longer says Researching.
+  await api('POST', `/api/inbox/threads/${id}`, { state: 'needs' });
+  await until('the stopped draft to end', () => !inbox.findThread(null, id)!.researching, 5000);
+});
+
+test('Draft it for me with the Inbox manager off: a turn that fails ends "Researching" too', async () => {
+  const src = inbox.readInbox(null).sources[0];
+  assert.equal(inbox.autoOf(null).on, false);
+  const t = (await api('POST', '/api/inbox/threads', { source: src.id, ext: 'draft-fails', messages: [{ id: 'f1', from: 'Ann', at: Date.now(), text: 'The contract?' }] }, agentCtx)).body;
+  assert.equal((await api('POST', `/api/inbox/threads/${t.id}/research`)).body.task, inbox.readInbox(null).manager);
+  await until('the failed draft to end', () => !inbox.findThread(null, t.id)!.researching, 5000);
 });
 
 test('a reply that only turns on the person\'s choice gets the likeliest draft, not a wait card; nothing is sent before Send', () => {
@@ -838,5 +847,23 @@ test('a mail that comes in while the manager sorts the conversation to Done keep
   assert.equal((await api('POST', `/api/inbox/threads/${t.id}`, { state: 'done', researching: false }, agentCtx)).status, 200);
   inbox.endBatch(null);
   assert.ok(rules.managerQueue(inbox.readInbox(null), Date.now(), Infinity).some((x) => x.id === t.id));
+});
+
+test('a mail that comes in while a conversation\'s own chat drafts waits for the manager', () => {
+  const { source } = inbox.addSource(null, { channel: 'email', account: 'own-chat@example.com' });
+  const now = Date.now();
+  const t = inbox.upsertThread(null, { source: source.id, ext: 'oc1', messages: [{ id: 'oc1', from: 'Ann', at: now - 60_000, text: 'Can we meet Tuesday?' }] });
+  inbox.markResearching(null, t.id, true);
+  inbox.upsertThread(null, { source: source.id, ext: 'oc1', messages: [{ id: 'oc2', from: 'Ann', at: now, text: 'Tuesday is off, can you do Thursday?' }] });
+  inbox.updateThread(null, t.id, { draft: { text: 'Tuesday works.' } }, 'agent');
+  assert.ok(rules.managerQueue(inbox.readInbox(null), Date.now(), Infinity).some((x) => x.id === t.id));
+});
+
+
+test('the Inbox manager runs on the model the person picks in Channels and style, also once it is there', async () => {
+  const mgr = await manager.ensureManager(null);
+  await api('POST', '/api/inbox/auto', { model: 'opus' });
+  assert.equal(getTask(mgr.id)!.model, 'opus');
+  await api('POST', '/api/inbox/auto', { model: '' });
 });
 

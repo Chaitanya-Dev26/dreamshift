@@ -30,7 +30,7 @@ import { extractLoginUrl, extractToken, isClaudeToken, lastOutputLine, setupCode
 import { PS_PATH, claudeStatus } from './computerimport.ts';
 import type { ClaudeThere } from './claudethere.ts';
 import type { ComputerPlatform } from '../web/device.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
 
 /** POSIX sh, fed to `/bin/sh -s` on a Mac or Linux computer (any login shell starts it). Prints `td-auth<TAB><json>`
  *  (`claude auth status`: which account; no secret), then runs `claude setup-token` in a pseudo-terminal with a
@@ -207,7 +207,6 @@ export function startKeyFlow(person: string, computer: { id: string; name: strin
   proc.onExit((why) => {
     if (!live(f) || f.state === 'saving') return;
     if (noClaude(f.out)) return end(f, 'failed', 'noClaude');
-    // clip, not slice: the line shown in the app never ends in half an emoji.
     if (why && !f.out) return end(f, 'failed', 'refused', clip(why, 300));
     const said = why || lastOutputLine(f.out, f.code);
     end(f, 'failed', 'ended', said ? clip(said, 300) : null);

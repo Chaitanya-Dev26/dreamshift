@@ -18,8 +18,9 @@ const updateProgress = {
 // to have it elsewhere; ONLY_ON names each one with the reason, and preload.test.cjs fails on any other difference.
 const ONLY_ON = {
   // The first-start screen "Allow Dreamshift on this Mac": macOS' own privacy permissions (Accessibility, Microphone).
-  // askPermission also opens Windows' Microphone privacy pane (ms-settings:privacy-microphone); Linux has no standard URI.
-  permissions: ['darwin'],
+  // Windows answers its Microphone privacy switch only, so a "blocked" line clears once it is on again (#1348).
+  // askPermission also opens Windows' Microphone privacy pane (ms-settings:privacy-microphone); Linux has neither.
+  permissions: ['darwin', 'win32'],
   askPermission: ['darwin', 'win32'],
   // Copy the claude.ai sign-in of a Chrome profile into the preview (chrome-session.cjs): it reads only macOS Chrome's
   // profile folder and its Keychain key. Chrome on Windows binds its cookies to Chrome itself (app-bound encryption),
@@ -106,6 +107,10 @@ const calls = {
   servers: () => ipcRenderer.invoke('servers:list'),
   switchServer: (id) => ipcRenderer.invoke('servers:switch', String(id)),
   removeServer: (id) => ipcRenderer.invoke('servers:remove', String(id)),
+  // The account menu's Sign out: this computer leaves the current server for real (the app asks first), unlike addServer.
+  signOut: () => ipcRenderer.invoke('servers:signout'),
+  // The network's proxy answered "removed" to the page: the app checks it itself and signs out of that server.
+  deviceRemoved: () => ipcRenderer.invoke('mesh:removed'),
   addServer: () => ipcRenderer.invoke('server:change'),
   nameServer: (name) => ipcRenderer.invoke('servers:name', String(name)),
   onServersChanged: (cb) => {
@@ -209,6 +214,7 @@ const calls = {
   setBrand: (brand) => ipcRenderer.send('app:brand', String(brand)),
   // The person's own keys (web/keymap.ts, Settings › Keybindings): the menu's accelerators follow them.
   // The local browser shows any http(s) site in a session of its own (main.cjs WEB_PARTITION): an older app refuses them.
+  // COMPAT-UNTIL 2027-07-12: web apps that probe for older desktop apps without the local browser (webPreview: older servers)
   localBrowser: () => true,
   webPreview: () => true,
   setKeys: (map) => ipcRenderer.send('app:keys', map && typeof map === 'object' ? { ...map } : {}),
@@ -216,6 +222,6 @@ const calls = {
 
 const exposed = Object.fromEntries(Object.entries(calls).filter(([name]) => !ONLY_ON[name] || ONLY_ON[name].includes(process.platform)));
 contextBridge.exposeInMainWorld('dreamshiftApp', exposed);
-// Old name kept until 2027-06-30: a server from before the rename serves a page that reads only window.taskdeskApp
+// Old name kept. COMPAT-UNTIL 2027-07-01: a server from before the rename serves a page that reads only window.taskdeskApp
 // (the app connects to servers of other versions). Same calls under both names; preload.test.cjs checks it.
 contextBridge.exposeInMainWorld('taskdeskApp', exposed);

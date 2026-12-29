@@ -100,6 +100,28 @@ test('a save puts the whole list in place in one step: a reader that holds the f
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });
 
+test("the tabs' last-use times are saved the same way: a reader that holds the file from before still reads the whole old times", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-tabs-'));
+  const file = path.join(dir, 'tab-activity.json');
+  fs.writeFileSync(file, JSON.stringify({ old: 1_000 }));
+  const times = (from: fs.PathOrFileDescriptor): Record<string, number> => {
+    try {
+      return JSON.parse(fs.readFileSync(from, 'utf8'));
+    } catch {
+      return {};
+    }
+  };
+  // The next start of the service reads the times like this (the constructor) while this one may still save.
+  const held = fs.openSync(file, 'r');
+  new TabActivity(file).touch('fresh', 2_000);
+  await until('the save of the times', () => times(file).fresh === 2_000);
+  // Written in place, the held file would be the one the save emptied and filled; moved over it, it is the old times, whole.
+  assert.deepEqual(times(held), { old: 1_000 });
+  fs.closeSync(held);
+  assert.deepEqual(fs.readdirSync(dir), ['tab-activity.json'], 'nothing left beside it');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
+
 test("tabs of a done task close; a task's unused tabs close after a day, others sooner; a watched tab and the last tab stay", () => {
   const now = 10 * TAB_IDLE_MS;
   const done = (task: string) => task === 'old';
@@ -228,6 +250,21 @@ test('watchTabs follows use and closes what tabsToClose picks', async () => {
   activity.touch('mine', now - 2 * TAB_IDLE_MS);
   ev.emit('event', 'Target.targetInfoChanged', { targetInfo: { targetId: 'mine', type: 'page', url: 'https://mine.example/next' } });
   assert.equal(await sweep(), 0);
+});
+
+test('tabs already open when the watcher starts are not reported as newly opened', async () => {
+  const { cdp, ev } = fakeCdp([{ targetId: 'existing', type: 'page', url: 'https://a.example/' }]);
+  const call = cdp.call;
+  // Like Chrome: discovery reports the pages that were already open as targetCreated.
+  cdp.call = async (method: string, params?: any) => {
+    const r = await call(method, params);
+    if (method === 'Target.setDiscoverTargets') ev.emit('event', 'Target.targetCreated', { targetInfo: { targetId: 'existing', type: 'page', url: 'https://a.example/', openerId: 'task-tab' } });
+    return r;
+  };
+  const opened: [string, string | undefined][] = [];
+  await watchTabs({ cdp, activity: new TabActivity(null), taskOf: () => undefined, onOpened: (id, op) => opened.push([id, op]), taskDone: () => false, keep: () => [] });
+  ev.emit('event', 'Target.targetCreated', { targetInfo: { targetId: 'fresh', type: 'page', url: 'https://b.example/', openerId: 'existing' } });
+  assert.deepEqual(opened, [['fresh', 'existing']]);
 });
 
 test('a done task\'s tab that stays open (watched, or a running call\'s) goes blank and loses its task (#1185)', async () => {

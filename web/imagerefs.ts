@@ -23,21 +23,6 @@ export function promptFirstLine(text: string): string {
   );
 }
 
-/** The first `max` characters of `text`, never through an emoji: half a surrogate pair is invalid JSON for the phone
- *  apps' decoders. One character fewer when `max` would split a pair. Names with a length limit use it. */
-export function clip(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const c = text.charCodeAt(max - 1);
-  return text.slice(0, max > 0 && c >= 0xd800 && c <= 0xdbff ? max - 1 : max);
-}
-
-/** A line cut to `max` characters with "…", never through an emoji (clip). The server's first title (`promptTitle`
- *  in server/firsttitle.ts) uses it too, so both agree. */
-export function cutLine(line: string, max: number): string {
-  if (line.length <= max) return line;
-  return `${clip(line, max - 3)}…`;
-}
-
 /** The text with the label of image `n` put in at `at` (spaces around it where needed); `caret` is right after it. */
 export function insertRef(text: string, at: number, n: number): { text: string; caret: number } {
   const i = Math.max(0, Math.min(at, text.length));
@@ -126,6 +111,9 @@ export function keepMessage(taskId: string, raw: string) {
     // storage blocked
   }
 }
+
+/** The typed text of a message, without the composer's picked-elements and attached-files blocks after it. */
+export const messageBody = (text: string) => splitPicks(splitAttachments(text).body).body;
 
 /** Takes a sent message back into the reply box (Undo / Z): puts its text in front of any stored draft, keeps its quote,
  *  and appends its files to `files:<task>` with image labels numbered after the images already kept. */
@@ -244,4 +232,18 @@ export function snapSelection(text: string, start: number, end: number, backward
     e = snap(end, !backward, 'end');
   }
   return s === start && e === end ? null : { start: s, end: e };
+}
+
+/** The text without its "[image #n]" labels (the images show as tiles, not in the text), spaces and empty lines tidied. */
+export function stripRefs(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => {
+      if (!/\[image[ \u00A0]#\d+\]/.test(line)) return line;
+      const out = line.replace(/[ \t]*\[image[ \u00A0]#\d+\][ \t]*/g, ' ').replace(/ +([.,;:!?])/g, '$1').trim();
+      return out || null;
+    })
+    .filter((line): line is string => line !== null)
+    .join('\n')
+    .trim();
 }

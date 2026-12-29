@@ -40,6 +40,9 @@ esac
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # TASKDESK_* also as DREAMSHIFT_* (the product is being renamed; scripts/envalias.sh says which value wins).
 if [ -f "$ROOT/scripts/envalias.sh" ]; then . "$ROOT/scripts/envalias.sh"; dreamshift_env_mirror; fi
+# write_whole (status.json).
+# shellcheck source-path=SCRIPTDIR source=server/lib.sh
+. "$ROOT/scripts/server/lib.sh"
 [ "$(id -u)" = 0 ] || { echo "Run it as root: sudo $0" >&2; exit 2; }
 
 # The task that runs this (its unit td-task-<id>; sudo drops the environment): it does not count as working below.
@@ -64,7 +67,9 @@ if [ -z "${TD_UPDATE_DETACHED:-}" ] && [ -d /run/systemd/system ] && command -v 
       TASKDESK_* | WITH_* | UPDATE_* | DEPLOY_* | SKIP_* | FORCE | RESTART | RESTART_NOW | SUDO_USER | GH_UPDATE_TOKEN | TD_USERS) DENV+=("--setenv=$kv") ;;
     esac
   done < <(env -0)
-  systemd-run --quiet --collect --unit="$DUNIT" "${DENV[@]}" --setenv=TD_LOG="$DLOG" --setenv=TD_RC="$DRC" \
+  # At most an hour, like the timer's run (TimeoutStartSec of deploy/taskdesk-update.service): an install that hangs
+  # would otherwise hold the deploy lock for good and every later update would skip (2026-12-27, 76 minutes).
+  systemd-run --quiet --collect --unit="$DUNIT" --property=RuntimeMaxSec=3600 "${DENV[@]}" --setenv=TD_LOG="$DLOG" --setenv=TD_RC="$DRC" \
     /bin/bash -c '"$@" >"$TD_LOG" 2>&1; echo $? >"$TD_RC"' _ "$(realpath "$0")" "$@"
   echo "Runs in its own unit $DUNIT (a restart of Dreamshift cannot end it). Output: $DLOG"
   tail -n +1 -f "$DLOG" &
@@ -110,19 +115,17 @@ ST_UNTIL=null
 status() {  # status <state> <message> [updated]
   STATE_SET=1
   [ -d "$STATE_DIR" ] || return 0
-  local running prev_updated updated tmp
+  local running prev_updated updated json
   running="$(cat "$DEPLOYED_FILE" 2>/dev/null || true)"
   prev_updated="$(jq -r '.updatedAt // 0' "$STATUS_FILE" 2>/dev/null || echo 0)"
   updated="$prev_updated"
   [ "${3:-}" = updated ] && updated="$(date +%s)"
-  tmp="$(mktemp "$STATE_DIR/status.XXXXXX")"
-  jq -n --arg running "$running" --arg channel "$CHANNEL_NOW" --argjson auto "$([ "$AUTO_ON" = 1 ] && echo true || echo false)" \
+  json="$(jq -n --arg running "$running" --arg channel "$CHANNEL_NOW" --argjson auto "$([ "$AUTO_ON" = 1 ] && echo true || echo false)" \
     --arg state "$1" --arg message "$2" --argjson checked "$(date +%s)" --argjson updated "${updated:-0}" \
     --argjson working "$ST_WORKING" --argjson until "$ST_UNTIL" \
     '{running: $running, channel: $channel, auto: $auto, state: $state, message: $message, checkedAt: $checked, updatedAt: $updated}
-     + (if $working != null then {working: $working, waitUntil: $until} else {} end)' >"$tmp"
-  chmod 0644 "$tmp"
-  mv -f "$tmp" "$STATUS_FILE"
+     + (if $working != null then {working: $working, waitUntil: $until} else {} end)')" || return 1
+  printf '%s\n' "$json" | write_whole "$STATUS_FILE" 0644
 }
 on_exit() {
   local rc=$?
@@ -134,6 +137,7 @@ on_exit() {
 }
 trap on_exit EXIT
 
+# COMPAT-UNTIL 2027-07-12: servers from before the Dreamshift network (mesh_auto)
 # A server from before its Dreamshift network (it used Tailscale, gone since TAS-298) switches over by itself after a
 # run that ended well: scripts/server/mesh-auto.sh decides whether it is due (once, then after a new version or a day,
 # at once with Update now) and notes the result for the app's admins. It never fails the update.
@@ -156,6 +160,7 @@ take() {  # take <name>: prints the word and removes the request
 NOW=0
 if [ "$AUTO" = 1 ] && [ -d "$REQ" ]; then
   [ "$(take now)" = now ] && NOW=1
+  # COMPAT-UNTIL 2027-07-12: services from before the rename that ask for trunk
   # trunk: the old name of edge (a service from before the rename may still ask for it); the file gets the new word.
   case "$(take channel)" in
     stable) printf 'stable\n' >"$CHANNEL_FILE"; echo "Channel set to stable (asked in the app)." ;;
@@ -196,7 +201,7 @@ fi
 
 # The repository moved from github.com/linedesk/taskdesk (before that linedesk/taskdesk-oss) to github.com/taskdeskdev/taskdesk (07.12.2026),
 # then to github.com/dreamshiftdev/dreamshift (18.12.2026, the rename to Dreamshift). GitHub forwards
-# the old address; this points the deploy checkout at the new one. Remove after 2027-06-30.
+# the old address; this points the deploy checkout at the new one. COMPAT-UNTIL 2027-07-01: checkouts cloned from the old repository addresses
 case "$(git_root remote get-url origin 2>/dev/null)" in
   https://github.com/linedesk/taskdesk | https://github.com/linedesk/taskdesk.git | https://github.com/linedesk/taskdesk-oss | https://github.com/linedesk/taskdesk-oss.git | https://github.com/taskdeskdev/taskdesk | https://github.com/taskdeskdev/taskdesk.git) git_root remote set-url origin https://github.com/dreamshiftdev/dreamshift.git ;;
   git@github.com:linedesk/taskdesk.git | git@github.com:linedesk/taskdesk-oss.git | git@github.com:taskdeskdev/taskdesk.git) git_root remote set-url origin git@github.com:dreamshiftdev/dreamshift.git ;;
@@ -280,19 +285,20 @@ if [ "$CHANNEL" = stable ] || [ "$CHANNEL" = beta ]; then
   esac
 fi
 
-# A failed install leaves the checkout on the new commit while the old one still runs: a run by hand and Update now
-# install it again at once, the timer at most once an hour (a broken release does not install every 5 minutes).
+# A failed install leaves the checkout on the new commit while the old one still runs (the deployed commit differs);
+# failed-at is touched before each install and removed once it is done. When it is tried again: td_update_retry_due
+# (update-channel.sh, the same rule as update-mac.sh; a run by hand and Update now count as by hand).
 RETRY=0
 LIVE="$(cat "$DEPLOYED_FILE" 2>/dev/null || true)"
 if [ -n "$LIVE" ] && [ "$LIVE" != "$(git_root rev-parse HEAD)" ]; then
-  FAILED_AT="$(cat "$STATE_DIR/failed-at" 2>/dev/null || echo 0)"
-  case "$FAILED_AT" in '' | *[!0-9]*) FAILED_AT=0 ;; esac
-  if [ "$AUTO" = 0 ] || [ "$NOW" = 1 ] || [ $(( $(date +%s) - FAILED_AT )) -ge 3600 ]; then RETRY=1; fi
+  BY_HAND=0
+  if [ "$AUTO" = 0 ] || [ "$NOW" = 1 ]; then BY_HAND=1; fi
+  if td_update_retry_due "$STATE_DIR/failed-at" "$BY_HAND"; then RETRY=1; fi
 fi
 if [ "$(git_root rev-parse "$NEW")" = "$(git_root rev-parse HEAD)" ] && [ "$RETRY" = 1 ]; then
   echo "$(date '+%F %T') Installing $BEFORE again (the last install did not finish)"
   status updating "Installing $BEFORE again (the last install did not finish)."
-  date +%s >"$STATE_DIR/failed-at"
+  touch "$STATE_DIR/failed-at"
   "$ROOT/scripts/install-server.sh"
   rm -f "$STATE_DIR/failed-at"
   status updated "Installed $BEFORE." updated
@@ -301,6 +307,7 @@ if [ "$(git_root rev-parse "$NEW")" = "$(git_root rev-parse HEAD)" ] && [ "$RETR
 fi
 if [ "$(git_root rev-parse "$NEW")" = "$(git_root rev-parse HEAD)" ] && [ "${FORCE:-0}" != 1 ]; then
   if [ "$AUTO" = 0 ] && [ ! -f /etc/systemd/system/taskdesk-update.timer ] && [ -d /run/systemd/system ]; then
+    # COMPAT-UNTIL 2027-07-12: servers from before automatic updates
     # A server from before automatic updates: install once more, which sets them up (later updates go through the app).
     echo "Up to date ($BEFORE), but automatic updates are not set up yet: installing once to set them up."
     "$ROOT/scripts/install-server.sh"
@@ -357,7 +364,7 @@ fi
 AFTER="$(git_root rev-parse --short HEAD)"
 echo "$(date '+%F %T') Updating $BEFORE → $AFTER ($WHAT from $SRC${CHANNEL:+, channel $CHANNEL})"
 status updating "Installing $AFTER."
-[ -d "$STATE_DIR" ] && date +%s >"$STATE_DIR/failed-at"
+[ -d "$STATE_DIR" ] && touch "$STATE_DIR/failed-at"
 "$ROOT/scripts/install-server.sh" 8>&-
 rm -f "$STATE_DIR/failed-at"
 if [ "$RESTARTS" = 1 ] && [ -d "$STATE_DIR" ]; then date +%s >"$STATE_DIR/restarted-at"; fi

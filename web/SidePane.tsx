@@ -1,17 +1,19 @@
 // The task folder's Changes, its Files and the files opened from them: tabs of the right panel (RightPanel.tsx). A
 // markdown file shows rendered or as source; Edit saves by itself while typing. The rules are in sidepane.ts.
+import { escUsed } from "./typing.ts";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { api, type AllFiles, type Changes, type FileHit, type FileList, type FileText } from "./api.ts";
-import { NO_FILES, closeFile, filterPaths, foldersTo, groupHits, openFile, readOpen, readQuery, takeFileLine, type FileLineTarget, type OpenFiles } from "./filetree.ts";
+import { FILE_REFRESH_MS, NO_FILES, closeFile, dirsToRefresh, filterPaths, foldersTo, groupHits, openFile, readOpen, readQuery, shouldRefreshFile, takeFileLine, type FileLineTarget, type OpenFiles } from "./filetree.ts";
 import { Input } from "./components/ui/input.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./components/ui/dropdown-menu.tsx";
 import { I } from "./icons.tsx";
 import { Md } from "./md.tsx";
-import { useT } from "./i18n.ts";
-import { baseName, crumbs, humanSize, isMarkdown, joinPath, splitDiff, statusWord, viewText, withLineEnds, type FileDiff } from "./sidepane.ts";
+import { useT, plural } from "./i18n.ts";
+import { baseName, crumbs, isMarkdown, joinPath, splitDiff, statusWord, viewText, withLineEnds, type FileDiff } from "./sidepane.ts";
 import { Button, CloseX, IconButton, Segmented, Shimmer } from "./ui.tsx";
 import { ChangesSkeleton, FileCodeSkeleton } from "./skeletons.tsx";
 import { Textarea } from "./components/ui/textarea.tsx";
+import { sizeText } from "./sizetext.ts";
 
 // The Files tab keeps its folder per task while it is open (a breadcrumb in a file tab can set it).
 const dirs = new Map<string, string>();
@@ -118,7 +120,7 @@ export function ChangesView({ taskId, onOpen }: { taskId: string; onOpen: (path:
     <div className="sp-changes">
       <div className="sp-bar">
         <span>
-          {data.files.length === 1 ? tr("{n} file changed", { n: 1 }) : tr("{n} files changed", { n: data.files.length })}
+          {plural("{n} file changed", "{n} files changed", data.files.length)}
         </span>
         <span className="diff-add">+{adds}</span>
         <span className="diff-del">−{dels}</span>
@@ -306,16 +308,35 @@ export function FilesView({ taskId, folder, store = taskId }: { taskId: string; 
     return () => void dirListeners.delete(f);
   }, [taskId]);
 
+  const taskRef = useRef(taskId);
+  taskRef.current = taskId;
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
   const loadDir = useCallback((dir: string) => {
-    api.files(taskId, dir).then(
-      (l) => setKids((m) => new Map(m).set(dir, l.kind === "dir" ? l : { error: tr("Not a folder.") })),
-      (e: unknown) => setKids((m) => new Map(m).set(dir, { error: e instanceof Error ? e.message : String(e) })),
+    const forTask = taskId;
+    api.files(forTask, dir).then(
+      (l) => {
+        if (taskRef.current !== forTask) return;
+        setKids((m) => new Map(m).set(dir, l.kind === "dir" ? l : { error: tr("Not a folder.") }));
+      },
+      (e: unknown) => {
+        if (taskRef.current !== forTask) return;
+        setKids((m) => new Map(m).set(dir, { error: e instanceof Error ? e.message : String(e) }));
+      },
     );
   }, [taskId, tr]);
   // The root and every open folder; again after Reload.
   useEffect(() => {
     for (const d of ["", ...expanded]) if (!kids.has(d)) loadDir(d);
   }, [expanded, kids, loadDir]);
+  // While the tab is visible, refresh the root and unfolded folders in place every 10 s (as ChangesView does).
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      for (const d of dirsToRefresh(expandedRef.current)) loadDir(d);
+    }, FILE_REFRESH_MS);
+    return () => clearInterval(t);
+  }, [loadDir]);
   useEffect(() => {
     setKids(new Map());
     setAll(null);
@@ -493,7 +514,7 @@ export function FilesView({ taskId, folder, store = taskId }: { taskId: string; 
             onChange={(e) => setRaw(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Escape" && raw) {
-                e.stopPropagation();
+                escUsed(e);
                 setRaw("");
               }
             }}
@@ -567,15 +588,27 @@ export function FileView({ taskId, folder, path, line, onTakeLine, onFolder }: {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pending = useRef<string | null>(null);
+  const textRef = useRef<string | null>(text);
+  textRef.current = text;
+  const saveRef = useRef<Save>(save);
+  saveRef.current = save;
   // The file's time on disk when it was read or last saved: a save is refused when the agent changed it since.
   const base = useRef(0);
   useEffect(() => {
-    if (file?.text != null && pending.current === null) {
-      setText(file.text);
-      base.current = file.mtime;
-      setSave("idle");
-    }
+    if (file?.text == null || pending.current !== null || saveRef.current === "saving" || saveRef.current === "error") return;
+    if (file.text === textRef.current && file.mtime === base.current) return;
+    base.current = file.mtime;
+    setText(file.text);
+    setSave("idle");
   }, [file]);
+  // While the tab is visible, refresh the open file every 10 s (as ChangesView does), never touching an unsaved edit.
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (shouldRefreshFile(document.visibilityState === "visible", pending.current !== null, saveRef.current)) reload();
+    }, FILE_REFRESH_MS);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taskId, path]);
 
   const flush = useCallback(async () => {
     if (timer.current) clearTimeout(timer.current);
@@ -648,8 +681,8 @@ export function FileView({ taskId, folder, path, line, onTakeLine, onFolder }: {
       {save === "error" && <p className="sp-note">{saveError || tr("The file could not be saved.")}</p>}
       {error && <p className="sp-note">{error}</p>}
       {!error && !file && <FileCodeSkeleton label={tr("Loading…")} />}
-      {file?.binary && <p className="sp-note muted">{tr("{name} is a binary file ({size}).", { name: baseName(path), size: humanSize(file.size) })}</p>}
-      {file?.tooBig && !file.binary && <p className="sp-note muted">{tr("{name} is too big to show here ({size}).", { name: baseName(path), size: humanSize(file.size) })}</p>}
+      {file?.binary && <p className="sp-note muted">{tr("{name} is a binary file ({size}).", { name: baseName(path), size: sizeText(file.size) })}</p>}
+      {file?.tooBig && !file.binary && <p className="sp-note muted">{tr("{name} is too big to show here ({size}).", { name: baseName(path), size: sizeText(file.size) })}</p>}
       {text != null && mode === "view" && <Md className="sp-md" text={viewText(text)} />}
       {text != null && mode === "source" && <Source text={text} glow={glow} box={srcRef} />}
       {text != null && mode === "edit" && (
@@ -662,10 +695,13 @@ export function FileView({ taskId, folder, path, line, onTakeLine, onFolder }: {
 /** A file's text with line numbers; `glow`: the line to scroll to and mark. Long files stay one block (no numbers). */
 function Source({ text, glow, box }: { text: string; glow: FileLineTarget | null; box: RefObject<HTMLDivElement | null> }) {
   const lines = text.split("\n");
+  const scrolled = useRef<FileLineTarget | null>(null);
   useEffect(() => {
-    if (!glow) return;
+    if (!glow || scrolled.current === glow) return;
     const el = box.current?.querySelector<HTMLElement>(`[data-line="${glow.number}"]`);
-    el?.scrollIntoView({ block: "center" });
+    if (!el) return;
+    scrolled.current = glow;
+    el.scrollIntoView({ block: "center" });
   }, [glow, box, text]);
   if (lines.length > 20000) return <pre className="sp-source">{text}</pre>;
   return (

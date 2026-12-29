@@ -25,7 +25,7 @@ import { ImportComputer, type ImportControls, type ImportOpen } from './ImportCo
 import { ImportSessions } from './ImportSessions.tsx';
 import { tourButton } from './importcomputer.ts';
 import { rowsOf } from './sessionpick.ts';
-import { inOverlay, isTyping } from './typing.ts';
+import { inOverlay, isTyping, escUsed } from './typing.ts';
 import { useConfirm } from './ConfirmDialog.tsx';
 import { TourChoice } from './TourChoice.tsx';
 import { MascotFace } from './Logo.tsx';
@@ -38,9 +38,10 @@ import { ServerWizard } from './ServerWizard.tsx';
 import { setupApp } from './setupapp.ts';
 import { isServerMode } from './mode.ts';
 import { END, menuTourContext, back as flowBack, begin, finishLater, forward, isShown, jump as flowJump, phaseStates, retrace as flowRetrace, screenDef, type Answers, type Ctx, type Flow, type ScreenId } from './setupflow.ts';
+import { clientOs } from './device.ts';
 
 const inElectron = navigator.userAgent.includes('Electron');
-const onMac = /Mac/.test(navigator.platform || navigator.userAgent);
+const onMac = clientOs() === 'mac';
 /** The answers of "Let agents use apps on this computer?": yes first, recommended and preselected. */
 const COMPUTER: { on: boolean; key: string; title: string; about: string; rec?: boolean }[] = [
   // i18n-ignore (English keys, translated where they show)
@@ -166,6 +167,7 @@ export function Onboarding({
   const admin = setup?.caps?.admin !== false;
 
   // The tour's state on the server (server/onboarding.ts, first start only): an outside agent can do or skip a step
+  // COMPAT-UNTIL 2027-07-12: servers before the tour state (GET/POST /api/onboarding)
   // there (POST /api/onboarding), and the open tour follows it. `remote` false: an older server without it.
   const remote = useRef<boolean | null>(null);
   const last = useRef<OnboardingState | null>(null);
@@ -500,12 +502,12 @@ export function Onboarding({
       if (cur === 'intro' && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'Enter' || e.key === 'Escape')) {
         e.preventDefault();
         if (e.key === 'Enter') launchRef.current();
-        else finish('none');
+        else (escUsed(e), finish('none'));
         return;
       }
       if (e.key === 'Escape' && !isTyping(e)) {
         if (lt) {
-          e.preventDefault();
+          escUsed(e);
           lt();
         }
         return;

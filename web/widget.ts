@@ -8,6 +8,8 @@
 // the chat in a fixed shape (16:9, or `aspect` / `<meta name="taskdesk-embed-aspect" content="4:3">`) and scrolls inside.
 
 import { pinBox, pinValue } from './pin.ts';
+import { clip } from '../shared/text/clip.ts';
+import { asciiFold } from '../kit/lib/letters.mjs';
 
 export const WIDGET_MAX_H = 640;
 
@@ -40,12 +42,12 @@ export function embedAspect(html: string, aspect?: string | null): Aspect | null
 // pin and its label (tag and first words, like `button "OK"`) goes to the parent with the click's place.
 const bridge = (id: string) => `<script>(function(){var id=${JSON.stringify(id)},pick=false,hov=null,pins={},draft=0;
 function post(m){m.dreamshiftWidget=id;parent.postMessage(m,'*');}
-window.taskdesk={prompt:function(t){post({prompt:String(t).slice(0,4000)});}};
+window.taskdesk={prompt:function(t){post({prompt:Array.from(String(t)).slice(0,4000).join('')});}};
 function h(){if(document.body)post({height:Math.ceil(document.body.getBoundingClientRect().height)});}
 addEventListener('DOMContentLoaded',function(){new ResizeObserver(h).observe(document.body);h();});addEventListener('load',h);
 var st=document.createElement('style');st.textContent='.td-pick-hov{outline:2px solid #2f80ed!important;outline-offset:1px!important;cursor:crosshair!important}.td-pin{${pinBox};z-index:2147483647;background:#2f80ed}.td-pin>span{${pinValue}}';
 addEventListener('DOMContentLoaded',function(){document.head.appendChild(st);});
-function label(el){var t=(el.innerText||el.textContent||el.getAttribute('aria-label')||el.getAttribute('alt')||'').replace(/\\s+/g,' ').trim();if(t.length>40)t=t.slice(0,40)+'…';return el.tagName.toLowerCase()+(t?' "'+t+'"':'');}
+function label(el){var t=(el.innerText||el.textContent||el.getAttribute('aria-label')||el.getAttribute('alt')||'').replace(/\\s+/g,' ').trim();var a=Array.from(t);if(a.length>40)t=a.slice(0,40).join('')+'…';return el.tagName.toLowerCase()+(t?' "'+t+'"':'');}
 addEventListener('message',function(e){if(e.source!==parent||!e.data||e.data.dreamshiftWidget!==id)return;var d=e.data;
 if('pick' in d){pick=!!d.pick;if(!pick&&hov){hov.classList.remove('td-pick-hov');hov=null;}}
 if('draft' in d)draft=Number(d.draft)||0;
@@ -94,10 +96,10 @@ export function readWidgetMsg(data: unknown, id: string): WidgetMsg | null {
   const d = data as Record<string, unknown>;
   if (d.dreamshiftWidget !== id) return null;
   if (typeof d.height === 'number' && Number.isFinite(d.height)) return { height: Math.max(40, Math.min(WIDGET_MAX_H, Math.round(d.height))) };
-  if (typeof d.prompt === 'string' && d.prompt.trim()) return { prompt: d.prompt.trim().slice(0, 4000) };
+  if (typeof d.prompt === 'string' && d.prompt.trim()) return { prompt: clip(d.prompt.trim(), 4000) };
   const p = d.picked as Record<string, unknown> | undefined;
   if (p && typeof p === 'object' && Number.isInteger(p.n) && typeof p.label === 'string' && Number.isFinite(p.x) && Number.isFinite(p.y))
-    return { picked: { n: p.n as number, label: p.label.slice(0, 80), x: p.x as number, y: p.y as number } };
+    return { picked: { n: p.n as number, label: clip(p.label, 80), x: p.x as number, y: p.y as number } };
   return null;
 }
 
@@ -111,9 +113,9 @@ export function commentsText(title: string, comments: WidgetComment[]): string {
   return [`Comments on "${title}":`, ...done.map((c) => `${c.n}. ${c.label}: ${c.text.trim()}`)].join('\n');
 }
 
-/** A file name for the download: the title in lowercase words. */
+/** A file name for the download: the title in lowercase words, folded like every name → slug rule (asciiFold). */
 export function fileName(title: string): string {
-  const s = title.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  const s = asciiFold(title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
   return `${s || 'visual'}.html`;
 }
 

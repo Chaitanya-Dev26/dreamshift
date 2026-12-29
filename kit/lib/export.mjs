@@ -18,8 +18,9 @@ import { DEFAULT_PORT, GATEWAY_FILE, LOGINS, loadLogins, validPerson, validPort 
 import os from 'node:os'
 import { getSecret, hasSecret, secretExists, setSecret, setSecrets } from './secrets.mjs'
 import { CONFIG_DIR, HOME, KIT, PROGRAM_NAME, readJson, tryRun, writeJson } from './util.mjs'
+import { writeFileAtomic } from './writeatomic.cjs'
 import { mayCall, meshGatewayBase, onMesh, proxyHeaders, readLive, sshDest } from './meshlive.mjs'
-import { INDEX, localSide, mergeIndex, planSync, remoteSide, saveMemoryConfig, sshRemote, syncSides, targetOf } from './memsync.mjs'
+import { forgottenNames, INDEX, localSide, mergeIndex, planSync, remoteSide, saveMemoryConfig, sshRemote, syncSides, targetOf } from './memsync.mjs'
 import { MEMORY_NAME, listMemory, readMemory, writeMemory } from './memory-io.mjs'
 import { connectorsFromClaude, memoryFromClaudeFiles } from './wincomputer.mjs'
 
@@ -65,7 +66,7 @@ const sortKeys = v => (Array.isArray(v) ? v.map(sortKeys) : v && typeof v === 'o
 export function claudeServers(claudeJson = {}, taken = {}) {
   const out = []
   const byName = new Map(Object.entries(taken))
-  const same = (a, b) => !!a && (sameJson(a, b) || (typeof a.url === 'string' && a.url === b.url && !a.headers && !b.headers && !b.headersHelper))
+  const same = (a, b) => !!a && (sameJson(a, b) || (typeof a.url === 'string' && a.url === b.url && !a.headers && !a.headersHelper && !b.headers && !b.headersHelper))
   const add = (name, s, scoped) => {
     if (!s || typeof s !== 'object' || Array.isArray(s)) return
     let n = name
@@ -182,8 +183,7 @@ export function importBundle(b, { claude = 'claude', plugins = true } = {}) {
         ok('Google login', `${f.replace(/\.json$/, '')} (kept the server's)`)
         continue
       }
-      fs.writeFileSync(`${dest}.tmp`, content, { mode: 0o600 })
-      fs.renameSync(`${dest}.tmp`, dest)
+      writeFileAtomic(dest, content, { mode: 0o600 })
       ok('Google login', f.replace(/\.json$/, ''))
     }
   }
@@ -252,6 +252,7 @@ export const REMOTE = {
   // The kit of the server's Dreamshift (/opt/taskdesk/kit, updated with every Dreamshift deploy), `dreamshift` on the PATH.
   // dreamshift, and its old name taskdesk until CLI_COMPAT_UNTIL (cliname.mjs; the kit's start removes it after that).
   // A server from before the rename has only bin/taskdesk: it still gets that one.
+  // COMPAT-UNTIL 2027-07-12: servers from before the rename with only bin/taskdesk
   kit: 'K=/opt/taskdesk/kit; [ -x "$K/bin/taskdesk" ] || [ -x "$K/bin/dreamshift" ] || { echo "  ✗ no Dreamshift in $K: install Dreamshift on the server first (scripts/install-server.sh)"; exit 1; }; mkdir -p ~/.local/bin; [ ! -x "$K/bin/dreamshift" ] || ln -sfn "$K/bin/dreamshift" ~/.local/bin/dreamshift; ln -sfn "$K/bin/taskdesk" ~/.local/bin/taskdesk; echo "  ✓ dreamshift = the server\'s Dreamshift ($K, updated with every Dreamshift deploy; taskdesk still works)"',
   uv: 'if command -v uvx >/dev/null; then echo "  ✓ uv $(uv --version | cut -d" " -f2)"; else curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh >/dev/null 2>&1 && echo "  ✓ uv installed in ~/.local/bin"; fi',
   // Into the user's own ~/.config/taskdesk (700): the kit's normal layout there (docs/server.md › Several people).
@@ -526,8 +527,8 @@ export function gatewayInstall(user, { port = DEFAULT_PORT } = {}) {
     `set -e; [ -f /etc/systemd/system/taskdesk-gateway@.service ] || { echo "  ✗ taskdesk-gateway@.service is not installed: install Dreamshift on the server first (scripts/install-server.sh)"; exit 1; }; ` +
     `[ "$(getent passwd ${sq(user)} | cut -d: -f6)" = /home/${user} ] || { echo "  ✗ the home of ${user} is not /home/${user}"; exit 1; }; ` +
     `sudo systemctl enable ${sq(u)} >/dev/null 2>&1; sudo systemctl restart ${sq(u)}; ` +
-    `for i in $(seq 20); do curl -fsS -o /dev/null http://127.0.0.1:${port}/health 2>/dev/null && break; sleep 0.5; done; ` +
-    `curl -fsS -o /dev/null http://127.0.0.1:${port}/health && echo "  ✓ ${u} running" || { echo "  ✗ ${u} does not answer: journalctl -u ${u}"; exit 1; }; ` +
+    `for i in $(seq 20); do curl -m 5 -fsS -o /dev/null http://127.0.0.1:${port}/health 2>/dev/null && break; sleep 0.5; done; ` +
+    `curl -m 5 -fsS -o /dev/null http://127.0.0.1:${port}/health && echo "  ✓ ${u} running" || { echo "  ✗ ${u} does not answer: journalctl -u ${u}"; exit 1; }; ` +
     `echo "  ✓ listens on: $(ss -ltnH "sport = :${port}" | awk '{print $4}' | tr '\\n' ' ')"`
   )
 }
@@ -622,7 +623,8 @@ const normBlock = b => b.replace(/\s+/g, ' ').trim()
 /**
  * The person's CLAUDE.md on the server after an import (pure). Never replaces what is there: an empty or missing file
  * gets the computer's rules (the kit's profile imports pointed at the server's kit) plus the server addendum; a file
- * with rules keeps them and gets only the computer's paragraphs it does not have yet, under one marked heading.
+ * with rules keeps them and gets only the computer's paragraphs it does not have yet, under one marked heading, each
+ * with the heading of its section (also one the server has already: else it would read as part of the section before).
  * → { text, added: paragraphs added, changed }
  */
 export function mergeClaudeMd(server, computer, { from = 'your computer', date = '', addendum = SERVER_ADDENDUM } = {}) {
@@ -631,10 +633,26 @@ export function mergeClaudeMd(server, computer, { from = 'your computer', date =
   if (!incoming.length) return { text: server ?? '', added: 0, changed: false }
   if (!have) return { text: `${incoming.join('\n\n')}\n\n${addendum}`.replace(/\s*$/, '\n'), added: incoming.length, changed: true }
   const known = new Set(blocksOf(have).map(normBlock))
-  const fresh = incoming.filter(b => !known.has(normBlock(b)))
-  if (!fresh.length) return { text: server, added: 0, changed: false }
+  const fresh = []
+  let added = 0
+  let section = null // the heading above, when the server has it and it is not in `fresh` yet
+  let code = false // a "# comment" in a code block is no heading
+  for (const b of incoming) {
+    const isNew = !known.has(normBlock(b))
+    if (!code && /^#{1,6}\s/.test(b)) section = isNew ? null : b.split('\n')[0]
+    else if (isNew && section) {
+      fresh.push(section)
+      section = null
+    }
+    if (isNew) {
+      fresh.push(b)
+      added++
+    }
+    if ((b.match(/^\s*(```|~~~)/gm) ?? []).length % 2) code = !code
+  }
+  if (!added) return { text: server, added: 0, changed: false }
   const head = `## From ${from}${date ? ` (imported ${date})` : ''}`
-  return { text: `${have}\n\n${head}\n\n${fresh.join('\n\n')}\n`, added: fresh.length, changed: true }
+  return { text: `${have}\n\n${head}\n\n${fresh.join('\n\n')}\n`, added, changed: true }
 }
 
 /**
@@ -661,7 +679,8 @@ export function mergeMemoryIn(dir, incoming, now = new Date()) {
   const idx = files[INDEX]
   if (plan.index && idx) {
     const here = readMemory(dir, [INDEX])[INDEX]
-    const text = mergeIndex(Buffer.from(here?.content ?? '', 'base64').toString('utf8'), Buffer.from(idx.content, 'base64').toString('utf8'), !!here && idx.mtimeMs > here.mtimeMs)
+    const has = new Set([...Object.keys(mine.files), ...written])
+    const text = mergeIndex(Buffer.from(here?.content ?? '', 'base64').toString('utf8'), Buffer.from(idx.content, 'base64').toString('utf8'), !!here && idx.mtimeMs > here.mtimeMs, forgottenNames([incoming?.list?.tombstones, mine.tombstones], has))
     writeMemory(dir, { files: [{ name: INDEX, content: Buffer.from(text).toString('base64'), mtimeMs: now.getTime(), expect: here?.sha ?? null }], backup })
   }
   // Notes only: the index (MEMORY.md) is not a note, as in the scan's count.
@@ -790,10 +809,7 @@ export function importFromComputer(b, { git = 'git', home = HOME, now = new Date
         fs.writeFileSync(kept, before, { mode })
         fs.chmodSync(kept, mode)
       }
-      fs.rmSync(`${file}.tmp`, { force: true })
-      fs.writeFileSync(`${file}.tmp`, m.text, { mode, flag: 'wx' })
-      fs.chmodSync(`${file}.tmp`, mode)
-      fs.renameSync(`${file}.tmp`, file)
+      writeFileAtomic(file, m.text, { mode })
       return part('done', kept ? `${count(m.added, 'paragraph')} added under “From ${from}”; the file before is ${kept.replace(home, '~')}` : 'Your rules, plus the server part')
     })
   if (b.git) run('git', () => importGitPart(b.git, { git }))

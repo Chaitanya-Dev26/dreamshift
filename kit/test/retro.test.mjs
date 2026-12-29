@@ -80,6 +80,17 @@ test('extract: long replies keep requests before and after pasted context', () =
   assert.equal(episodes[3].reply, 'c'.repeat(598) + ' d')
 })
 
+test('extract: a done card the orchestrator turned back is no done report, the next message no correction', () => {
+  const events = [
+    { kind: 'user', text: 'Fix the build' },
+    { kind: 'done', summary: 'Fixed?', closed: 'Not done yet.', turnedBack: true },
+    { kind: 'user', text: 'Also the tests' },
+  ].map((e, i) => ({ ...e, at: at(i) }))
+  const { episodes, metrics } = extractEpisodes({ tasks: [{ id: 'a' }], eventsOf: () => events, since: T0, until: at(10) })
+  assert.deepEqual(episodes.map((e) => e.type), ['interjection'])
+  assert.equal(metrics.dones, 0)
+})
+
 test('extract: a copied events folder adds events once (dedupe by id)', () => {
   const d = data()
   const copy = path.join(d, 'copy'); fs.cpSync(path.join(d, 'events'), copy, { recursive: true })

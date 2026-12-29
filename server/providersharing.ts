@@ -1,6 +1,7 @@
 // Access to a person's account of a provider. The source stays fixed when ownership changes.
 // Grants govern account discovery and shared execution (auth token copied per run into the member's own unit).
 import fs from 'node:fs';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { COMPANY, mayManage, mayUse, orderedAccounts, type RegPerson } from './serveraccounts.ts';
@@ -13,7 +14,25 @@ export type ProviderAccountGrant = {
   sharedWith: string[];
   email?: string;
 };
-type Entry = ProviderAccountGrant & { provider: string };
+/** `chosen`: an admin set this sharing in Models. Without it, company-wide sharing is the old default (see `privateByDefault`). */
+type Entry = ProviderAccountGrant & { provider: string; chosen?: true };
+
+/**
+ * A person's account starts private. Until this rule, every new account started owned by the company and shared with
+ * everyone, so an entry like that without an admin's choice on record is made private to its person again. An admin's
+ * earlier choice of exactly that sharing looks the same and is made private too (the safe side); an admin shares it
+ * again in Models. Any other sharing an admin set (named people, another owner) stays.
+ */
+export function privateByDefault(entries: Entry[]): boolean {
+  let changed = false;
+  for (const e of entries) {
+    if (e.chosen || e.owner !== COMPANY || e.sharedWith.length !== 1 || e.sharedWith[0] !== '*') continue;
+    e.owner = e.source;
+    e.sharedWith = [];
+    changed = true;
+  }
+  return changed;
+}
 
 export class ProviderAccountSharing {
   private readonly file: string;
@@ -21,7 +40,9 @@ export class ProviderAccountSharing {
 
   private read(): Entry[] {
     try {
-      return JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const entries: Entry[] = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      if (privateByDefault(entries)) this.write(entries);
+      return entries;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw e;
@@ -29,13 +50,11 @@ export class ProviderAccountSharing {
   }
 
   private write(entries: Entry[]) {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-    const temp = this.file + '.' + randomUUID() + '.tmp';
-    fs.writeFileSync(temp, JSON.stringify(entries), { mode: 0o600 });
-    fs.renameSync(temp, this.file);
+    writeFileAtomic(this.file, JSON.stringify(entries), { mode: 0o600, dirMode: 0o700 });
   }
 
-  /** Record an actual account only after its own person checks its status. New team accounts start shared with everyone. */
+  /** Record an actual account only after its own person checks its status. A new account starts private: its person owns
+   *  it and nobody else may use it until an admin shares it. Another identity of the same person (a new email) gets a new id but keeps the owner and grants an admin set. */
   observe(provider: string, source: string, email?: string) {
     const clean = email?.trim() || undefined;
     const entries = this.read();
@@ -49,7 +68,7 @@ export class ProviderAccountSharing {
       }
       entries.splice(entries.indexOf(old), 1);
     }
-    entries.push({ id: randomUUID(), provider, source, owner: COMPANY, sharedWith: ['*'], ...(clean ? { email: clean } : {}) });
+    entries.push({ id: randomUUID(), provider, source, owner: old?.owner ?? source, sharedWith: old ? [...old.sharedWith] : [], ...(old?.chosen ? { chosen: true as const } : {}), ...(clean ? { email: clean } : {}) });
     this.write(entries);
   }
 
@@ -60,7 +79,7 @@ export class ProviderAccountSharing {
     if (!person) return [];
     return this.read().filter((e) => e.provider === provider && members.has(e.source)
       && (e.owner === COMPANY || members.has(e.owner)) && (mayManage(e, person, 'sharing') || mayUse(e, viewer.id)))
-      .map(({ provider: _provider, ...grant }) => grant);
+      .map(({ provider: _provider, chosen: _chosen, ...grant }) => grant);
   }
 
   /** Usable grants for `viewer` in their preference order (pin/saved order first, then own, then company, then shared). */
@@ -96,6 +115,7 @@ export class ProviderAccountSharing {
     if (!Array.isArray(shared) || !shared.every((id) => id === '*' || member(id))) throw new Error('Unknown sharing recipient.');
     account.owner = owner;
     account.sharedWith = shared.includes('*') ? ['*'] : [...new Set(shared)].filter((id) => id !== owner);
+    account.chosen = true;
     this.write(entries);
   }
 
