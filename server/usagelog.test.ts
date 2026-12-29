@@ -318,6 +318,25 @@ test('classifier: answered tasks are saved; a task the model leaves out stays un
   assert.equal(u.categoryOf('x1'), 'ops');
 });
 
+test('classifier: Inbox, messenger and incognito chats are never sent to the model', async () => {
+  const store = await import('./store.ts');
+  let sent = '';
+  const fake = (async (_url: string, init: { body: string }) => {
+    sent += init.body;
+    return new Response(JSON.stringify({ choices: [{ message: { content: '{}' } }] }));
+  }) as typeof fetch;
+  const mail = store.createTask({ prompt: 'x', cwd: dir, model: 'opus', owner: 'ann', channel: 'inbox', title: 'PRIVATE-MAIL-TITLE' });
+  const inc = store.createTask({ prompt: 'x', cwd: dir, model: 'opus', owner: 'ann', incognito: true, title: 'PRIVATE-INCOGNITO-TITLE' });
+  // On a computer for one person chats have no owner: a listed Inbox conversation and a messenger chat stay private too.
+  const listed = store.createTask({ prompt: 'x', cwd: dir, model: 'opus', channel: 'inbox', title: 'PRIVATE-LISTED-MAIL-TITLE' });
+  store.updateTask(listed.id, { listed: true });
+  const chat = store.createTask({ prompt: 'x', cwd: dir, model: 'opus', channel: 'whatsapp', title: 'PRIVATE-MESSENGER-TITLE' });
+  const ids = [mail.id, inc.id, listed.id, chat.id];
+  await u.classifyMissing(ids, 'key', fake);
+  assert.equal(sent, '');
+  for (const id of ids) assert.equal(u.categoryOf(id), undefined);
+});
+
 test('classifier: the folder sent to the model hides the home user name on a Mac too', async () => {
   const store = await import('./store.ts');
   let sent = '';
@@ -434,6 +453,44 @@ test('cold Bots usage yields between days and picks up changes during the read',
   assert.deepEqual(u.loadLedgerRows(day, next).map((r) => r.t), [day, day + 1, next]);
 });
 
+test("/usage of an old chat reads its calls day by day, not the whole ledger at once (#7556)", async () => {
+  const day = Date.parse('2025-04-01T00:00:00Z');
+  const next = day + 86_400_000;
+  const file = (t: number) => path.join(u.usageDir(), new Date(t).toISOString().slice(0, 10) + '.jsonl');
+  const row = (t: number, task: string) => JSON.stringify({ t, task, k: 'task', m: 'test', i: 1, o: 1, cr: 0, cw: 0 }) + '\n';
+  fs.mkdirSync(u.usageDir(), { recursive: true });
+  for (const t of [day, next]) fs.writeFileSync(file(t), row(t, 'old') + row(t + 1, 'other'));
+  let finished = false;
+  const reading = u.taskRows('old', day, next + 1000).finally(() => { finished = true; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(finished, false, 'other requests get a turn between the days');
+  assert.deepEqual((await reading).map((r) => r.t), [day, next]);
+});
+
 test('the classifier answer: a brace in prose around the JSON still reads it', () => {
   assert.deepEqual(u.parseCategories('Grouped by {kind}:\n{"aaaaaaaa": "coding"}', ['aaaaaaaa']), { aaaaaaaa: 'coding' });
+});
+
+test('a deleted chat leaves no title or category behind; chat titles kept by an older version are dropped', async () => {
+  const store = await import('./store.ts');
+  u.forgetDeletedChats();
+  const t = store.createTask({ prompt: 'Private things', cwd: dir, model: 'opus', title: 'Private chat title' });
+  const fake = (async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ [t.id]: 'assistant' }) } }] }))) as typeof fetch;
+  await u.classifyMissing([t.id], 'key', fake);
+  assert.equal(u.categoryOf(t.id), 'assistant');
+  assert.equal(u.titleOf(t.id), 'Private chat title');
+  const file = path.join(u.usageDir(), 'categories.json');
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('Private chat title'), 'the title is not stored');
+  store.deleteTask(t.id);
+  assert.equal(u.categories()[t.id], undefined);
+  assert.equal(u.titleOf(t.id), undefined);
+  assert.ok(!fs.readFileSync(file, 'utf8').includes(t.id));
+  // A file from an older version: chat titles go at once, outside sessions keep theirs.
+  fs.writeFileSync(file, JSON.stringify({ gone1234: { c: 'coding', title: 'Old deleted chat', at: 1 }, 's:abc': { c: 'other', title: 'Outside session', at: 1 } }));
+  fs.utimesSync(file, new Date(), new Date(Date.now() + 10_000));
+  assert.equal(u.titleOf('gone1234'), undefined);
+  assert.equal(u.categoryOf('gone1234'), 'coding');
+  assert.equal(u.titleOf('s:abc'), 'Outside session');
+  const disk = fs.readFileSync(file, 'utf8');
+  assert.ok(!disk.includes('Old deleted chat') && disk.includes('Outside session'));
 });

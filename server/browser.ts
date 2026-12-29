@@ -10,6 +10,7 @@
 // (macbrowser.ts starts it on the Mac). Agents reach it as `browser_mac` through the same loopback endpoint.
 // Nothing here logs typed text, pasted keys, cookie values or storage values.
 import { hide, suggestFor } from './browserhistory.ts';
+import { clip as clipText } from '../shared/text/clip.ts';
 import { MacTunnelGuard, macAgentFilter } from './macrules.ts';
 import { attachBridgeClient, bridgeFill, bridgeTaskSig, bridgeTaskTab, chromeBridgeOnline, onChromeBridgeChange, verifyBridgeTaskSig } from './chromebridge.ts';
 import crypto from 'node:crypto';
@@ -23,13 +24,13 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { CdpCaller, CdpMux, PipeTransport, SocketTransport, webUrl, type MuxClient } from './cdpmux.ts';
 import { blockedSite, cookiesForSite, normSite, siteOf, storageForSite, type Cookie, type StorageEntry } from './sitefilter.ts';
-import { isMultiplayer, listPeople, type Person, type PersonId } from './people.ts';
-import type { Ctx } from './ctx.ts';
+import { adminOnServer, isMultiplayer, listPeople, onPersonAdded, type Person, type PersonId } from './people.ts';
+import { byAgent, type Ctx } from './ctx.ts';
 import { LiveVideo, NotCapturable, liveVideoArgs } from './livevideo.ts';
 import { ChallengeWatcher, isCloudflareCookie } from './cfsolve.ts';
 import { pinBox, pinValue } from '../web/pin.ts';
 import { blankTab, tabForUrl } from '../web/tabpick.ts';
-import { numberLike } from '../web/omnibox.ts';
+import { addressOf, foreignScheme, searchUrl } from '../web/omnibox.ts';
 import { keepTabs, maxTabs, openerTask, savedWhole, TabActivity, TAB_SWEEP_MS, type TabTaskKind, taskKindOf, watchTabs } from './browsertabs.ts';
 import { getTask, onChange, openSignInCards } from './store.ts';
 import { openApprovalTaskIds } from './taskapprovals.ts';
@@ -38,11 +39,12 @@ import { hostSocket } from './browserhost.ts';
 import { RealInput } from './realinput.ts';
 import { applyWebRtcPolicy, browserExits, browserNetworkArgs, browserTimeZone, carefulSites, loadSiteRoutes, localProxyPort, proxyConfig, saveSiteRoute, setLocalProxyPort, siteOfUrl } from './browsernet.ts';
 import { SiteProxy } from './browserproxy.ts';
+import { endProcess } from './capout.ts';
 import { Pacer, pacedMethod } from './careful.ts';
 import { noteRouteChoice, seedHomeIp } from './homeip.ts';
 import { hardSiteHint } from './hardsites.ts';
 import { blockOfTitle, endTrials, siteBlocked } from './siteblock.ts';
-import { type Download, SEND_MAX, watchDownloads } from './browserdownloads.ts';
+import { type Download, SEND_MAX, downloadsRoot, watchDownloads } from './browserdownloads.ts';
 import { freezeIdleMs, TabFreezer } from './tabfreeze.ts';
 import { PasskeyRelay } from './passkeyrelay.ts';
 import { UaPersona } from './uapersona.ts';
@@ -51,6 +53,7 @@ import { type FillRequest, type FillResult, fillTab, pickTab } from './loginfill
 import { type CardRequest, type CardResult, fillCardTab } from './cardfill.ts';
 import { CARD_COOLDOWN_MS, CARD_HOLD_MS, cardHolds, droppedSites, loadSensitive, planWipe, SiteTrail, saveSensitive, sensitiveSiteOfUrl, storageHostsOnDisk, STORAGE_TYPES, wipeLog, wipeOffline, type WipeReason } from './sensitive.ts';
 import { homeData } from './datahome.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DATA_DIR = process.env.TASKDESK_DATA ?? homeData();
@@ -111,6 +114,9 @@ export function hasGpu(dir = '/dev/dri'): boolean {
  * getContext('webgl') is null and maps and other WebGL pages never render. A Mac or a Linux host with a GPU keeps it. */
 export const webglArgs = (platform: NodeJS.Platform = process.platform, gpu = hasGpu()): string[] =>
   platform === 'linux' && !gpu ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : [];
+
+// macOS ignores --password-store=basic. Without this flag Chrome for Testing asks to read "Chrome Safe Storage" in the Keychain.
+export const mockKeychainArgs: readonly string[] = process.platform === 'darwin' ? ['--use-mock-keychain'] : [];
 
 /** The system the server browser shows itself as: linux (the real one) or mac (TASKDESK_BROWSER_OS=mac, uapersona.ts). */
 export const browserOs = (env: NodeJS.ProcessEnv = process.env): 'mac' | 'linux' => (/^(mac|macos|darwin)$/i.test(env.TASKDESK_BROWSER_OS?.trim() ?? '') ? 'mac' : 'linux');
@@ -178,6 +184,7 @@ export class ServerBrowser {
       '--no-first-run',
       '--no-default-browser-check',
       '--password-store=basic',
+      ...mockKeychainArgs,
       '--disable-dev-shm-usage',
       '--disable-background-networking',
       '--disable-sync',
@@ -439,24 +446,7 @@ export class ServerBrowser {
         clearTimeout(t);
       } catch {}
     }
-    if (proc.exitCode !== null || proc.signalCode !== null) return;
-    await new Promise<void>((r) => {
-      const t = setTimeout(() => {
-        try {
-          proc.kill('SIGKILL');
-        } catch {}
-        r();
-      }, 5_000);
-      proc.once('exit', () => {
-        clearTimeout(t);
-        r();
-      });
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        r();
-      }
-    });
+    await endProcess(proc, { graceMs: 5_000 });
   }
 
   /** Chrome again with fresh flags (a new route): it stops and starts again; its tabs come back (browsertabs.ts). */
@@ -827,6 +817,9 @@ const STILL_MAX = 2560;
 /** After a sharp capture Chrome repaints (two frames); they are held back this long and dropped if nothing changed. */
 const STILL_SETTLE_MS = 700;
 
+/** A screencast start Chrome refused (the tab was moving to another process) is tried again this soon. */
+const CAST_RETRY_MS = 250;
+
 /** The longest one live-view step may hold the others back. */
 const QUEUE_STEP_MS = 8_000;
 /** Input goes to a page that answers in milliseconds; one that does not is dropped, not waited for. */
@@ -999,20 +992,14 @@ export function uaOverride(major: number, mobile: boolean, os: 'mac' | 'linux' =
       : { userAgent: desktopUA(major, 'linux'), platform: 'Linux x86_64', userAgentMetadata: { brands, fullVersion: `${major}.0.0.0`, platform: 'Linux', platformVersion: '', architecture: 'x86', model: '', mobile: false } };
 }
 
-/** What the address bar may open: http(s) only (no javascript:, file:, chrome:; webUrl in cdpmux.ts, the rule agents' CDP calls get too). "stripe.com" → https://stripe.com. */
+/** What the server browser opens for an address (the bar, a new tab, a login check): the address bars' rule
+ *  (`addressOf` in web/omnibox.ts: "stripe.com" → https://stripe.com, localhost and IPs http), then the safety check
+ *  webUrl (cdpmux.ts, the rule agents' CDP calls get too: http(s) or about:blank only). null: words or anything else. */
 export function navUrl(input: string): string | null {
   const s = input.trim();
-  if (!s) return null;
-  if (s === 'about:blank' || /^https?:\/\//i.test(s)) return webUrl(s);
-  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[a-z0-9.-]+:\d+/i.test(s)) return null;
-  if (/\s/.test(s) || !/^[^/]+\.[^/]+|^(localhost|\[::1\])(:\d+)?(\/|$|\?|#)/i.test(s)) return null;
-  // A number or a version ("3.14", "1.2.3") is words: the URL parser would read it as an IPv4 address.
-  if (numberLike(s)) return null;
-  try {
-    return new URL(`${/^localhost|^127\.|^\[::1\]/i.test(s) ? 'http' : 'https'}://${s}`).href;
-  } catch {
-    return null;
-  }
+  if (s === 'about:blank') return s;
+  const address = addressOf(s);
+  return address ? webUrl(address) : null;
 }
 
 export class LiveView {
@@ -1028,6 +1015,8 @@ export class LiveView {
   private viewers = new Set<Viewer>();
   private lastFrame: Frame | null = null;
   private casting = false;
+  /** A screencast start Chrome refused, tried again soon (startCast). */
+  private castRetry: NodeJS.Timeout | null = null;
   private manualPause = false;
   /** The task whose agent the person took the tab from (Take over); its agent hears when they hand it back. */
   private takenFrom: string | null = null;
@@ -1218,6 +1207,8 @@ export class LiveView {
       return;
     }
     if (method === 'Target.targetDestroyed') {
+      // The closed tab's chat, before it is forgotten: the view stays in that chat when it has another tab (pickTab).
+      const task = tabTask(this.profile, params.targetId).task;
       this.tabs.delete(params.targetId);
       forgetTab(this.profile, params.targetId);
       if (params.targetId === this.target) {
@@ -1228,7 +1219,7 @@ export class LiveView {
         this.casting = false;
         this.lastFrame = null;
         // Chrome on macOS reports a viewed tab as destroyed while it lives on (a process swap): keep showing it then.
-        if (this.viewers.size) void this.queue(async () => (this.target ? undefined : (await this.alive(gone)) ? this.view(gone) : this.pickTab()));
+        if (this.viewers.size) void this.queue(async () => (this.target ? undefined : (await this.alive(gone)) ? this.view(gone) : this.pickTab(task)));
       }
       this.pushState();
       return;
@@ -1262,10 +1253,14 @@ export class LiveView {
     return !!t;
   }
 
-  /** The newest tab (the one most likely just opened), else a new blank one. */
-  private async pickTab() {
+  /** The task's newest tab (as opening the task shows it, tabForUrl), else the newest tab (the one most likely just
+   * opened), else a new blank one. */
+  private async pickTab(task?: string) {
     // A real page before the blank tab Chrome opens at its start (the view looked empty after each restart).
     const open = [...this.tabs.values()].filter((t) => !t.url.startsWith('devtools://'));
+    // Only a tab of the task's own: an empty tab of no task is not given to it here.
+    const pick = task ? tabForUrl(open.map((t) => ({ ...t, ...tabTask(this.profile, t.id) })), task, null) : null;
+    if (pick && 'show' in pick && !pick.claim) return this.view(pick.show);
     const last = open.filter((t) => t.url !== 'about:blank').pop() ?? open.pop();
     if (last) return this.view(last.id);
     const { targetId } = await this.cdp!.call<{ targetId: string }>('Target.createTarget', { url: NEW_TAB_URL });
@@ -1408,12 +1403,7 @@ export class LiveView {
     // A new pixel ratio stops Chrome's screencast frames: start it again at the new size.
     if (metrics !== this.metricsKey) {
       this.metricsKey = metrics;
-      if (this.casting && this.session === s) {
-        await this.cdp.call('Page.stopScreencast', {}, s).catch(() => {});
-        this.casting = false;
-        this.lastFrame = null;
-        void this.startCast().catch(() => {});
-      }
+      if (this.casting) void this.restartCast(s, true);
     }
     const mobile = !!f?.mobile;
     if (mobile === (this.uaMobile ?? false) && this.uaMobile !== null) return false;
@@ -1427,12 +1417,36 @@ export class LiveView {
     return true;
   }
 
+  /**
+   * Stop Chrome's screencast and start it again (a new picture size or pixel ratio): the one place that restarts it.
+   * fresh: the last picture is of the old layout. Started again only while someone watches (a parked view stays off).
+   */
+  private async restartCast(s: string | null, fresh = false) {
+    if (!this.cdp || !s || this.session !== s) return;
+    if (this.casting) await this.cdp.call('Page.stopScreencast', {}, s).catch(() => {});
+    this.casting = false;
+    if (fresh) this.lastFrame = null;
+    if (this.session === s && this.watching()) await this.startCast();
+  }
+
   private async startCast() {
     if (!this.cdp || !this.session) return;
     if (!this.casting) {
+      const s = this.session;
       const max = this.castMax();
       this.castSize = max;
-      await this.cdp.call('Page.startScreencast', { format: 'jpeg', quality: FRAME_QUALITY, maxWidth: max, maxHeight: max, everyNthFrame: 1 }, this.session, 6_000);
+      try {
+        await this.cdp.call('Page.startScreencast', { format: 'jpeg', quality: FRAME_QUALITY, maxWidth: max, maxHeight: max, everyNthFrame: 1 }, s, 6_000);
+      } catch {
+        // Chrome refuses a start while the tab moves to another process for a new address ("Not attached to an active
+        // page"). Nothing else starts it again (size and layout messages restart only a view that casts): try again
+        // shortly while someone watches, one try pending at a time (for the tab shown then: a switch starts anew).
+        this.castRetry ??= setTimeout(() => {
+          this.castRetry = null;
+          void this.queue(async () => (!this.casting && this.watching() ? this.startCast() : undefined)).catch(() => {});
+        }, CAST_RETRY_MS).unref();
+        return;
+      }
       this.casting = true;
     }
     // The screencast sends frames only when the page changes: a new viewer of a still page would see nothing.
@@ -1967,6 +1981,8 @@ export class LiveView {
     if (this.viewers.size === 0) {
       if (this.timer) clearInterval(this.timer);
       this.timer = null;
+    }
+    if (!this.watching()) {
       // Nobody watches: stop the screencast, keep the tab. Agents go on (a pause by the person ends with the view).
       this.manualPause = false;
       this.takenFrom = null;
@@ -2017,9 +2033,9 @@ export class LiveView {
       id: crypto.randomUUID(),
       session,
       type,
-      message: String(params?.message ?? '').slice(0, DIALOG_TEXT_MAX),
+      message: clipText(String(params?.message ?? ''), DIALOG_TEXT_MAX),
       url: String(params?.url ?? ''),
-      defaultPrompt: String(params?.defaultPrompt ?? '').slice(0, DIALOG_TEXT_MAX),
+      defaultPrompt: clipText(String(params?.defaultPrompt ?? ''), DIALOG_TEXT_MAX),
     };
     this.wakeDialogWaiters();
     this.pushState();
@@ -2045,7 +2061,7 @@ export class LiveView {
     if (this.agentAnswers()) return;
     this.dialog = null;
     this.pushState();
-    const promptText = accept && d.type === 'prompt' ? { promptText: (text ?? d.defaultPrompt).slice(0, DIALOG_TEXT_MAX) } : {};
+    const promptText = accept && d.type === 'prompt' ? { promptText: clipText(text ?? d.defaultPrompt, DIALOG_TEXT_MAX) } : {};
     void this.cdp.call('Page.handleJavaScriptDialog', { accept, ...promptText }, d.session, INPUT_MS).catch(() => {});
   }
 
@@ -2112,11 +2128,13 @@ export class LiveView {
     if (!u) {
       const dir = fs.mkdtempSync(path.join(uploadRoot(), 'taskdesk-upload-'));
       fs.chmodSync(dir, 0o700);
-      const name = (typeof m.name === 'string' ? path.basename(m.name) : '').replace(/[\u0000-\u001f/\\]/g, '').slice(0, 120) || 'file';
+      // "." and ".." are no file names: the file would be its own folder or the uploads folder above it.
+      const base = (typeof m.name === 'string' ? path.basename(m.name) : '').replace(/[\u0000-\u001f/\\]/g, '').slice(0, 120);
+      const name = base && base !== '.' && base !== '..' ? base : 'file';
       u = { path: path.join(dir, name), bytes: 0 };
       v.uploads.set(m.id, u);
-      const gone = u.path;
-      setTimeout(() => fs.rmSync(path.dirname(gone), { recursive: true, force: true }), UPLOAD_KEEP_MS).unref();
+      // Its own temp folder goes, never a folder worked out from the name.
+      setTimeout(() => fs.rmSync(dir, { recursive: true, force: true }), UPLOAD_KEEP_MS).unref();
     }
     const buf = Buffer.from(m.data, 'base64');
     if (u.bytes + buf.length > UPLOAD_MAX) throw new Error(`Files up to ${UPLOAD_MAX / 1024 / 1024} MB.`);
@@ -2242,7 +2260,7 @@ export class LiveView {
         if (typeof m.task !== 'string' || typeof m.url !== 'string' || typeof m.selector !== 'string') return;
         const n = Math.max(0, ...this.pins.filter((p) => p.task === m.task && samePage(p.url, m.url)).map((p) => p.n)) + 1;
         const r = m.rect ?? {};
-        this.pins.push({ id: ++this.pinSeq, task: m.task, url: m.url, selector: m.selector.slice(0, 500), note: String(m.note ?? '').slice(0, 500), n, rect: { x: num(r.x), y: num(r.y), w: num(r.w), h: num(r.h) } });
+        this.pins.push({ id: ++this.pinSeq, task: m.task, url: m.url, selector: m.selector.slice(0, 500), note: clipText(String(m.note ?? ''), 500), n, rect: { x: num(r.x), y: num(r.y), w: num(r.w), h: num(r.h) } });
         if (this.pins.length > 200) this.pins.splice(0, this.pins.length - 200);
         this.pinsChanged();
         return;
@@ -2300,7 +2318,7 @@ export class LiveView {
         return this.cdp.call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: pos(m.x), y: pos(m.y), deltaX: css(m.dx), deltaY: css(m.dy) }, s, INPUT_MS);
       case 'text': // typed text and pasted keys: straight into the focused field, never stored or logged
         if (!s || typeof m.text !== 'string' || !m.text) return;
-        return this.cdp.call('Input.insertText', { text: m.text.slice(0, 20_000) }, s, INPUT_MS);
+        return this.cdp.call('Input.insertText', { text: clipText(m.text, 20_000) }, s, INPUT_MS);
       case 'key': {
         if (!s || typeof m.key !== 'string' || !(m.key in SPECIAL)) return;
         const mods = (m.shift ? 8 : 0) | (m.ctrl ? 2 : 0) | (m.alt ? 1 : 0) | (m.meta ? 4 : 0);
@@ -2318,14 +2336,13 @@ export class LiveView {
         return this.cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', key: m.key, code, windowsVirtualKeyCode: vk, modifiers: 2 }, s);
       }
       case 'nav': {
-        // Like Chrome: an address opens, anything else is a Google search.
+        // Every address bar's rule (web/omnibox.ts addressOrSearch, searching DuckDuckGo here): what the list under the
+        // bar shows as an address opens (navUrl), anything else is searched, a foreign scheme (file://, chrome://) is
+        // refused; about:blank opens.
         const raw = typeof m.url === 'string' ? m.url.trim() : '';
-        const direct = navUrl(raw);
-        // Another scheme (javascript:, file:, chrome:) stays refused; only plain words become a search.
-        if (!direct && /^[a-z][a-z0-9+.-]*:/i.test(raw) && !/^[a-z0-9.-]+:\d+/i.test(raw)) throw new Error('Type a web address (https://…).');
-        // DuckDuckGo: Google answers searches from a server address with a captcha (seen on a server).
-        const url = direct ?? (raw ? `https://duckduckgo.com/?q=${encodeURIComponent(raw)}` : null);
-        if (!url) return;
+        if (!raw) return;
+        const url = navUrl(raw) ?? (foreignScheme(raw) ? null : webUrl(searchUrl(raw, 'duckduckgo')));
+        if (!url) throw new Error('Type a web address (https://…).');
         if (!s) return;
         if (this.target) claimTab(this.profile, this.target, typeof m.task === 'string' ? m.task : null);
         return this.untilDialog(this.cdp.call('Page.navigate', { url }, s));
@@ -2403,10 +2420,8 @@ export class LiveView {
         // A new zoom or screen size: the sharp picture follows at the new size.
         if (this.lastFrame) this.scheduleStill();
         const want = this.castMax();
-        if (!s || !this.casting || Math.abs(want - this.castSize) < this.castSize * 0.15) return;
-        await this.cdp.call('Page.stopScreencast', {}, s).catch(() => {});
-        this.casting = false;
-        return this.startCast();
+        if (!this.casting || Math.abs(want - this.castSize) < this.castSize * 0.15) return;
+        return this.restartCast(s);
       }
       case 'viewport': {
         // "Fit": lay the page out for this screen (the phone's size and pixel ratio, so the picture is sharp).
@@ -2424,12 +2439,7 @@ export class LiveView {
         }
         // The keyboard came up or went (the phone's area changed): the field being typed into stays in sight.
         if (s && v.fit) await this.cdp.call('Runtime.evaluate', { expression: `(() => { const r = ${FOCUS_JS}; if (r.editable) { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; e && e.scrollIntoView && e.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } })()` }, s, 1_000).catch(() => {});
-        if (s && this.casting) {
-          await this.cdp.call('Page.stopScreencast', {}, s).catch(() => {});
-          this.casting = false;
-        }
-        this.lastFrame = null;
-        return this.startCast();
+        return this.restartCast(s, true);
       }
       case 'rtc-start': {
         // The viewer can play video: a peer connection from the tab's capture to it (offer and candidates follow).
@@ -2903,7 +2913,6 @@ export async function startBrowsers() {
     if ((e.type === 'task' && e.task?.status === 'archived') || e.type === 'task-deleted') sweepAllSoon();
   });
   const sandbox = !/^(0|off|false|no)$/i.test(process.env.TASKDESK_BROWSER_SANDBOX?.trim() ?? '');
-  const names = activeProfileNames();
   if (isMultiplayer()) {
     const admin = listPeople().find((p) => p.admin);
     try {
@@ -2925,7 +2934,51 @@ export async function startBrowsers() {
   } catch (e) {
     console.error(`[browser] residential IP list: ${(e as Error).message}`);
   }
+  launch = { bin, sandbox, host };
+  profileStarts = startProfiles();
+  // A person added while the service runs (Settings › Team) gets their browser now, not at the next start; one added
+  // while these first profiles start waits for them.
+  onPersonAdded(() => void startNewProfiles());
+  await profileStarts;
+  // Sensitive sites: profiles on disk whose Chrome does not run here (e.g. "default" after the move to multiplayer)
+  // are wiped once on disk; running ones are checked every few minutes (wiped after 30 minutes without a tab).
+  try {
+    for (const d of fs.readdirSync(path.join(BROWSER_DIR, 'profiles'))) {
+      if (!profiles.has(d) && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(d)) void wipeSensitive(d, 'start');
+    }
+  } catch {}
+  setInterval(() => {
+    for (const name of profiles.keys()) void wipeSensitive(name, 'timer');
+  }, SENSITIVE_TICK_MS).unref();
+  // "Try it through the residential IP" (siteblock.ts) ends after 2 hours: the site goes back to its old exit.
+  setInterval(() => {
+    try {
+      if (endTrials().length) void applyBrowserNetwork();
+    } catch (e) {
+      console.error(`[browser] residential IP trials: ${(e as Error).message}`);
+    }
+  }, 60_000).unref();
+}
+
+/** What startBrowsers found once (the Chrome, its sandbox, the browser host), for every profile started later. */
+let launch: { bin: string; sandbox: boolean; host: string | null } | null = null;
+/** The profile starts, one after the other: a person added during one waits for it instead of starting twice. */
+let profileStarts: Promise<void> = Promise.resolve();
+
+/** Starts a person added while the service runs (people.ts onPersonAdded): every active profile without a Chrome. */
+export function startNewProfiles(): Promise<void> {
+  if (!launch) return profileStarts;
+  profileStarts = profileStarts.catch(() => {}).then(startProfiles).catch((e) => console.error(`[browser] ${(e as Error).message}`));
+  return profileStarts;
+}
+
+/** Starts Chrome and its agent endpoint for each active profile that has none yet. */
+async function startProfiles() {
+  if (!launch) return;
+  const { bin, sandbox, host } = launch;
+  const names = activeProfileNames();
   for (const name of names) {
+    if (shuttingDown) return;
     if (profiles.has(name)) continue;
     // A real window on a virtual screen when Xvfb is there: the panel's video then follows its size (xdisplay.ts).
     const xvfb = xvfbBin();
@@ -3043,7 +3096,7 @@ export async function startBrowsers() {
         .then(({ cdp }) =>
           watchDownloads({
             cdp,
-            dir: path.join(BROWSER_DIR, 'downloads', name),
+            dir: path.join(downloadsRoot(), name),
             taskOf: (id) => tabTask(name, id).task ?? callingTask.get(name) ?? undefined,
             onChange: (list, busyFrames) => {
               downloading.set(name, busyFrames);
@@ -3074,24 +3127,6 @@ export async function startBrowsers() {
     writeMcpConfig(p, name === names[0]);
     void browser.start().then((m) => console.log(m ? `[browser ${name}] Chrome ${browser.version ?? '?'} up (${path.basename(bin)}, sandbox ${sandbox ? 'on' : 'off'}, ${host ? `browser host, ${windowed ? 'window' : 'headless'}${browser.adopted ? ', kept from before' : ''}` : display ? `window on ${display}` : 'headless'})` : `[browser ${name}] did not start: ${browser.error}`));
   }
-  // Sensitive sites: profiles on disk whose Chrome does not run here (e.g. "default" after the move to multiplayer)
-  // are wiped once on disk; running ones are checked every few minutes (wiped after 30 minutes without a tab).
-  try {
-    for (const d of fs.readdirSync(path.join(BROWSER_DIR, 'profiles'))) {
-      if (!profiles.has(d) && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(d)) void wipeSensitive(d, 'start');
-    }
-  } catch {}
-  setInterval(() => {
-    for (const name of profiles.keys()) void wipeSensitive(name, 'timer');
-  }, SENSITIVE_TICK_MS).unref();
-  // "Try it through the residential IP" (siteblock.ts) ends after 2 hours: the site goes back to its old exit.
-  setInterval(() => {
-    try {
-      if (endTrials().length) void applyBrowserNetwork();
-    } catch (e) {
-      console.error(`[browser] residential IP trials: ${(e as Error).message}`);
-    }
-  }, 60_000).unref();
 }
 
 /** Where uploads wait for Chrome: in the browser directory (a Chrome in the browser host has its own /tmp). */
@@ -3158,9 +3193,7 @@ function macTaskConfigFile(p: Profile, task: { id: string; label?: string }): st
 }
 
 function writePrivate(file: string, text: string) {
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, text, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, text, { mode: 0o600 });
 }
 
 /** chrome-devtools-mcp from this checkout (a dependency), started with node. */
@@ -3598,7 +3631,7 @@ async function wipeNow(name: string, reason: WipeReason) {
 
 /** The list (GET /api/browser/sensitive). Always on for every profile. */
 export function sensitiveStatus(ctx: Ctx | undefined) {
-  return { sites: loadSensitive().sites, canEditSites: !isMultiplayer() || !!listPeople().find((x) => x.id === ctx?.person)?.admin };
+  return { sites: loadSensitive().sites, canEditSites: adminOnServer(ctx?.person) };
 }
 
 /** Changes the list (admins only in multiplayer). */
@@ -3606,7 +3639,7 @@ export function setSensitive(ctx: Ctx | undefined, change: { sites?: unknown }) 
   if (!sensitiveStatus(ctx).canEditSites) throw new Error('Only an admin can change the list of sensitive sites.');
   if (!Array.isArray(change.sites)) throw new Error('sites: a list of sites, e.g. ["stripe.com"].');
   // An agent may add sites, never take one off: the wipe protects production sign-ins from the agents themselves.
-  if (ctx && (ctx.actor.kind === 'agent' || ctx.via) && droppedSites(loadSensitive().sites, change.sites.map(String)).length) throw new Error('Only a person can take a site off the list of sensitive sites.');
+  if (ctx && byAgent(ctx) && droppedSites(loadSensitive().sites, change.sites.map(String)).length) throw new Error('Only a person can take a site off the list of sensitive sites.');
   saveSensitive({ sites: change.sites.map(String) });
   return sensitiveStatus(ctx);
 }

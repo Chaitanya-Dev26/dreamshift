@@ -10,6 +10,7 @@ import zlib from 'node:zlib';
 import type { Ctx } from '../ctx.ts';
 import { isServer, publicHosts } from '../mode.ts';
 import { toWire } from '../publictask.ts';
+import { collect, drain, tooLarge } from '../../kit/lib/reqbody.mjs';
 
 /** One route module's handler: true when it answered the request, false to let the next module try. */
 export type Route = (ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, url: URL) => Promise<boolean> | boolean;
@@ -83,8 +84,10 @@ export const allowedOrigin = (origin: string) => originAllowed(origin, PUBLIC_HO
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const DIST = path.join(ROOT, 'dist');
 
-/** Always true, so a route can `return json(...)` to say it answered. */
+/** Always true, so a route can `return json(...)` to say it answered. A request whose JSON body was over its route's
+ *  limit (`readBody`) gets its 413 here, whichever catch answers the error. */
 export function json(res: http.ServerResponse, status: number, body: unknown): true {
+  if (res.req && overLimit.has(res.req)) return res.headersSent || tooLarge(res.req, res, TOO_LARGE);
   res.writeHead(status, { 'content-type': 'application/json' });
   res.end(toWire(body));
   return true;
@@ -307,22 +310,25 @@ const BODY_LIMIT = 1024 * 1024;
 /** The caller's mistake: answered with 400. */
 class BadRequest extends Error {}
 
-/** Answers a route's error. */
-export const failed = (res: http.ServerResponse, err: unknown) => json(res, err instanceof BadRequest ? 400 : 500, { error: err instanceof Error ? err.message : String(err) });
+/** Requests whose JSON body was over its route's limit (`readBody`): `json` answers them with the 413. */
+const overLimit = new WeakSet<http.IncomingMessage>();
+const TOO_LARGE = 'The request is too large.';
 
+/** Answers a route's error. A URIError is a broken %-escape in the address (decodeURIComponent of a path part): the
+ *  caller's mistake too, in every route. */
+export const failed = (res: http.ServerResponse, err: unknown) => json(res, err instanceof BadRequest || err instanceof URIError ? 400 : 500, { error: err instanceof Error ? err.message : String(err) });
+
+/** A JSON body (an object, or an array for the MCP endpoint's batch; {} for none). Not JSON: a 400 (`failed`). Over
+ *  `limit` bytes it throws too, and whatever answers the request then answers a 413 (`json`); what is still coming is
+ *  dropped unread (`drain`), so the answer reaches the client. */
 export async function readBody(req: http.IncomingMessage, limit = BODY_LIMIT): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of req) {
-    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-    bytes += buf.length;
-    if (bytes > limit) {
-      req.destroy();
-      throw new Error('The request is too large.');
-    }
-    chunks.push(buf);
+  const buf = await collect(req, limit);
+  if (!buf) {
+    overLimit.add(req);
+    drain(req);
+    throw new Error(TOO_LARGE);
   }
-  const raw = Buffer.concat(chunks).toString('utf8');
+  const raw = buf.toString('utf8');
   if (!raw) return {};
   let body: unknown;
   try {
@@ -334,6 +340,19 @@ export async function readBody(req: http.IncomingMessage, limit = BODY_LIMIT): P
   if (!body || typeof body !== 'object') throw new BadRequest('The request must be a JSON object.');
   return body as Record<string, unknown>;
 }
+
+/** A body a route may go without: {} for one that is not a JSON object. Over `limit` it throws like `readBody`. */
+export const readOptionalBody = (req: http.IncomingMessage, limit = BODY_LIMIT): Promise<Record<string, unknown>> =>
+  readBody(req, limit).catch((e: unknown) => {
+    if (e instanceof BadRequest) return {};
+    throw e;
+  });
+
+// The counting reader, the 413 and the drain are kit/lib/reqbody.mjs (the kit's gateway reads its bodies the same way).
+export { chunksOf, readCapped, tooLarge } from '../../kit/lib/reqbody.mjs';
+
+/** A voice recording or dictation as it comes in (routes/speech.ts, routes/system.ts). */
+export const RECORDING_LIMIT = 30 * 1024 * 1024;
 
 export function expandHome(p: string, home = os.homedir()) {
   return p.startsWith('~') ? path.join(home, p.slice(1)) : p;

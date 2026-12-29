@@ -122,8 +122,8 @@ class IssueActions(
     val view: (Store.IssueView) -> Unit,
     val edit: (Issue, Map<String, Any?>) -> Unit,
     val done: (Issue) -> Unit,
-    /** A new to-do. */
-    val add: (Map<String, Any?>) -> Unit,
+    /** A new to-do; the callback gets null once it is added, else why not. */
+    val add: (Map<String, Any?>, (String?) -> Unit) -> Unit,
     val openTask: (String) -> Unit,
     val refresh: () -> Unit,
     /** Simple checklist or advanced (`todoStyle`, the person's own setting, the same as Settings › To-dos). */
@@ -171,8 +171,8 @@ fun IssuesScreen(
     var openDone by rememberSaveable { mutableStateOf(false) }
     val doneExpanded = openDone || searching
     val toggleDone = if (searching) Modifier else Modifier.clickable { openDone = !openDone }
-    var editing by remember { mutableStateOf<String?>(null) }
-    var adding by remember { mutableStateOf(false) }
+    var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    var adding by rememberSaveable { mutableStateOf(false) }
     var display by remember { mutableStateOf(false) }
     val ctx = IssueRules.GroupCtx(list.me, list.people.map { it.id }, list.groups.map { it.id }, list.labels.map { it.name })
     var draft by remember { mutableStateOf<IssueDefaults?>(null) }
@@ -250,7 +250,7 @@ fun IssuesScreen(
                 }
                 if (!offline) {
                     IconButton(onClick = { newGroup = true }) { Icon(Icons.Filled.Add, tr("New group")) }
-                    TextButton(onClick = { tagsOpen = true }) { Text(tr("Manage tags")) }
+                    if (!simple) TextButton(onClick = { tagsOpen = true }) { Text(tr("Manage tags")) }
                 }
             }
             if (offline) Text(tr("Offline · view only"), color = p.inkFaint, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
@@ -352,16 +352,25 @@ fun IssuesScreen(
     if (adding) {
         // Simple, alone or under Mine: for me (web/issues.ts quickAddHow); under Everyone the backlog.
         val forMe = simple || !team || view.who == IssueRules.Who.MINE
-        IssueEditor(null, list, byTaskId, actions, simple = simple, offline = offline, onDismiss = { adding = false; draft = null }, onOpenTask = {},
+        // The page closes only once the add went through: a failed one keeps it, with the typed title and the error.
+        var addBusy by remember { mutableStateOf(false) }
+        var addError by remember { mutableStateOf<String?>(null) }
+        IssueEditor(null, list, byTaskId, actions, simple = simple, offline = offline, onDismiss = { if (!addBusy) { adding = false; draft = null } }, onOpenTask = {},
             defaults = draft ?: IssueDefaults(
                 status = if (forMe) "todo" else "backlog",
                 assignee = if (forMe) list.me else null,
                 group = validGroup?.takeUnless { it == "none" },
             ),
+            busy = addBusy,
+            error = addError,
         ) { fields ->
-            adding = false
-            draft = null
-            actions.add(fields)
+            if (addBusy) return@IssueEditor
+            addBusy = true
+            addError = null
+            actions.add(fields) { error ->
+                addBusy = false
+                if (!IssueRules.addThenClose(error) { adding = false; draft = null }) addError = error
+            }
         }
     }
 }
@@ -679,18 +688,22 @@ private fun IssueEditor(
     /** "Let an agent do it" (changed notes go along); null: not now (one is being handed over). */
     onHandOff: ((note: String?) -> Unit)? = null,
     defaults: IssueDefaults? = null,
+    /** A new one's add is on its way (Add waits). */
+    busy: Boolean = false,
+    /** Why a new one was not added. */
+    error: String? = null,
     onSave: (Map<String, Any?>) -> Unit,
 ) {
     val p = LocalPalette.current
-    var text by remember { mutableStateOf(issue?.text.orEmpty()) }
-    var notes by remember { mutableStateOf(issue?.notes.orEmpty()) }
-    var status by remember { mutableStateOf(issue?.status ?: defaults?.status ?: "backlog") }
-    var priority by remember { mutableStateOf(issue?.priority ?: defaults?.priority ?: 0) }
-    var assignee by remember { mutableStateOf(issue?.assignee ?: defaults?.assignee) }
-    var group by remember { mutableStateOf(issue?.group ?: defaults?.group) }
-    var labels by remember { mutableStateOf((issue?.labels ?: defaults?.labels).orEmpty().toSet()) }
-    var due by remember { mutableStateOf(issue?.due) }
-    var remind by remember { mutableStateOf(issue?.remind.orEmpty().toSet()) }
+    var text by rememberSaveable { mutableStateOf(issue?.text.orEmpty()) }
+    var notes by rememberSaveable { mutableStateOf(issue?.notes.orEmpty()) }
+    var status by rememberSaveable { mutableStateOf(issue?.status ?: defaults?.status ?: "backlog") }
+    var priority by rememberSaveable { mutableStateOf(issue?.priority ?: defaults?.priority ?: 0) }
+    var assignee by rememberSaveable { mutableStateOf(issue?.assignee ?: defaults?.assignee) }
+    var group by rememberSaveable { mutableStateOf(issue?.group ?: defaults?.group) }
+    var labels by rememberSaveable { mutableStateOf((issue?.labels ?: defaults?.labels).orEmpty().toSet()) }
+    var due by rememberSaveable { mutableStateOf(issue?.due) }
+    var remind by rememberSaveable { mutableStateOf(issue?.remind.orEmpty().toSet()) }
     val from = issue?.taskId
     // Archived tasks may be absent from the active list.
     val agent = issue?.agentTask
@@ -733,8 +746,8 @@ private fun IssueEditor(
                     title = { Text(if (issue == null) tr("New to-do") else tr("To-do"), fontWeight = FontWeight.SemiBold) },
                     navigationIcon = { IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, tr("Cancel")) } },
                     actions = {
-                        TextButton(enabled = text.isNotBlank() && !offline, onClick = ::save) {
-                            Text(if (issue == null) tr("Add") else tr("Save"), fontWeight = FontWeight.SemiBold)
+                        TextButton(enabled = text.isNotBlank() && !offline && !busy, onClick = ::save) {
+                            Text(if (issue == null) tr("Add") else tr("Save"), fontWeight = FontWeight.SemiBold, modifier = Modifier.busy(busy))
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = p.bg),
@@ -746,6 +759,7 @@ private fun IssueEditor(
                     value = text, onValueChange = { text = it.replace("\n", " ") }, label = { Text(if (issue == null) tr("What needs doing") else tr("Title")) },
                     modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 )
+                if (error != null) Text(error, style = MaterialTheme.typography.bodySmall, color = p.danger)
                 OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text(tr("Notes")) }, modifier = Modifier.fillMaxWidth(), minLines = 3)
                 if (issue == null && group == null && labels.isEmpty()) Text(tr("Without a group or tags, we sort and tag it for you."), style = MaterialTheme.typography.bodySmall, color = p.inkFaint)
 
@@ -821,7 +835,7 @@ private fun IssueEditor(
                     if (issue.activity.isNotEmpty()) Text(tr("Activity"), style = MaterialTheme.typography.titleSmall)
                     issue.activity.asReversed().forEach { item ->
                         val who = list.people.find { it.id == item.by }?.name ?: item.by
-                        val whenText = java.text.DateFormat.getDateTimeInstance(3, 3, dev.taskdesk.mobile.I18n.locale).format(java.util.Date(item.at.toLong()))
+                        val whenText = dev.taskdesk.mobile.DateText.stamp(item.at.toLong())
                         Text("$who · $whenText\n${item.text}", style = MaterialTheme.typography.bodySmall)
                     }
                     TextButton(enabled = !offline, onClick = { onDismiss(); actions.delete(issue) }) { Text(tr("Delete"), color = p.danger) }

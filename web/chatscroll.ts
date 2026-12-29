@@ -4,6 +4,8 @@
 // takes the person to the bottom again. The same rules run in the phone apps (iPhone `ChatScroll.swift`, Android
 // `ChatScroll.kt`) over `chatscroll.cases.json`: change them together.
 
+import { plural } from "./i18n.ts";
+
 /** How far from the bottom still counts as at the bottom: rounding of fractional pixels only, not a real scroll. */
 export const BOTTOM_SLACK = 4;
 
@@ -40,11 +42,20 @@ export function newSince(events: readonly Ev[], seen: number | null): number {
 }
 
 /** `seen` for `newSince`: right after `last`, the newest event when the person left the bottom. Found by id, not kept
- *  as a count: a chat opened with only its end (chattail.ts) gets its older events in above afterwards. */
-export function seenUpTo(events: readonly { id: string }[], last: string | null): number | null {
+ *  as a count: a chat opened with only its end (chattail.ts) gets its older events in above afterwards. `""` means
+ *  there was no event of the service yet when they left (only a local send): every event that comes is after it. */
+export function seenUpTo(events: readonly { id: string }[], last: string | null | undefined): number | null {
   if (last == null) return null;
+  if (last === "") return 0;
   const i = events.findIndex((e) => e.id === last);
   return i < 0 ? events.length : i + 1;
+}
+
+/** The newest service event when the person leaves the bottom, for `seenUpTo`: `""` only when the events are loaded
+ *  and hold no service event (only a local send); `undefined` while they are still loading, so the count stays 0. */
+export function lastSeen(events: readonly { id: string; local?: unknown }[] | undefined): string | undefined {
+  if (!events) return undefined;
+  return [...events].reverse().find((e) => !e.local)?.id ?? "";
 }
 
 /** The small ↓ at the right above the reply box: while the chat is scrolled up and no "N new messages" pill shows (the
@@ -53,8 +64,9 @@ export function showsJumpDown(atEnd: boolean, newCount: number): boolean {
   return !atEnd && newCount === 0;
 }
 
+/** "1 new message" / "3 new messages" on the pill, in the app's language (iPhone and Android: ChatScroll.pillText). */
 export function pillText(n: number): string {
-  return n === 1 ? "1 new message" : `${n} new messages`;
+  return plural("1 new message", "{n} new messages", n);
 }
 
 /** A card that just opened while the chat follows the bottom: where to scroll so it reads from its top. A card taller

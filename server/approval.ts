@@ -13,8 +13,9 @@
 // so instead of offering a dead page, and the card's "New request" option asks the agent for a fresh one. That option
 // is on every approval card, also without `expires` or `check`: the person sees a page with nothing to approve and
 // taps it.
+import { isThisMachine } from '../kit/lib/localaddr.mjs';
 import type { ChatEvent } from './store.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
 
 export type Approval = {
   /** The approval page (https), opened in-app on the person's device. */
@@ -42,20 +43,12 @@ export const RENEW_LABEL = 'New request';
 /** The longest `expires` an agent may give (a week): anything later is a mistake, not a request. */
 const MAX_LIFE_MS = 7 * 86_400_000;
 
-/** Whether a URL hostname names this machine (localhost / *.localhost, loopback, unspecified, or IPv4-mapped IPv6). */
-function isLocalHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/\.$/, '');
-  if (h === 'localhost' || h.endsWith('.localhost')) return true;
-  if (h === "0.0.0.0" || /^127(\.\d{1,3}){3}$/.test(h)) return true;
-  const ip6 = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
-  return ip6 === '::1' || ip6 === '::' || ip6 === '::ffff:0:0' || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(ip6);
-}
 
 /** An https URL that is not this machine; null otherwise. */
-export function httpsUrl(raw: unknown): string | null {
+export function publicHttpsUrl(raw: unknown): string | null {
   if (typeof raw !== 'string' || !/^https:\/\//i.test(raw.trim()) || !URL.canParse(raw.trim())) return null;
   const u = new URL(raw.trim());
-  if (!u.hostname || isLocalHost(u.hostname)) return null;
+  if (!u.hostname || isThisMachine(u.hostname)) return null;
   return u.toString();
 }
 
@@ -63,9 +56,9 @@ export function httpsUrl(raw: unknown): string | null {
 export function parseApproval(raw: unknown, now = Date.now()): Approval | string {
   if (!raw || typeof raw !== 'object') return 'approval must be an object with url (https).';
   const r = raw as Record<string, unknown>;
-  const url = httpsUrl(r.url);
+  const url = publicHttpsUrl(r.url);
   if (!url) return 'approval.url must be the https address of the approval page (not localhost).';
-  const check = r.check === undefined || r.check === '' ? undefined : httpsUrl(r.check);
+  const check = r.check === undefined || r.check === '' ? undefined : publicHttpsUrl(r.check);
   if (check === null) return 'approval.check must be an https address (not localhost) that answers 2xx once the approval is given, or left out.';
   const label = typeof r.label === 'string' && r.label.trim() ? clip(r.label.trim(), 120) : undefined;
   const expires = parseExpires(r.expires, r.minutes, now);

@@ -41,7 +41,7 @@ ACCOUNTS="${TASKDESK_PEOPLE_ACCOUNTS:-/var/lib/taskdesk-accounts}"
 REQ="$DATA/people/request.json"
 STATUS="$STATE/status.json"
 LOG="$STATE/last.log"
-RESERVED=" company agent all me owner nobody system taskdesk admin "
+RESERVED_IDS="$ROOT/shared/people/reserved-ids.json"
 
 # The service owns $DATA/people: never through a link (a link in its place could point root anywhere).
 { [ ! -L "$DATA" ] && [ -d "$DATA/people" ] && [ ! -L "$DATA/people" ]; } || die "$DATA/people is missing or a link: refused"
@@ -70,17 +70,14 @@ RID=""
 KIND=add
 STEP=""
 status() {
-  local tmp step=""
-  tmp="$(mktemp "$STATE/status.XXXXXX")"
+  local step="" json
   [ "$1" = running ] && step="$STEP"
-  jq -n --arg kind "$KIND" --arg rid "$RID" --arg state "$1" --arg id "$2" --arg name "$3" --arg message "$4" --arg code "${5:-}" --arg step "$step" --argjson at "$(now_ms)" \
+  json="$(jq -n --arg kind "$KIND" --arg rid "$RID" --arg state "$1" --arg id "$2" --arg name "$3" --arg message "$4" --arg code "${5:-}" --arg step "$step" --argjson at "$(now_ms)" \
     '{kind: $kind, rid: $rid, state: $state, id: $id, name: $name, at: $at}
      + (if $step == "" then {} else {step: $step} end)
      + (if $message == "" then {} else {message: $message} end)
-     + (if $code == "" then {} else {code: $code} end)' >"$tmp"
-  chmod 0640 "$tmp"
-  [ -z "$GRP" ] || chgrp "$GRP" "$tmp"
-  mv -f "$tmp" "$STATUS"
+     + (if $code == "" then {} else {code: $code} end)')" || return 1
+  printf '%s\n' "$json" | write_whole "$STATUS" 0640 "${GRP:+:$GRP}"
 }
 ID="" NAME=""
 fail() {
@@ -114,9 +111,9 @@ if [ "$KIND" = remove ]; then
   ok "$NAME removed ($ID)"
   exit 0
 fi
-# Ids the app never gives a new person (RESERVED_IDS in server/addperson.ts); not for a removal, since the first person
-# has one and the allow-list check limits a removal to this server's people.
-case "$RESERVED" in *" $ID "*) fail "the id $ID is reserved" ;; esac
+# Ids the app never gives a new person (shared/people/reserved-ids.json, also server/addperson.ts); not for a removal,
+# since the first person has one and the allow-list check limits a removal to this server's people.
+jq -e --arg id "$ID" '.never + .app | index($id) == null' "$RESERVED_IDS" >/dev/null || fail "the id $ID is reserved"
 LOGIN="$(field '.login | select(type == "string" and length <= 200 and test("^[^\\s,[:cntrl:]-][^\\s,[:cntrl:]]*@[^\\s,[:cntrl:]]+$"))')" || fail "the request has no valid login"
 ADMIN="$(field '.admin | select(type == "boolean") | tostring')" || fail "the request has no valid admin flag"
 REQ_MESH="$(field '.mesh | select(type == "boolean") | tostring')" || fail "the request has no valid network flag"

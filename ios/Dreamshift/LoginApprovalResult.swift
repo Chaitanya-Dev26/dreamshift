@@ -13,6 +13,7 @@ struct LoginApprovalResult: Decodable {
         let state: String
     }
     let grant: Grant
+    // COMPAT-UNTIL 2027-07-12: older servers that return only the login grant
     let connectors: [Connector]? // Older servers only return the login grant.
 
     var used: Bool { grant.state == "ended" && grant.endedBy == "used" }
@@ -25,7 +26,8 @@ struct LoginApprovalResult: Decodable {
         } else if used {
             message = tr("Login approval used.")
         } else if approved {
-            message = tr("Approved for {n} hours.", ["n": minutes / 60])
+            // A grant under an hour says its minutes, never "0 hours".
+            message = minutes < 60 ? tr("Approved for {n} min.", ["n": minutes]) : plural("Approved for 1 hour.", "Approved for {n} hours.", minutes / 60)
         } else if grant.endedBy == "error" {
             message = tr("The login could not be fetched.")
         } else {

@@ -18,10 +18,13 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
+import { isLoopbackName } from './localaddr.mjs'
+import { readCapped } from './reqbody.mjs'
 import path from 'node:path'
 import readline from 'node:readline'
 import { Readable } from 'node:stream'
 import { GATEWAY_TOKEN, asksFirst, offForAgents, secretsOf } from './connectors.mjs'
+import { jsonLines } from './jsonlines.mjs'
 import { BIN, CONFIG_DIR, NODE, fill, readJson, writeJson } from './util.mjs'
 import { dropGrantFiles, grantDir, grantEnv, grantOf, isLoopback, readCache, readOnlyTool, writeCache } from './protected.mjs'
 import { signinState } from './signin.mjs'
@@ -30,6 +33,8 @@ import { defOf, exportCred } from './credseal.mjs'
 import { getSecret } from './secrets.mjs'
 import { APP_TOKEN_KEY, appTokenAt } from './github.mjs'
 import tokenretry from './tokenretry.cjs'
+import { fromServiceUser, systemdFd } from './loopowner.mjs'
+import { clip } from './clip.mjs'
 
 const { retryToken, tokenFailure } = tokenretry
 
@@ -145,6 +150,9 @@ export const loginOf = (store, name, c) => {
   return l && (!l.serverUrl || sameUrl(l.serverUrl, c.url)) ? l : undefined
 }
 export const isOpen = (c, l) => c.login === 'open' && !c.sealed && !l?.accessToken && !l?.needsLogin
+/** The largest request body the gateway reads (an MCP call or a grant), as the server's MCP forward (mcpforward.ts). */
+export const MAX_BODY = 8 << 20
+const TOO_LARGE = 'The request is too large.'
 const send = (res, status, body, headers = {}) => {
   res.writeHead(status, { 'content-type': 'application/json', ...headers })
   res.end(typeof body === 'string' ? body : JSON.stringify(body))
@@ -229,7 +237,7 @@ export async function authServer(serverUrl, f = fetch) {
 export function safeTokenEndpoint(u) {
   try {
     const x = new URL(u)
-    return !x.username && !x.password && (x.protocol === 'https:' || (x.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(x.hostname)))
+    return !x.username && !x.password && (x.protocol === 'https:' || (x.protocol === 'http:' && isLoopbackName(x.hostname)))
   } catch {
     return false
   }
@@ -253,13 +261,7 @@ async function tokenRequest(endpoint, params, entry, f = fetch, { sleep } = {}) 
   throw Object.assign(new Error(`token endpoint ${why}`), { kind: got.kind ?? tokenFailure(got) })
 }
 
-/** `s` cut to `n` UTF-16 units, never between the two halves of an emoji (web/imagerefs.ts `clip` is the same rule). */
-const cutText = (s, n) => {
-  const text = String(s ?? '')
-  if (text.length <= n) return text
-  const c = text.charCodeAt(n - 1)
-  return text.slice(0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n)
-}
+const cutText = (s, n) => clip(String(s ?? ''), n)
 
 /** Keeps the last failure on the login (no token in it), so `gateway status` can show it until a login or renewal works. */
 export function noteError(store, name, error, now = Date.now()) {
@@ -353,7 +355,7 @@ export function botCheck(r) {
 export function validRedirect(u) {
   try {
     const x = new URL(u)
-    return !x.hash && !x.username && (x.protocol === 'https:' || (x.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(x.hostname)))
+    return !x.hash && !x.username && (x.protocol === 'https:' || (x.protocol === 'http:' && isLoopbackName(x.hostname)))
   } catch {
     return false
   }
@@ -568,7 +570,7 @@ class Local {
     const p = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'ignore'], cwd: os.homedir(), env: this.env })
     this.proc = p
     // A replaced child can still talk or exit while its successor starts: only the current one acts on this connector.
-    readline.createInterface({ input: p.stdout }).on('line', line => {
+    jsonLines(p.stdout).on('line', line => {
       if (this.proc === p) this.onLine(line)
     })
     const ended = err => {
@@ -725,6 +727,10 @@ class Streams {
   }
 }
 
+/** A tools/list result that is the whole list: its tools, and no further page after it (`nextCursor`). Only such a
+ *  list is kept for a connector at "Asks you": a client then gets every tool, and a tool missing from it is not there. */
+export const wholeTools = result => Array.isArray(result?.tools) && !result.nextCursor
+
 /**
  * The tool list kept for a connector at "Asks you" (protected.mjs readCache: the answer without an approval) after its
  * server said the list changed: asked again from that process, or dropped when it does not answer, so no client gets
@@ -735,7 +741,7 @@ export async function renewKept(store, name, l, ms = 30_000) {
   let tools = null
   try {
     const r = await l.call('tools/list', undefined, ms)
-    if (Array.isArray(r?.result?.tools)) tools = r.result.tools
+    if (wholeTools(r?.result)) tools = r.result.tools
   } catch {}
   const { tools: _old, at: _at, ...rest } = readCache(store, name) ?? {}
   writeCache(store, name, tools ? { ...rest, tools, at: Date.now() } : rest)
@@ -773,7 +779,7 @@ async function protectedCall(store, name, c, req, res, body, { locals, runComman
     return send(res, 400, rpcError(null, 'Parse error', -32700))
   }
   const list = Array.isArray(j) ? j : [j]
-  const grant = isLoopback(req) ? grantOf(req) : null
+  const grant = fromService(req) ? grantOf(req) : null
   const cache = readCache(store, name)
   const answer = async m => {
     if (m.id === undefined) return null
@@ -807,7 +813,7 @@ async function protectedCall(store, name, c, req, res, body, { locals, runComman
     }
     const r = await slot.l.handle(m)
     if (m.method === 'initialize' && r?.result) writeCache(store, name, { ...(readCache(store, name) ?? {}), init: r.result })
-    if (m.method === 'tools/list' && r?.result?.tools && !m.params?.cursor) writeCache(store, name, { ...(readCache(store, name) ?? {}), tools: r.result.tools, at: Date.now() })
+    if (m.method === 'tools/list' && wholeTools(r?.result) && !m.params?.cursor) writeCache(store, name, { ...(readCache(store, name) ?? {}), tools: r.result.tools, at: Date.now() })
     return r
   }
   const answers = (await Promise.all(list.map(answer))).filter(Boolean)
@@ -917,7 +923,8 @@ function freeFromCache(store, name, body) {
     else if (m.method === 'tools/list' && cache?.tools && !m.params?.cursor) answers.push({ jsonrpc: '2.0', id: m.id, result: { tools: cache.tools } })
     else return null
   }
-  return Array.isArray(j) ? answers : (answers[0] ?? null)
+  if (!answers.length) return { status: 202, body: '' }
+  return { status: 200, body: Array.isArray(j) ? answers : answers[0] }
 }
 
 /** Keeps a connector's free answers (initialize, tools/list) for the time its credential is sealed. */
@@ -937,7 +944,7 @@ function keepFree(store, name, body, text) {
   if (!ans?.result) return
   const cache = readCache(store, name) ?? {}
   if (msg.method === 'initialize') writeCache(store, name, { ...cache, init: ans.result })
-  else if (Array.isArray(ans.result.tools)) writeCache(store, name, { ...cache, tools: ans.result.tools, at: Date.now() })
+  else if (wholeTools(ans.result)) writeCache(store, name, { ...cache, tools: ans.result.tools, at: Date.now() })
 }
 
 /** For a connector at "Asks you" without an approval: the refusal of every message that is not initialize, ping,
@@ -964,14 +971,14 @@ export function asksRefusal(name, body) {
  * single: { name, dir }: the one person it serves, from that folder (this user's own, one Linux user per person).
  * Options for tests: hosts, port, runCommand, fetch.
  */
-export function serve({ hosts, port = gatewayPort(), single, runCommand = () => [NODE, BIN, 'run'], f = fetch, log = console.error, idleMs = IDLE_MS } = {}) {
+export function serve({ hosts, port = gatewayPort(), fd = null, single, runCommand = () => [NODE, BIN, 'run'], f = fetch, log = console.error, idleMs = IDLE_MS } = {}) {
   if (!validPerson(single?.name) || !single.dir) throw new Error('gateway: no person to serve (gateway.json)')
   const locals = new Map()
   const streams = new Streams()
   const handler = async (req, res) => {
     const url = new URL(req.url, 'http://gateway')
     if (url.pathname === '/health') return send(res, 200, { ok: true })
-    const m = url.pathname.match(/^\/u\/([^/]+)\/(connectors|grant|mcp\/([a-z0-9][a-z0-9-]*))\/?$/)
+    const m = url.pathname.match(/^\/u\/([^/]+)\/(connectors|grant|mcp\/([A-Za-z0-9][A-Za-z0-9._-]{0,79}))\/?$/)
     const store = m && m[1] === single.name ? storeAt(single.dir, single.name) : null
     // One answer for a wrong key, an unknown person and a wrong path: nothing tells who is on this server.
     const want = store?.secret(TOKEN_NAME)
@@ -981,11 +988,11 @@ export function serve({ hosts, port = gatewayPort(), single, runCommand = () => 
     if (m[2] === 'connectors') return send(res, 200, { connectors: Object.entries(store.connectors()).filter(([, c]) => !offForAgents(c) && !asksFirst(c)).map(([n]) => n).sort() })
     // A sealed connector's credential for one approval (Dreamshift, server/vaultmcp.ts), loopback only.
     if (m[2] === 'grant') {
-      if (req.method !== 'POST' || !isLoopback(req)) return send(res, 403, { error: 'forbidden' })
-      const chunks = []
-      for await (const ch of req) chunks.push(ch)
+      if (req.method !== 'POST' || !fromService(req)) return send(res, 403, { error: 'forbidden' })
+      const raw = await readCapped(req, res, MAX_BODY, TOO_LARGE)
+      if (!raw) return
       try {
-        const j = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        const j = JSON.parse(raw.toString('utf8'))
         // The approval ended: its credential and its own server go now.
         if (j?.drop === true && typeof j.id === 'string') {
           creds.delete(`${store.name}/${j.id}`)
@@ -1002,13 +1009,13 @@ export function serve({ hosts, port = gatewayPort(), single, runCommand = () => 
     const c = store.connectors()[name]
     if (!c) return send(res, 404, rpcError(null, `no connector ${name} on the server`))
     if (offForAgents(c)) return send(res, 200, rpcError(null, `${name} is turned off for agents (level "Never for agents"). Only the person can change that, in Dreamshift › Connectors.`))
-    const chunks = []
-    for await (const ch of req) chunks.push(ch)
-    const body = Buffer.concat(chunks)
+    // Over the limit a 413 the client reads (lib/reqbody.mjs); every agent with the gateway key reaches this path.
+    const body = await readCapped(req, res, MAX_BODY, TOO_LARGE)
+    if (!body) return
     if (c.protected) return protectedCall(store, name, c, req, res, body, { locals, runCommand, streams })
     // "Asks you" (asksFirst): without an approval's headers (loopback only, from Dreamshift) only initialize, ping and
     // tools/list (the tool names, no data); with them the call runs as usual, with the key or sign-in the kit keeps.
-    const grant = asksFirst(c) && isLoopback(req) ? grantOf(req) : null
+    const grant = asksFirst(c) && fromService(req) ? grantOf(req) : null
     // Sealed: its sign-in is in the person's vault that asks, none here. A new sign-in since (Sign in again) is in the
     // clear here until Dreamshift seals it: that one is used as usual.
     const sealed = !!c.sealed && !exportCred(name, c, { dir: store.dir })
@@ -1019,7 +1026,7 @@ export function serve({ hosts, port = gatewayPort(), single, runCommand = () => 
       // kept at the last one.
       if (sealed) {
         const cached = freeFromCache(store, name, body)
-        if (cached) return send(res, 200, cached)
+        if (cached) return send(res, cached.status, cached.body)
       }
     }
     // Sealed: a server still running from before (it had the clear sign-in) stops.
@@ -1067,17 +1074,17 @@ export function serve({ hosts, port = gatewayPort(), single, runCommand = () => 
     return passThrough(store, name, c, req, res, body, f, keep)
   }
   const list = hosts ?? ['127.0.0.1']
-  const servers = list.map(h =>
-    http
-      .createServer((req, res) =>
-        handler(req, res).catch(e => {
-          log(`gateway: ${e.message}`)
-          if (!res.headersSent) send(res, 500, rpcError(null, e.message))
-          else res.destroy()
-        }),
-      )
-      .listen(port, h),
-  )
+  const servers = list.map(h => {
+    const s = http.createServer((req, res) =>
+      handler(req, res).catch(e => {
+        log(`gateway: ${e.message}`)
+        if (!res.headersSent) send(res, 500, rpcError(null, e.message))
+        else res.destroy()
+      }),
+    )
+    // systemd's socket (taskdesk-gateway@.socket): the port stays held while this process restarts.
+    return fd !== null && list.length === 1 ? s.listen({ fd }) : s.listen(port, h)
+  })
   log(`taskdesk gateway on ${list.map(h => `${h}:${port}`).join(', ')}`)
   return {
     servers,
@@ -1089,11 +1096,15 @@ export function serve({ hosts, port = gatewayPort(), single, runCommand = () => 
   }
 }
 
+/** Approvals and sealed credentials come only from Dreamshift itself: loopback, and on a shared server a process of the
+ *  service's own user (lib/loopowner.mjs), never the person's agents or another person who has the gateway key. */
+const fromService = req => isLoopback(req) && fromServiceUser(req.socket)
+
 /** For the systemd unit: serves this person's gateway on loopback at once. */
 export async function serveWhenReady({ port = gatewayPort() } = {}) {
   const me = ownPerson()
   if (!me) throw new Error(`gateway: no person in ${GATEWAY_FILE} (export-to --user td-<person> writes it)`)
-  const g = serve({ port, single: { name: me, dir: CONFIG_DIR } })
+  const g = serve({ port, fd: systemdFd(), single: { name: me, dir: CONFIG_DIR } })
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => g.close().then(() => process.exit(0)))
 }
 

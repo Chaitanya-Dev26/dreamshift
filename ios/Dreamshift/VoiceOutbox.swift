@@ -189,6 +189,11 @@ final class VoiceOutbox: ObservableObject {
         items.removeAll { $0.id == id }
     }
 
+    /// A removed server's recordings go (`sid` nil: every one, the last server went).
+    func forget(sid: String?) {
+        for it in items where sid == nil || it.sid == sid { discard(it.id) }
+    }
+
     /// The chat from Dreamshift is in: the messages it shows leave the outbox.
     func settle(taskId: String, events: [ChatEvent]) {
         let shown = Set(events.compactMap { $0.kind == "user" ? $0.voice?.id : nil })

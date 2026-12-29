@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { describe, paneUrl, KINDS, statusFor, wantsFnHelper } = require('./permissions.cjs');
+const { describe, paneUrl, KINDS, statusFor, wantsFnHelper, denyPermissions } = require('./permissions.cjs');
 
 test('each permission has its own System Settings pane', () => {
   for (const k of KINDS) assert.match(paneUrl(k), /^x-apple\.systempreferences:com\.apple\.preference\.security\?Privacy_/);
@@ -55,4 +55,41 @@ test('the fn helper checks Accessibility only while the person dictates, never a
   }
   assert.deepEqual(outside, [], 'no Accessibility check in the code that runs at start');
   assert.deepEqual([...inside].sort(), ['focusKind', 'paste']);
+});
+
+test('outside pages get only full screen and clipboard writing; the share window uses the same rule', () => {
+  let req;
+  let chk;
+  let dev;
+  denyPermissions({
+    setPermissionRequestHandler: (f) => (req = f),
+    setPermissionCheckHandler: (f) => (chk = f),
+    setDevicePermissionHandler: (f) => (dev = f),
+  });
+  for (const p of ['media', 'geolocation', 'notifications', 'clipboard-read', 'mediaKeySystem']) {
+    let got;
+    req(null, p, (v) => (got = v));
+    assert.equal(got, false, p);
+    assert.equal(chk(null, p), false, p);
+  }
+  let ok;
+  req(null, 'fullscreen', (v) => (ok = v));
+  assert.equal(ok, true);
+  assert.equal(chk(null, 'clipboard-sanitized-write'), true);
+  assert.equal(dev(), false);
+  const main = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
+  const share = main.slice(main.indexOf('function openShareWindow'));
+  assert.match(share.slice(0, share.indexOf('new BrowserWindow')), /perms\.denyPermissions\(session\.fromPartition\(partition\)\)/);
+});
+
+test('both local browser sessions (claude.ai and any site) get the outside-page rule', () => {
+  const main = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
+  const start = main.indexOf('function setupArtifactSession');
+  const body = main.slice(start, main.indexOf('\n}\n', start));
+  // Each partition's session object is handed to denyPermissions, whatever local name it gets.
+  for (const part of ['ARTIFACT_PARTITION', 'WEB_PARTITION']) {
+    const name = body.match(new RegExp(`const (\\w+) = session\\.fromPartition\\(${part}\\)`))?.[1];
+    const direct = new RegExp(`perms\\.denyPermissions\\(session\\.fromPartition\\(${part}\\)\\)`).test(body);
+    assert.ok(direct || (name && new RegExp(`perms\\.denyPermissions\\(${name}\\)`).test(body)), part);
+  }
 });

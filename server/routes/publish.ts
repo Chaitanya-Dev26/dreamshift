@@ -8,14 +8,13 @@
 import path from 'node:path';
 import type { Router } from './router.ts';
 import { json, readBody, route } from './router.ts';
-import type { Ctx } from '../ctx.ts';
+import { byAgent, type Ctx } from '../ctx.ts';
 import { can } from '../authz.ts';
 import { getEvents, getTask, DATA_DIR } from '../store.ts';
 import { widgetLocalBrowser } from '../widgetpage.ts';
 import { getPublished, listPublished, pageUrl, publishBase, publishPage, unpublish, type Published } from '../publish.ts';
 
 const dir = () => path.join(DATA_DIR, 'published');
-const byAgent = (ctx: Ctx) => ctx.actor.kind === 'agent' || !!ctx.via;
 const PERSON_ONLY = 'Only the person publishes or unpublishes a page, with the Publish button in its full screen: it makes the page public.';
 
 function shown(base: string, p: Published) {
@@ -26,6 +25,7 @@ export function register(router: Router) {
   router.add(async (ctx, req, res, url) => {
     const { parts, method } = route(req, url);
     const base = publishBase();
+    // COMPAT-UNTIL 2027-07-05: older apps that call the old /widget-preview route
     if (parts[0] === 'api' && parts[1] === 'tasks' && parts.length === 4 && (parts[3] === 'published' || parts[3] === 'publish' || parts[3] === 'widget-local-browser' || parts[3] === 'widget-preview')) {
       const task = getTask(parts[2]);
       if (!task || !can(ctx, task, 'read')) return json(res, 404, { error: 'No such chat.' });

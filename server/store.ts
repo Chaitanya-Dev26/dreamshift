@@ -6,7 +6,7 @@ import { stackWaits } from './stack.ts';
 import type { Traits } from '../web/modeloptions.ts';
 import { unpublishTask } from './publish.ts';
 import { promptTitle } from './firsttitle.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -25,6 +25,7 @@ import type { StepSub } from '../web/stepsub.ts';
 import { noteDef, noteItem, pickNoteVars, type NoteItem } from '../web/noteitem.ts';
 import { stepNote, STEP_NOTE_FIELDS, type StepNote } from '../web/stepnote.ts';
 import { activityItem, ACTIVITY_FIELDS, type ActivityItem } from '../web/activityitem.ts';
+import { chatEnd } from '../web/chattail.ts';
 import type { Action, ItemStatus, Origin, Phase } from '../shared/contracts/chatitem.gen.ts';
 import { doneTodosOf, isPlanTool, nowOf, openTodosOf, planOf, type Now, type PlanItem } from './now.ts';
 
@@ -117,8 +118,8 @@ export type Task = {
    *  single-user mode) → when they pinned it. Their sidebar shows it in a Pinned group on top of every list but Archive
    *  (web/pins.ts). */
   pins?: Record<string, number> | null;
-  /** The first, one-for-all pin (before `pins`): read as the owner's pin (`pinnedAt` in web/pins.ts) until the next pin
-   *  action moves it into `pins`. Remove after 2027-03-31. */
+  /** The first, one-for-all pin (before `pins`), as older servers saved it: the startup migration (`migratePins` in
+   *  migrate.ts) moves it into the owner's pin, so no task keeps it. COMPAT-UNTIL 2027-07-12: the one-for-all pin older servers saved */
   pinned?: number | null;
   /** Unread per person (`seen` action, web/unread.ts): person id ('' in single-user mode) → when they last looked at
    *  the task, or -1 when they marked it unread. The row shows its title in bold while the task has news (viewAt)
@@ -137,6 +138,9 @@ export type Task = {
   /** Multiplayer: who handed this task over to its owner, and its folder then. Its next turn starts a new session as
    *  the new owner's user, with the conversation so far (runner.ts); then it is cleared. */
   ownerFrom?: { person: string; cwd: string } | null;
+  /** Multiplayer: who owned it before a handover, each until when (handover.ts, the last 20): what their agent wrote
+   *  then stays theirs (routes/media.ts), never the new owner's. */
+  pastOwners?: { person: string; until: number }[];
   /** Claude Code could not resume the session: the next turn starts a new one with a handover (runner.ts). */
   lostSession?: boolean | null;
   /** A session the person ran outside Dreamshift and brought in (sessionimport.ts): its engine, its id there and the
@@ -166,11 +170,14 @@ export type Task = {
    *  `judgeStop`). If the service restarts while this is set and recent, `recover()` runs that check again instead of
    *  leaving the chat waiting. Cleared once the check finishes, or when a turn starts or the task leaves Working. */
   judgingStop?: number | null;
-  /** Dreamshift's notes for the agent's next turn (streams.ts: a part was split off while it was idle). */
+  /** Dreamshift's notes for the agent (overlap.ts `tell`): taken at its next step while it works, else with its next turn. */
   notes?: string[];
   /** Messages no session read: a turn found no usable Claude account (all at their limit), so none started. The next
    *  turn (the one after the limit) hands them to the agent first (runner.ts runTurn). `evIds`: their chat events. */
   unread?: { text: string; evIds: string[] }[];
+  /** The chat events of the running turn's own message while its engine does not have it yet (runner.ts engineGot):
+   *  a crash in that time hands it to the next turn (notRead). Internal. */
+  unsent?: string[] | null;
   lastMode: 'wait' | 'continue';
   turnStartedAt?: number;
   chrome?: boolean;
@@ -188,8 +195,9 @@ export type Task = {
    * pass, null (for good) after one that cannot or in the failed-turn wait, until a turn runs there again. */
   providerRetryAt?: Record<string, number | null> | null;
   /** The subscription (provider and model) the task ran on before it moved because of a usage limit: it goes back as
-   * soon as that subscription has room again (returnFromLimit in runner.ts). `until` is Claude's reset on a single-user
-   * computer. A model picked when the task is not at a limit clears it. */
+   * soon as that subscription has room again (returnFromLimit in runner.ts). `until` (only Claude on a single-user
+   * computer): the reset, a failed turn's cooldown, or an hour after the move (`returnAt` in runner.ts). A model
+   * picked when the task is not at a limit clears it. */
   limitFrom?: { provider: string; model: string; until?: number } | null;
   /** Automatic model routing (modelroute.ts): on while set. A model the person picks by hand clears it. */
   route?: Route | null;
@@ -221,12 +229,9 @@ export type Task = {
   remindThen?: { reply: string; askId?: string; by?: string } | null;
   /** Recurring runs Dreamshift starts itself (a Workflow). */
   workflow?: Workflow | null;
-  /** Routines ended by End Bot: filled by `archive` (`endJobs: true`) and emptied by Undo (`restore`, `jobs: true`). */
-  endedJobs?: WorkflowJob[] | null;
-  /** The follow-up of a reminder that ended without firing (archive, Remove reminder, a reply) and the time it was set
-   *  for (`at`): Undo (`restore`) reads who set it (`by`) from here, never from the request. Gone once `remindThen` is
-   *  set or cleared again. Only the service reads it (publictask.ts). */
-  endedRemindThen?: (NonNullable<Task['remindThen']> & { at: number }) | null;
+  /** What Undo (`restore`, `unarchive`) can put back that the task no longer shows. Only the service reads it
+   *  (publictask.ts); change it with `undoWith`. */
+  undo?: Undo;
   /** A Bot (bots.ts, docs/bots.md): this task has a job instead of an end; its workflow's runs are its wake-ups. */
   bot?: Bot | null;
   /** A Bot's work list (worklist.ts): its one-off items with Backlog / In progress / Done. */
@@ -256,7 +261,8 @@ export type Task = {
   approval?: string | null;
   /** When the decision stack's waiting picks go to the agent (stackflow.ts): kept across a restart. */
   stackDue?: number | null;
-  /** The open to-dos of the newest done card (`i`: its index on the card), kept by addEvent/patchEvent (syncTodos).
+  /** The open to-dos of the done report (`doneReportOf`; `i`: its index on the card), kept by
+   *  addEvent/patchEvent (syncTodos).
    *  They stay after Archive. They are issues of the person too (issues.ts `syncCardTodos`, the To-dos page); older
    *  phone apps read them from here. */
   openTodos?: OpenTodo[];
@@ -328,7 +334,7 @@ export type Subagent = {
 /** `title`: a short name for the job (2-5 words), shown in the app instead of the prompt (`nameJobs` in runner.ts). */
 export type JobTally = { checks: number; runs: number; quiet: number; since: number };
 /** `tally`: checks (gate asked or a due run), runs started and runs that ended quiet, since `since` (bumpTally). */
-export type WorkflowJob = { id: string; /** After a merge the job keeps its original state file. */ stateTaskId?: string; cron: string; prompt: string; title?: string; /** one sentence in plain words: what it checks or does (the work list shows it) */ about?: string; /** how its last run ended (worklist.ts jobLast) */ last?: JobLast; tally?: JobTally; nextRunAt: number; lastRunAt?: number | null; gate?: string; fresh?: boolean; model?: string; connectors?: string[]; /** the time zone its cron runs in (the app's when it was made or edited, cronzone.ts); none: the person's current one */ tz?: string; lastCheckAt?: number | null; skips?: number; failures?: number; paused?: number | null };
+export type WorkflowJob = { id: string; /** After a merge the job keeps its original state file. */ stateTaskId?: string; cron: string; prompt: string; title?: string; /** one sentence in plain words: what it checks or does (the work list shows it) */ about?: string; /** how its last run ended (worklist.ts jobLast) */ last?: JobLast; tally?: JobTally; nextRunAt: number; lastRunAt?: number | null; gate?: string; fresh?: boolean; model?: string; connectors?: string[]; /** the time zone its cron runs in (the app's when it was made or edited, cronzone.ts); none: the person's current one */ tz?: string; /** set up with New task's Repeat (addjob.ts): the person's own, never a forgotten monitor (straycron.ts) */ repeat?: boolean; lastCheckAt?: number | null; skips?: number; failures?: number; paused?: number | null };
 /** A fresh scheduled run in progress (WorkflowJob.fresh): its own session; follow-ups of the run (orchestrator, a
  *  crash retry, a restart) go on in it. The person's next message goes to the task's own session with a handover.
  *  `input`: what changes from run to run (the gate's output, cards still open). It is not in the run's first message,
@@ -368,12 +374,18 @@ export type UserBy = 'person' | 'orchestrator' | 'system' | 'coordinator';
 
 /** A card Dreamshift itself shows (streams.ts), answered by Dreamshift and not by the agent: merge this task into
  *  another one (`other`), or split a part off into its own task. */
-export type Proposal = { kind: 'merge'; other: string } | { kind: 'split'; title: string; brief: string } | { kind: 'move'; place: string } | { kind: 'mac' } | { kind: 'budget'; usd: number; from: number } | { kind: 'level'; level: Bot['level']; from: Bot['level'] } | { kind: 'bug'; report: string } | { kind: 'security'; action: 'apply-close-ssh' | 'undo' | 'confirm' } | { kind: 'security-mode' } | { kind: 'security-action'; action: string; args: Record<string, string | number>; reason: string } | { kind: 'dictation' } | { kind: 'takeover'; to: string; from: string } | HardSiteProposal | SiteBlockedProposal;
+export type Proposal = { kind: 'merge'; other: string } | { kind: 'split'; title: string; brief: string } | { kind: 'move'; place: string } | { kind: 'mac' } | { kind: 'budget'; usd: number; from: number } | { kind: 'level'; level: Bot['level']; from: Bot['level'] } | { kind: 'bug'; report: string } | { kind: 'security'; action: 'apply-close-ssh' | 'undo' | 'confirm' } | { kind: 'security-mode' } | { kind: 'security-action'; action: string; args: Record<string, string | number>; reason: string } | { kind: 'dictation' } | { kind: 'takeover'; to: string; from: string } | TeammateProposal | HardSiteProposal | SiteBlockedProposal;
+
+/** A teammate's message held for the owner's OK (teammatemsg.ts). */
+export type { TeammateProposal } from './teammatemsg.ts';
+import type { TeammateProposal } from './teammatemsg.ts';
 
 /** The card of siteblock.ts: a site refused the server browser. */
 export type { SiteBlockedProposal } from './siteblock.ts';
 import type { SiteBlockedProposal } from './siteblock.ts';
 import { homeData } from './datahome.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
+import { urlChar, urlEnd } from '../web/urlfind.ts';
 
 /** The cards of hardsites.ts: a sign-in that waits (risky-login) or a hint (hard-site). */
 export type HardSiteProposal =
@@ -408,7 +420,7 @@ export type ChatEvent = { id: string; at: number; hidden?: 'rewound' | 'cancelle
   /** A decision stack (stack.ts, docs/cards.md "Decision stack"): many prepared decisions the person goes through one after the other. */
   | ({ kind: 'stack' } & Stack)
   | { kind: 'ask'; question: string; context?: string; options: Option[]; /** the person may tick several options and send them together (else one choice) */ multi?: boolean; /** more questions on the same card, one page each (web/multiask.ts) */ more?: { question: string; options: Option[]; multi?: boolean }[]; /** a small next-step box: one action and Not now (ask_user `offer`) */ offer?: boolean; /** the card asks for a written answer: a text field first, options below as suggestions */ input?: { placeholder?: string }; /** a small form in the card: values only the person has (ask_user `fields`) */ fields?: CardField[]; links: Link[]; commands: Command[]; media?: string[]; /** questions on the card and their answers (cardqa.ts) */ qa?: CardQuestion[]; answered?: boolean; /** the orchestrator answered it, not the person (they never saw it): the card says "Answered by Dreamshift" */ byOrchestrator?: boolean; /** server mode: a sign-in page for the live view */ browser?: string; /** a passkey OK on a page of another site, opened in-app (approval.ts) */ approval?: Approval; /** Dreamshift checks by itself whether the step worked and then answers the card (cardwatch.ts) */ watch?: CardWatch; proposal?: Proposal; /** A proposal's option the person picked (its index): the folded card shows its label (web/dock.ts foldLine) */ chosen?: number; /** A tickbox under the options (a blocked-site card's Report to Dreamshift, siteblock.ts): the person's own click sets it (`card-tick`) */ tick?: { label: string; on: boolean; hint?: string }; /** An agent's issue text for GitHub (bugreport.ts offerDraft): Dreamshift answers its Send (the person's approval) */ report?: string; /** ask_user: the orchestrator still decides whether it answers in the person's place; not shown as waiting yet */ deciding?: boolean; /** The agent closed it because it no longer applies (close_question, a done report): why */ closed?: string; /** Mac commands approved but not done: index → queued (waits for the Mac) or running */ mac?: Record<number, { state: 'queued' | 'running'; by: string }>; /** run_on_mac's "Waits for your computer" card: its one job's result answers it, whatever the exit code */ macJob?: boolean; /** Put up by a fresh scheduled run (WorkflowJob.fresh): its session; an answer goes on there (Task.freshCards) */ freshSession?: string; /** The sign-ins Dreamshift itself started after the move from the person's computer (movedsignin.ts): the card's text field takes Claude's code, GitHub finishes by itself */ signIn?: MovedSignIn }
-  | { kind: 'done'; summary: string; links: Link[]; media?: string[]; /** questions on the next steps and their answers (cardqa.ts) */ qa?: CardQuestion[]; nextSteps?: NextStep[]; /** The next steps are alternatives (report_done `one_of`): no tick boxes, one is started. */ oneOf?: true; todos?: Todo[]; chosen?: number; /** Remind steps (indices) already set from this card: they are not offered again and a second click makes no second reminder. */ reminded?: number[]; /** Several next steps picked at once (chosen is the first of them). */ chosenMany?: number[]; newTaskIds?: string[]; newTaskId?: string; /** The person sent the Bot back to Bots without picking a step: the card is no longer open (why) */ closed?: string }
+  | { kind: 'done'; summary: string; links: Link[]; media?: string[]; /** questions on the next steps and their answers (cardqa.ts) */ qa?: CardQuestion[]; nextSteps?: NextStep[]; /** The next steps are alternatives (report_done `one_of`): no tick boxes, one is started. */ oneOf?: true; todos?: Todo[]; chosen?: number; /** Remind steps (indices) already set from this card: they are not offered again and a second click makes no second reminder. */ reminded?: number[]; /** Several next steps picked at once (chosen is the first of them). */ chosenMany?: number[]; newTaskIds?: string[]; newTaskId?: string; /** The person sent the Bot back to Bots without picking a step: the card is no longer open (why) */ closed?: string; /** report_done: the orchestrator still decides whether the work is done; not shown as open yet */ deciding?: boolean; /** The orchestrator said the work is not done (closed "Not done yet."): its to-dos never become issues */ turnedBack?: true }
   | ({ kind: 'orchestrator'; action: 'continue' | 'answer' | 'escalate'; text: string; reason?: string } & StepNoteFields)
   /** `askId`/`index`: the question card and the command on it that this run belongs to. */
   | ({ kind: 'command'; label: string; command: string; exitCode: number | null; secret?: boolean; output?: string; askId?: string; index?: number; where?: 'mac'; approvedBy?: string } & StepNoteFields)
@@ -419,7 +431,7 @@ export type ChatEvent = { id: string; at: number; hidden?: 'rewound' | 'cancelle
   | ({ kind: 'compact'; summary?: string; before: number; after?: number; trigger: 'manual' | 'auto' } & StepNoteFields)
   /** Something done to the task without a chat message (activity.ts): a quiet one-line row. `ref`: the other task it
    *  names (a split, a merge, the task whose agent did it); `who`: who did it, when it was not the task's own agent. */
-  | ({ kind: 'activity'; act: Act; text: string; ref?: { id: string; title: string }; who?: string; url?: string; label?: string; where?: 'local-browser' | 'preview' | 'browser'; title?: string; html?: string; folded?: boolean; /** widget: the shape a whole page shows in (web/widget.ts) */ aspect?: '16:9' | '4:3' | '2:1' | '1:1' } & Partial<ActivityItem>)
+  | ({ kind: 'activity'; act: Act; text: string; ref?: { id: string; title: string }; who?: string; url?: string; label?: string; where?: 'local-browser' | 'preview' | 'browser'; title?: string; html?: string; folded?: boolean; /** widget: the shape a whole page shows in (web/widget.ts) */ aspect?: '16:9' | '4:3' | '2:1' | '1:1'; /** the row of Back to Bots (activity.ts backToBotsRow) */ backToBots?: true; /** a Stop's row (runner.ts stoppedRow): the requests it ended while the agent worked on them, for the stop note (stopnote.ts); Resume empties it */ ended?: string[] } & Partial<ActivityItem>)
   | ({ kind: 'error'; text: string } & NoteFields)
   /** The printed result of a slash command Dreamshift answers itself (/context, /status, /usage, /todos, /agents; server/slashout.ts). */
   | { kind: 'slash'; name: string; text: string }
@@ -506,7 +518,7 @@ function load(): Task[] {
     if (!Array.isArray(list)) throw new Error('not a list');
   } catch (e) {
     // Only a missing file starts empty; a file that does not read is kept aside, never saved over.
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(TASKS_FILE, e);
+    setAside(TASKS_FILE, e);
     return [];
   }
   let commands: Record<string, unknown[]> = {};
@@ -514,7 +526,7 @@ function load(): Task[] {
     commands = JSON.parse(fs.readFileSync(COMMANDS_FILE, 'utf8')) as Record<string, unknown[]>;
     if (!commands || typeof commands !== 'object' || Array.isArray(commands)) throw new Error('not an object');
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(COMMANDS_FILE, e);
+    setAside(COMMANDS_FILE, e);
     commands = {};
   }
   commandsKey = listsKey(commands);
@@ -544,17 +556,6 @@ const taskFile = new TaskFileCache<Task>(60, (id) => {
   missed.add(id);
   console.error(`store: task ${id} changed without updateTask; written by the check in turn`);
 });
-function writeAtomic(file: string, text: string | Buffer) {
-  const tmp = `${file}.tmp`;
-  const fd = fs.openSync(tmp, 'w');
-  try {
-    fs.writeFileSync(fd, text);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmp, file);
-}
 const unwritten = new Map<string, string>();
 /** Tasks deleted while the service runs: a turn still shutting down (stop only aborts) must not write their chat again. */
 const deleted = new Set<string>();
@@ -600,12 +601,12 @@ function flush(): boolean {
       const key = listsKey(disk.commands);
       // The lists first: a tasks.json on disk never names a list task-commands.json does not have.
       if (key !== commandsKey) {
-        writeAtomic(COMMANDS_FILE, JSON.stringify(disk.commands));
+        writeFileAtomic(COMMANDS_FILE, JSON.stringify(disk.commands));
         commandsKey = key;
         keepOnly(disk.commands);
       }
       // No indent: the file is rewritten after every task change, and the indent was a fifth of its size and time.
-      writeAtomic(TASKS_FILE, disk.data);
+      writeFileAtomic(TASKS_FILE, disk.data);
       disk.done();
       tasksDirty = false;
       noteSave(built - started, performance.now() - built, disk.stringified);
@@ -788,8 +789,34 @@ function rememberOwnSession(id: string) {
   ownSessions = [...ownSessions!, id].slice(-20_000);
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    writeAtomic(OWN_SESSIONS, JSON.stringify(ownSessions));
+    writeFileAtomic(OWN_SESSIONS, JSON.stringify(ownSessions));
   } catch {}
+}
+
+export type Undo = {
+  /** Routines ended by End Bot: filled by `archive` (`endJobs: true`), emptied when they go back (Restore Bot, Undo). */
+  jobs?: WorkflowJob[];
+  /** The follow-up of a reminder that ended without firing (archive, Remove reminder, a reply) and the time it was set
+   *  for (`at`): Undo reads who set it (`by`) from here, never from the request. Gone once `remindThen` is set or
+   *  cleared again. */
+  remind?: NonNullable<Task['remindThen']> & { at: number };
+  /** The reminder put away with this side chat when its main chat was archived. Gone once it leaves Archive. */
+  sideReminder?: { at: number; then?: Task['remindThen'] };
+  /** Put away with another chat while at work or Stopped (`wasAtWork`): it comes back Stopped, with Resume, when that
+   *  other chat brings it back (`comeBack`: its main chat leaving Archive, its Inbox conversation back from Done). Gone
+   *  once it leaves Archive, also by a way of its own. */
+  stopped?: true;
+  /** The chat a reminder with follow-up work was split off into (`splitReminder`) and this chat's activity row that
+   *  says so: Undo (`restore`, the phones' `unremind`) deletes that chat while the row is still the last one here and
+   *  the chat still waits. Gone once used or with the next split. */
+  split?: { task: string; row: string };
+};
+
+/** The task's Undo record with `part` changed (an undefined key removes that part); undefined once nothing is left. */
+export function undoWith(t: Pick<Task, 'undo'>, part: Partial<Undo>): Undo | undefined {
+  const next: Undo = { ...t.undo, ...part };
+  for (const k of Object.keys(next) as (keyof Undo)[]) if (next[k] === undefined) delete next[k];
+  return Object.keys(next).length ? next : undefined;
 }
 
 /** Called when a task leaves Archive (stackflow.ts reschedules picks that waited while it was archived). */
@@ -844,18 +871,21 @@ export function updateTask(id: string, patch: Partial<Task>): Task | undefined {
   if ((task.status !== 'working' || task.busy) && task.judgingStop) delete task.judgingStop;
   if (task.judgingStop === null) delete task.judgingStop;
   // A reminder that ends without firing (removed, a reply, archive) takes its follow-up with it.
-  // Undo may put it back, so it is kept in endedRemindThen until remindThen is next set or cleared.
+  // Undo may put it back, so it is kept in undo.remind until remindThen is next set or cleared.
   if (patch.remindAt === null && !('remindThen' in patch)) {
-    if (task.remindThen && wasRemindAt) task.endedRemindThen = { ...task.remindThen, at: wasRemindAt };
+    if (task.remindThen && wasRemindAt) task.undo = undoWith(task, { remind: { ...task.remindThen, at: wasRemindAt } });
     delete task.remindThen;
-  } else if ('remindThen' in patch) delete task.endedRemindThen;
+  } else if ('remindThen' in patch) task.undo = undoWith(task, { remind: undefined });
   if (task.status === 'archived') {
     if (!wasArchived) task.archivedAt = now;
   } else delete task.archivedAt;
+  if (wasArchived && (task.status !== 'archived' || 'remindAt' in patch || wasOwner !== task.owner)) task.undo = undoWith(task, { sideReminder: undefined, stopped: undefined });
+  if (!task.undo) delete task.undo;
   // Archiving a task with a schedule (or sending a standing Bot Back to Bots) puts its open cards away: the person
   // decided, and an archived workflow or idle Bot with an open card would stay under Needs input (viewOf in push.ts,
   // the apps' `view`). A card a later run puts up still shows.
-  const backToBotsClose = standingBot(task) && task.status !== 'archived' && patch.asking === false;
+  // Back to Bots (bots.ts backToBots) sends the status too; syncAsking's `asking: false` alone must close nothing.
+  const backToBotsClose = standingBot(task) && task.status !== 'archived' && patch.asking === false && patch.status === 'input';
   const closing = (!wasArchived && task.status === 'archived' && !!task.workflow?.jobs?.length) || backToBotsClose;
   if (closing && task.asking) task.asking = false;
   save(id);
@@ -863,9 +893,10 @@ export function updateTask(id: string, patch: Partial<Task>): Task | undefined {
   if (followersMayChange) syncFollowersFrom(id);
   // A task that leaves Archive, by whatever way (unarchive, undo, a reply, a card answer, a reminder), takes back the
   // side chats that were put away with it: `archivedAt` is gone from the task now, so this is the one place that knows it.
+  // Their reminders come back only with an Undo, which brings the side chats back itself first (`leaveArchiveByUndo`).
   if (wasArchived && task.status !== 'archived') {
     for (const fn of leaveArchiveListeners) fn(id);
-    if (wasArchivedAt && !task.sideOf) bringBackSideChats(id, wasArchivedAt);
+    if (wasArchivedAt && !task.sideOf) bringBackSideChats(id, wasArchivedAt, false);
   }
   if (closing) {
     const why = backToBotsClose ? 'Back to Bots' : 'Archived';
@@ -879,10 +910,27 @@ export function updateTask(id: string, patch: Partial<Task>): Task | undefined {
 
 /** The side chats of `mainId` archived at `since` or later come back. Leaving Archive does it (updateTask), and so does
  *  Undo after Back to Bots, where the Bot itself never was archived. */
-export function bringBackSideChats(mainId: string, since: number) {
+export function bringBackSideChats(mainId: string, since: number, restoreReminders: boolean) {
   for (const s of tasks) {
-    if (s.sideOf === mainId && s.status === 'archived' && (s.archivedAt ?? 0) >= since) updateTask(s.id, { status: 'input', pending: null });
+    if (s.sideOf !== mainId || s.status !== 'archived' || (s.archivedAt ?? 0) < since) continue;
+    const reminder = restoreReminders && s.undo?.sideReminder;
+    // Match Undo on the main chat: once the scheduled time has passed, the follow-up stays canceled.
+    const restored = reminder && reminder.at > Date.now() ? { remindAt: reminder.at, remindThen: reminder.then ?? null } : {};
+    updateTask(s.id, { ...comeBack(s), ...restored });
   }
+}
+
+/** A chat put away together with another (a side chat with its main chat, an Inbox session with its conversation),
+ *  read before its `stop`: one at work, or already Stopped, keeps that in `undo.stopped`. */
+export const wasAtWork = (t: Pick<Task, 'busy' | 'status' | 'pending'>): true | undefined => (t.busy || t.status === 'working' || t.pending === 'stopped') || undefined;
+
+/** Such a chat out of Archive again: Stopped, with Resume, when its work was cut off, else idle. */
+export const comeBack = (t: Pick<Task, 'undo'>) => ({ status: 'input' as const, pending: t.undo?.stopped ? ('stopped' as const) : null });
+
+/** Undo or Restore that takes an archived main chat out of Archive: its side chats come back with the reminders they
+ *  had (updateTask alone brings them back without). Call before the updateTask that leaves Archive. */
+export function leaveArchiveByUndo(t: Task) {
+  if (t.status === 'archived' && t.archivedAt && !t.sideOf) bringBackSideChats(t.id, t.archivedAt, true);
 }
 
 /** Startup migrations (migrate.ts): `fn` changes a task in place and returns true when it did. No updatedAt, no
@@ -941,9 +989,40 @@ export const cachedLastEventAt = (taskId: string): number => lastAt.get(taskId) 
 
 export function getEvents(taskId: string): ChatEvent[] {
   const owner = getTask(taskId)?.owner;
-  return storedEvents(taskId)
-    .filter((ev) => !ev.hidden)
-    .map((ev) => normalizeEvent(ev, owner));
+  const out: ChatEvent[] = [];
+  for (const ev of storedEvents(taskId)) {
+    const shown = visibleEvent(ev, owner);
+    if (shown) out.push(shown);
+  }
+  return out;
+}
+
+/** A stored event as the chat has it: undefined when it is hidden, else in its current shape (normalizeEvent). The rule
+ *  getEvents and eventBefore share. */
+function visibleEvent(ev: ChatEvent, owner: Task['owner']): ChatEvent | undefined {
+  return ev.hidden ? undefined : normalizeEvent(ev, owner ?? undefined);
+}
+
+/** The events with these ids as stored, without reading the whole chat through normalizeEvent. */
+export function eventsWithIds(taskId: string, ids: Iterable<string>): ChatEvent[] {
+  const want = new Set(ids);
+  return storedEvents(taskId).filter((e) => want.has(e.id));
+}
+
+/** The visible event right before event `eventId` in its chat, in the shape getEvents gives (undefined when the event
+ *  is hidden, not there, or the first visible one): what `getEvents` and a search for the id give, without copying the
+ *  whole chat. A live status line asks it (index.ts `liveHidden`), and the copy of a 50,000-event chat took ~30 ms. */
+export function eventBefore(taskId: string, eventId: string): ChatEvent | undefined {
+  const list = storedEvents(taskId);
+  const owner = getTask(taskId)?.owner;
+  let i = list.length - 1;
+  while (i >= 0 && list[i].id !== eventId) i--;
+  if (i < 0 || !visibleEvent(list[i], owner)) return undefined;
+  for (i--; i >= 0; i--) {
+    const ev = visibleEvent(list[i], owner);
+    if (ev) return ev;
+  }
+  return undefined;
 }
 
 /** Copies the visible events before `beforeId` into another task (a fork), with their times. The copies point to no
@@ -954,7 +1033,9 @@ export function copyEvents(fromTask: string, toTask: string, beforeId: string) {
   const target = storedEvents(toTask);
   let lines = '';
   for (const ev of end < 0 ? list : list.slice(0, end)) {
-    const { uuid: _u, parentUuid: _p, sessionId: _s, queued: _q, sendingNow: _n, ...rest } = ev as ChatEvent & SessionRef;
+    // A card's approved command that waits for the computer (`mac`, macchannel.ts runQueued) runs once, in the chat it was
+    // approved in: the copy's card is open again, not approved.
+    const { uuid: _u, parentUuid: _p, sessionId: _s, queued: _q, sendingNow: _n, mac: _m, ...rest } = ev as ChatEvent & SessionRef & { mac?: unknown };
     const copy = { ...rest, id: randomUUID().slice(0, 12) } as ChatEvent;
     target.push(copy);
     noteEvent(toTask, copy);
@@ -1009,11 +1090,10 @@ function compactEvents(taskId: string, list: ChatEvent[], size: number, patchByt
   const text = list.length ? `${list.map((e) => JSON.stringify(e)).join('\n')}\n` : '';
   if (text.length * 2 > size) return size;
   try {
-    writeAtomic(eventsFile(taskId), text);
+    writeFileAtomic(eventsFile(taskId), text);
   } catch (e) {
-    // The file is as it was (the rename did not happen). No half-written copy stays behind, and no retry on every
-    // read until the next start (a full disk).
-    fs.rmSync(`${eventsFile(taskId)}.tmp`, { force: true });
+    // The file is as it was and writeFileAtomic left no half-written copy behind. No retry on every read until the next
+    // start (a full disk).
     compactFailed.add(taskId);
     console.error(`[store] could not compact the events of ${taskId}: ${(e as Error).message}`);
     return size;
@@ -1260,18 +1340,19 @@ function syncPrs(taskId: string, text: string) {
 
 /** The events whose links the task's agent produced: its text, its tools' input and output, its done card. */
 const AGENT_KINDS = new Set<ChatEvent['kind']>(['assistant', 'tool', 'done']);
-const LINK = /https:\/\/[^\s"'`<>()[\]{}\\|^]+/gi;
+const LINK = new RegExp(String.raw`https:\/\/${urlChar(String.raw`"'\x60<>()[\]{}\\|^`)}+`, 'giu');
 const LINKS_MAX = 1000;
 /** Per task, the https links its agent produced (linksIn): incoming webhooks send a delivery that names one into that
  *  task (taskForLinks in webhooks.ts). Memory only: built from the events on the first ask, kept in step after that. */
 const produced = new Map<string, Set<string>>();
 
-/** The https links in a text, each once: lower case, without the #fragment, trailing punctuation or slash. */
+/** The https links in a text, each once: lower case, without the #fragment, the signs after it (urlEnd in
+ *  web/urlfind.ts, as every link finder) or a trailing slash. */
 export function linksIn(text: string): string[] {
   if (!text.includes('https://')) return [];
   const out = new Set<string>();
   for (const m of text.matchAll(LINK)) {
-    const u = m[0].replace(/#.*$/, '').replace(/[.,;:!?*_'"]+$/, '').replace(/\/+$/, '').toLowerCase();
+    const u = urlEnd(m[0].replace(/#.*$/, ''), true).replace(/\/+$/, '').toLowerCase();
     if (u.length > 12) out.add(u);
   }
   return [...out];
@@ -1349,9 +1430,9 @@ function noteChange(taskId: string, eventId: string) {
 export const eventsVersion = (taskId: string): string => `${BOOT}.${eventsRev(taskId)}`;
 
 /** A page of a task's visible events, oldest first, without building the whole list: the `limit` events before event
- *  `before` (the chat's end when none). The chat's end also brings the newest question and done card when they are
- *  older (as web/chattail.ts: the dock and the list read them). `older`: visible events before the page that are not
- *  in it. A `before` the chat does not have gives an empty page. */
+ *  `before` (the chat's end when none). The chat's end also brings the open cards above it along (web/chattail.ts
+ *  chatEnd). `older`: visible events before the page that are not in it. A `before` the chat does not have gives an
+ *  empty page. */
 /** `from`: the oldest event of the page's own run of events (the open cards it brings along may be older), the `before`
  *  of the next older page. */
 export function eventsPage(taskId: string, o: { limit: number; before?: string }): { events: ChatEvent[]; older: number; version: string; from?: string } {
@@ -1362,30 +1443,10 @@ export function eventsPage(taskId: string, o: { limit: number; before?: string }
     end = list.findIndex((e) => e.id === o.before);
     if (end < 0) return { events: [], older: 0, version };
   }
-  const at: number[] = [];
-  let i = end - 1;
-  for (; i >= 0 && at.length < o.limit; i--) if (!list[i].hidden) at.push(i);
-  const from = at.length ? list[at[at.length - 1]].id : undefined;
-  let older = 0;
-  for (let j = i; j >= 0; j--) if (!list[j].hidden) older++;
-  if (!o.before && older) {
-    for (const kind of ['ask', 'done', 'stack'] as const) {
-      if (at.some((k) => list[k].kind === kind)) continue;
-      for (let j = i; j >= 0; j--) {
-        if (list[j].hidden || list[j].kind !== kind) continue;
-        at.push(j);
-        older--;
-        break;
-      }
-    }
-    // A suggestion that still waits ("Split this chat?") can be older than the newest question.
-    const open = list.findLastIndex((e, k) => k <= i && e.kind === 'ask' && !!e.proposal && !e.hidden && !e.answered && !e.closed && !e.deciding);
-    if (open >= 0 && !at.includes(open)) {
-      at.push(open);
-      older--;
-    }
-  }
-  at.sort((a, b) => a - b);
+  // The chat's end brings the cards above its run along (web/chattail.ts chatEnd: the one rule with the web's and the
+  // Android app's cut-back chats); an older page is the plain run before `before`.
+  const { at, start, older } = chatEnd(list, o.limit, { end, cards: !o.before });
+  const from = start >= 0 ? list[start].id : undefined;
   const owner = getTask(taskId)?.owner;
   return { events: at.map((k) => normalizeEvent(list[k], owner)), older, version, ...(from ? { from } : {}) };
 }
@@ -1468,10 +1529,11 @@ export function patchEvent(taskId: string, eventId: string, fields: Record<strin
   syncPrs(taskId, JSON.stringify(fields));
   if (AGENT_KINDS.has(ev.kind)) syncLinks(taskId, JSON.stringify(fields));
   // `patch`: an update of an event already sent (a card answered or closed), not a new one (channels.ts sends only new ones).
-  emit({ type: 'event', taskId, event: ev, patch: true, rev: eventsVersion(taskId) });
+  emit({ type: 'event', taskId, event: ev, patch: true, fields, rev: eventsVersion(taskId) });
   if (ev.kind === 'ask' || ev.kind === 'stack') syncAsking(taskId);
   if (ev.kind === 'done' || 'hidden' in fields) syncTodos(taskId);
-  if ((ev.kind === 'tool' && isPlanTool(ev.name)) || 'hidden' in fields) {
+  // A done card that comes to stand (or is turned back) finishes the step list or leaves it as it was (`doneStands`).
+  if ((ev.kind === 'tool' && isPlanTool(ev.name)) || 'hidden' in fields || (ev.kind === 'done' && ('deciding' in fields || 'turnedBack' in fields))) {
     plans.delete(taskId);
     syncPlan(taskId);
   }
@@ -1563,8 +1625,9 @@ function syncPlan(taskId: string) {
 export const hasOpenCard = (taskId: string) => askEvents(taskId).some((e) => e.kind === 'ask' && !e.hidden && !e.answered && !e.closed && !e.deciding);
 
 /** A card Dreamshift itself suggests (a merge, split or move, a bug report, a budget, a level, a security or dictation step),
- *  not one that holds the agent: a Mac command card (`mac`) waits for the person like a question. */
-export const isSuggestion = (e: { proposal?: Proposal }) => !!e.proposal && e.proposal.kind !== 'mac';
+ *  not one that holds the agent: a Mac command card (`mac`) and a teammate's message held for the owner's OK
+ *  (`teammate`, teammatemsg.ts) wait for the person like a question. */
+export const isSuggestion = (e: { proposal?: Proposal }) => !!e.proposal && e.proposal.kind !== 'mac' && e.proposal.kind !== 'teammate';
 /** A task takeover card (handover.ts): it is only for the recipient, so it puts the task in nobody's Needs you and
  *  no push of the task names it (the recipient gets a push of their own). */
 export const isTakeover = (e: ChatEvent): boolean => e.kind === 'ask' && e.proposal?.kind === 'takeover';
@@ -1602,16 +1665,16 @@ export function syncAsking(taskId: string) {
 }
 
 export type RecoveryScan = {
-  undecided: Extract<ChatEvent, { kind: 'ask' }>[];
+  undecided: Extract<ChatEvent, { kind: 'ask' | 'done' }>[];
   pendingVoice: Extract<ChatEvent, { kind: 'user' }>[];
 };
 
 function recoveryFromRows(rows: readonly ChatEvent[], checkCards: boolean, owner: string | undefined): RecoveryScan {
-  const undecided: Extract<ChatEvent, { kind: 'ask' }>[] = [];
+  const undecided: Extract<ChatEvent, { kind: 'ask' | 'done' }>[] = [];
   const pendingVoice: Extract<ChatEvent, { kind: 'user' }>[] = [];
   for (const row of rows) {
     if (row.hidden) continue;
-    if (checkCards && row.kind === 'ask' && row.deciding) undecided.push(row);
+    if (checkCards && (row.kind === 'ask' || row.kind === 'done') && row.deciding) undecided.push(row);
     if (row.kind !== 'user' || row.voice?.state !== 'pending') continue;
     const ev = normalizeEvent(row, owner);
     if (ev.kind === 'user') pendingVoice.push(ev);
@@ -1619,9 +1682,27 @@ function recoveryFromRows(rows: readonly ChatEvent[], checkCards: boolean, owner
   return { undecided, pendingVoice };
 }
 
+/** The `at` of the file's last complete event line (events are appended in order): read from the end, past a patch
+ *  or a line a crash cut off. 0 when none. */
+function lastLineAt(text: string): number {
+  for (let end = text.length; end > 0; ) {
+    const nl = text.lastIndexOf('\n', end - 1);
+    const line = text.slice(nl + 1, end);
+    end = nl < 0 ? 0 : nl;
+    try {
+      const rec = JSON.parse(line) as { at?: unknown; patch?: unknown };
+      if (rec.patch === undefined && typeof rec.at === 'number') return rec.at;
+    } catch {
+      // a line cut off by a crash, or the empty one after the last newline
+    }
+  }
+  return 0;
+}
+
 function applyRecoveryLine(line: string, seen: Map<string, ChatEvent>) {
   if (!line) return;
-  if (!line.includes('"ask"') && !line.includes('"stack"') && !line.includes('"voice"') && !line.includes('"patch"')) return;
+  // Cards, voice messages, their updates, and a done card the orchestrator still decided on (it opens after a restart).
+  if (!line.includes('"ask"') && !line.includes('"stack"') && !line.includes('"voice"') && !line.includes('"patch"') && !line.includes('"deciding":true')) return;
   let rec: Record<string, unknown>;
   try {
     rec = JSON.parse(line) as Record<string, unknown>;
@@ -1632,12 +1713,15 @@ function applyRecoveryLine(line: string, seen: Map<string, ChatEvent>) {
     const ev = seen.get(rec.patch);
     if (ev && rec.fields && typeof rec.fields === 'object') Object.assign(ev, rec.fields);
     if (ev && Array.isArray(rec.unset)) for (const k of rec.unset) delete (ev as unknown as Record<string, unknown>)[String(k)];
-  } else if ((rec.kind === 'ask' || rec.kind === 'stack' || (rec.kind === 'user' && rec.voice)) && typeof rec.id === 'string' && !seen.has(rec.id)) {
+  } else if ((rec.kind === 'ask' || rec.kind === 'stack' || (rec.kind === 'user' && rec.voice) || (rec.kind === 'done' && rec.deciding === true)) && typeof rec.id === 'string' && !seen.has(rec.id)) {
     seen.set(rec.id, rec as unknown as ChatEvent);
   }
 }
 
-function finalizeRecoveryScan(taskId: string, seen: Map<string, ChatEvent>, text: string, checkCards: boolean, owner: string | undefined): RecoveryScan {
+function finalizeRecoveryScan(taskId: string, seen: Map<string, ChatEvent>, text: string, checkCards: boolean, owner: string | undefined, stale = false): RecoveryScan {
+  // The chat changed while the text was read or scanned (the async scan yields): the text misses those events, so it
+  // must not become the loaded list (a later compaction would write the file again without them). Read it again.
+  if (stale && !events.has(taskId)) storedEvents(taskId);
   const rows = [...seen.values()];
   const asks: ChatEvent[] = [];
   for (const ev of rows) {
@@ -1648,6 +1732,8 @@ function finalizeRecoveryScan(taskId: string, seen: Map<string, ChatEvent>, text
     storedEvents(taskId, text);
   } else if (!events.has(taskId)) {
     askIndex.set(taskId, asks);
+    // The chat's newest time: its last complete event line (lastLineAt); the scanned card lines come before it.
+    lastAt.set(taskId, Math.max(lastAt.get(taskId) ?? 0, lastLineAt(text)));
   }
   syncAsking(taskId);
   const res = recoveryFromRows(rows, checkCards, owner);
@@ -1698,6 +1784,8 @@ export async function scanTaskRecoveryAsync(taskId: string, checkCards: boolean,
     syncAsking(taskId);
     return recoveryFromRows(loaded, checkCards, owner);
   }
+  // Events added or patched from here on are not certain to be in the text read below.
+  const rev = eventsRev(taskId);
   let text: string;
   try {
     text = await readEventsTextAsync(taskId);
@@ -1727,7 +1815,7 @@ export async function scanTaskRecoveryAsync(taskId: string, checkCards: boolean,
   }
   const taskAfter = getTask(taskId);
   if (!taskAfter || taskAfter.status === 'archived') return { undecided: [], pendingVoice: [] };
-  return finalizeRecoveryScan(taskId, seen, text, checkCards, owner);
+  return finalizeRecoveryScan(taskId, seen, text, checkCards, owner, eventsRev(taskId) !== rev);
 }
 
 const isStepInput = (e: { kind: string }) => e.kind === 'orchestrator' || e.kind === 'command' || e.kind === 'compact';

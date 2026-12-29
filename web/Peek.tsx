@@ -1,9 +1,11 @@
 // The priority pop-up: when a priority task (web/priority.ts) needs the person while they look at another task, a
 // small card drops in at the top with its question. ⌘J opens the task, ⌘⌥J writes a quick answer right here (sent
 // like the reply box: to the open card), ⌘⇧J puts it away until the task needs the person again.
+import { escUsed } from "./typing.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type ChatEvent, type Task } from "./api.ts";
 import { CHAT_TAIL } from "./chattail.ts";
+import { unlessHeld } from "./held.ts";
 import { isPriority } from "./priority.ts";
 import { viewOf } from "./view.ts";
 import { getLang, translate, useT } from "./i18n.ts";
@@ -11,6 +13,7 @@ import { noMarks } from "./headline.ts";
 import { Count, Button } from "./ui.tsx";
 import { Input } from "./components/ui/input.tsx";
 import { I } from "./icons.tsx";
+import { peekEventOf } from "./dock.ts";
 
 /** The priority tasks that need the person now, newest first, without the one open and the ones put away. */
 export function waiting(tasks: Task[], selected: string | null, away: Set<string>, now = Date.now()): Task[] {
@@ -23,12 +26,10 @@ const keyOf = (t: Task) => `${t.id}:${t.viewAt ?? t.updatedAt}`;
 
 type Open = { question: string; askId?: string };
 function openCard(events: ChatEvent[]): Open | null {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i];
-    if (e.kind === "ask" && !e.answered && !e.closed) return { question: e.question, askId: e.id };
-    if (e.kind === "done") return { question: translate(getLang(), "Done: {text}", { text: e.summary }) };
-    if (e.kind === "error") return { question: translate(getLang(), "Error: {text}", { text: e.text }) };
-  }
+  const e = peekEventOf(events);
+  if (e?.kind === "ask") return { question: e.question, askId: e.id };
+  if (e?.kind === "done") return { question: translate(getLang(), "Done: {text}", { text: e.summary }) };
+  if (e?.kind === "error") return { question: translate(getLang(), "Error: {text}", { text: e.text }) };
   return null;
 }
 // Markdown marks out (emphasis, code, heading and quote marks at a line start); a "#channel" in the text stays.
@@ -65,9 +66,10 @@ export function Peek({ tasks, selected, now, onOpen, flash }: { tasks: Task[]; s
     setSending(true);
     api
       .reply(t.id, text.trim(), "continue", card?.askId)
-      .then(() => {
+      .then((r) => {
         setText("");
-        flash(tr("Sent to {title}.", { title: t.title }));
+        // Held for the owner's OK: its text shows from api.ts onHeld instead.
+        unlessHeld(r, () => flash(tr("Sent to {title}.", { title: t.title })));
         setAway((s) => new Set(s).add(keyOf(t)));
       })
       .catch((e) => flash((e as Error).message))
@@ -114,7 +116,7 @@ export function Peek({ tasks, selected, now, onOpen, flash }: { tasks: Task[]; s
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") send();
-                else if (e.key === "Escape") input.current?.blur();
+                else if (e.key === "Escape") (escUsed(e), input.current?.blur());
                 e.stopPropagation();
               }}
             />

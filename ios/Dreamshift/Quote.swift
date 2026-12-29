@@ -37,14 +37,16 @@ enum Quotes {
         re.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: t)
     }
 
-    // Elements picked in the local browser (web picker.ts PICKED_HEAD): never part of a quote. The old wording ("in the
-    // preview") stays readable: messages sent before the rename carry it.
-    private static let picked = ["\nElements picked in the local browser (", "\nElements picked in the preview ("]
+    // Elements picked in the local browser (web picker.ts PICKED_HEADS): never part of a quote, either wording.
+    private static let picked = [PickedBlock.head, PickedBlock.oldHead]
 
     /// The person's text without the quote it starts with and without the attached files' list.
     private static func ownText(_ text: String) -> String {
         var body = withoutFiles(text)
-        if let p = picked.compactMap({ body.range(of: $0)?.lowerBound }).min() { body = String(body[..<p]) }
+        for h in picked {
+            if body.hasPrefix(h) { body = ""; break }
+            if let r = body.range(of: "\n" + h) { body = String(body[..<r.lowerBound]); break }
+        }
         return split(body).body.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -131,6 +133,12 @@ enum QuoteDrafts {
     }
     static func set(_ taskId: String, _ saved: Saved?) {
         if let saved, let d = try? JSONEncoder().encode(saved) { UserDefaults.standard.set(d, forKey: key(taskId)) } else { UserDefaults.standard.removeObject(forKey: key(taskId)) }
+    }
+    /// A failed reply's quote, for the server `sid` it was sent on while another one shows (Drafts.restore), unless that
+    /// server keeps another quote there by now.
+    static func keep(_ taskId: String, _ saved: Saved, sid: String?) {
+        guard let sid, ServerFiles.kept(sid, key(taskId)) == nil, let d = try? JSONEncoder().encode(saved) else { return }
+        ServerFiles.keep(sid, key(taskId), d)
     }
 }
 

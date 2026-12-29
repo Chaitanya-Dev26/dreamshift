@@ -2,7 +2,7 @@
 // Pure, tested in decision.test.ts.
 
 import { firstJsonObject } from './modeljson.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
 
 export type Decision = {
   action: 'continue' | 'answer' | 'escalate';
@@ -25,7 +25,6 @@ export function parseDecision(text: string): Decision {
     const message = typeof d.message === 'string' ? d.message : '';
     const reason = typeof d.reason === 'string' ? d.reason : '';
     const stuck = d.stuck === true;
-    // clip, not slice: a limit inside an emoji drops one character, never half a surrogate pair.
     const bug = typeof d.bug === 'string' && d.bug.trim() ? clip(d.bug.trim(), 500) : undefined;
     if ((d.action === 'continue' || d.action === 'answer') && !message.trim()) {
       return { action: 'escalate', message: '', reason: reason || NO_CLEAR_DECISION, stuck, card: false, bug };

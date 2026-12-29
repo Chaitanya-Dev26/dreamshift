@@ -160,12 +160,21 @@ enum Picks {
     }
 
     /// Simulator check: `-demoSendPicks 1` sends the ticked picks 4 s after an open card appears, once per launch (the
-    /// task that opens next must not get them too; debug builds only).
+    /// task that opens next must not get them too; debug builds only). On a slow simulator the card can show from the
+    /// saved chat long before the list is in; a send then would be dropped (view-only) and never tried again, so it
+    /// also waits until the app is connected (at most 60 s more).
     static func demoSend(_ send: @escaping () -> Void) {
         #if DEBUG
         guard UserDefaults.standard.bool(forKey: "demoSendPicks"), !demoSent else { return }
         demoSent = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: send)
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            for _ in 0..<120 {
+                if let s = Store.live, s.fetched, !s.offline, s.api != nil { break }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            send()
+        }
         #endif
     }
 
@@ -397,14 +406,7 @@ struct OfflineNote: View {
 /// When an old list is from: the time today ("01:24"), the day and time within the last six days ("Tue 01:24"), else
 /// the date ("24 Nov 01:24", with the year in another year). The saved list can be weeks old when the app was not
 /// opened for that long, and "Tue 01:24" then read as this week's.
-func listTime(_ d: Date, now: Date = Date()) -> String {
-    let cal = Calendar.current
-    let days = abs(cal.dateComponents([.day], from: cal.startOfDay(for: d), to: cal.startOfDay(for: now)).day ?? 0)
-    let f = DateFormatter()
-    f.locale = L10n.shared.locale
-    f.setLocalizedDateFormatFromTemplate(days == 0 ? "HH:mm" : days < 7 ? "EEEHHmm" : cal.component(.year, from: d) != cal.component(.year, from: now) ? "dMMMyyyyHHmm" : "dMMMHHmm")
-    return f.string(from: d)
-}
+func listTime(_ d: Date, now: Date = Date()) -> String { DateText.stamp(d, now: now) }
 
 /// The list on screen is old and no new one is in yet (the app just opened, the network is slow): says from when it
 /// is, in a box like OfflineNote, so the old copy never looks current.

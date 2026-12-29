@@ -13,6 +13,7 @@ export type SendResult = { ok: boolean; messageId?: string; url?: string; to?: s
 export type ComposeInput = { connector?: string; account?: string; to: string; cc?: string; bcc?: string; subject?: string; text: string };
 export type ComposeResult = { ok: boolean; messageId?: string; threadId?: string; url?: string; to?: string[]; error?: string; unsupported?: boolean };
 export const MAX_RECIPIENTS: number;
+export function recipientsError(f: { to?: string; cc?: string; bcc?: string }): string | null;
 export function gmailNew(m: { to?: string; cc?: string; bcc?: string; subject?: string; text?: string }): { raw: string; mime: string; to: string[]; cc: string[]; bcc: string[] };
 export function composeMail(s: ComposeInput, opts?: { fetcher?: typeof fetch; dir?: string }): Promise<ComposeResult>;
 export function sendReply(s: SendInput, opts?: { fetcher?: typeof fetch; dir?: string }): Promise<SendResult>;

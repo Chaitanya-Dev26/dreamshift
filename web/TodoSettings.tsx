@@ -21,7 +21,7 @@ import { undoable } from "./undo.ts";
 import { agoText } from "./ago.ts";
 import { isMultiplayer } from "./team.ts";
 import { SetGroup, SetRow, SetSwitch, SetTitle } from "./Settings.tsx";
-import { useT } from "./i18n.ts";
+import { useT, plural } from "./i18n.ts";
 import { csvText } from "./csvtext.ts";
 import "./css/todo-settings.css";
 
@@ -45,8 +45,8 @@ const SOURCES: { id: Source; label: string; about: string; logo: ReactNode }[] =
 export function importText(tr: ReturnType<typeof useT>, from: string, r: IssueImportResult): string {
   const into = r.groups.length ? tr(" into {groups}", { groups: r.groups.join(", ") }) : "";
   const parts = [
-    r.added ? tr(r.added === 1 ? "{n} new to-do" : "{n} new to-dos", { n: r.added }) : "",
-    r.updated ? tr(r.updated === 1 ? "{n} took the status from {from}" : "{n} took their status from {from}", { n: r.updated, from }) : "",
+    r.added ? plural("{n} new to-do", "{n} new to-dos", r.added, undefined, tr) : "",
+    r.updated ? plural("{n} took the status from {from}", "{n} took their status from {from}", r.updated, { from }, tr) : "",
   ].filter(Boolean);
   if (!parts.length) return tr("Nothing new from {from}: everything open there is here already.", { from });
   return tr("Imported from {from}{into}: {what}.", { from, into, what: parts.join(", ") });
@@ -55,8 +55,8 @@ export function importText(tr: ReturnType<typeof useT>, from: string, r: IssueIm
 /** A run in the list of last runs: when, and what came in. */
 function runLine(tr: ReturnType<typeof useT>, r: Run): string {
   const what = [
-    r.added ? tr(r.added === 1 ? "{n} new to-do" : "{n} new to-dos", { n: r.added }) : "",
-    r.updated ? tr(r.updated === 1 ? "{n} status changed" : "{n} statuses changed", { n: r.updated }) : "",
+    r.added ? plural("{n} new to-do", "{n} new to-dos", r.added, undefined, tr) : "",
+    r.updated ? plural("{n} status changed", "{n} statuses changed", r.updated, undefined, tr) : "",
   ].filter(Boolean);
   return what.length ? what.join(", ") : tr("Nothing new");
 }
@@ -64,7 +64,7 @@ function runLine(tr: ReturnType<typeof useT>, r: Run): string {
 /** A source's state in one line: how many of its to-dos are here and when it last ran. */
 function stateLine(tr: ReturnType<typeof useT>, s: SourceStatus | undefined, about: string): string {
   if (!s || (!s.all && !s.runs.length)) return tr(about);
-  const n = tr(s.open === 1 ? "{n} open to-do" : "{n} open to-dos", { n: s.open });
+  const n = plural("{n} open to-do", "{n} open to-dos", s.open, undefined, tr);
   return s.runs[0] ? `${n} · ${tr("last run {when}", { when: agoText(s.runs[0].at, Date.now()) })}` : n;
 }
 
@@ -175,18 +175,12 @@ function GroupsBlock({ data, error, onReload, flash }: { data: IssueList | null;
     for (const k of Object.keys(f) as (keyof typeof f)[]) (back as Record<string, unknown>)[k] = g[k];
     return undoable(f.name !== undefined && f.name !== g.name ? tr("Renamed the group “{name}”", { name: g.name }) : tr("Changed the group “{name}”", { name: g.name }), () => api.editIssueGroup(g.id, f), () => api.editIssueGroup(g.id, back).then(done)).then(done, (e: Error) => flash(e.message));
   };
-  const remove = (g: IssueGroup) => {
-    const members = (data?.issues ?? []).filter((i) => i.group === g.id).map((i) => i.id);
-    return undoable(
+  const remove = (g: IssueGroup) =>
+    undoable(
       tr("Removed the group “{name}”", { name: g.name }),
       () => api.deleteIssueGroup(g.id),
-      async () => {
-        const n = await api.addIssueGroup({ name: g.name, color: g.color, shared: g.shared, key: g.key });
-        await Promise.all(members.map((id) => api.editIssue(id, { group: n.id })));
-        done();
-      },
+      () => api.restoreIssueGroup(g.id).then(done),
     ).then(() => (setOpen(null), done(), flash(tr("Removed the group “{name}”", { name: g.name }), { undo: true })), (e: Error) => flash(e.message));
-  };
   const add = () => {
     const name = adding.trim();
     if (!name) return;
@@ -440,7 +434,7 @@ function LinearImport({ onDone, flash }: { onDone: () => void; flash: Flash }) {
       {!own && <p className="tds-hint">{tr("With this server's Linear key (it reads the whole workspace). Your own key goes into your Keys as LINEAR_API_KEY.")}</p>}
       <Go>
         <Button variant="primary" busy={busy} disabled={!picked.size} onClick={run}>
-          {busy ? tr("Importing from Linear…") : tr(picked.size === 1 ? "Import from {n} team" : "Import from {n} teams", { n: picked.size })}
+          {busy ? tr("Importing from Linear…") : plural("Import from {n} team", "Import from {n} teams", picked.size)}
         </Button>
       </Go>
     </>
@@ -488,7 +482,7 @@ function GithubImport({ onDone, flash }: { onDone: () => void; flash: Flash }) {
       <p className="tds-hint">{tr("With your own GitHub login. Each repository becomes a group; pull requests stay out.")}</p>
       <Go>
         <Button variant="primary" busy={busy} disabled={!picked.size} onClick={run}>
-          {busy ? tr("Importing from GitHub…") : tr(picked.size === 1 ? "Import from {n} repository" : "Import from {n} repositories", { n: picked.size })}
+          {busy ? tr("Importing from GitHub…") : plural("Import from {n} repository", "Import from {n} repositories", picked.size)}
         </Button>
       </Go>
     </>
@@ -536,7 +530,7 @@ function CsvImport({ onDone, flash }: { onDone: () => void; flash: Flash }) {
   return (
     <>
       <SetGroup foot={tr("An export of Jira, Asana, Trello, ClickUp, Notion, Linear or any table with a title column. Dreamshift finds the columns itself and shows them first.")}>
-        <SetRow label={file ? file.name : tr("CSV file")} status={preview ? tr(preview.rows === 1 ? "{open} open of 1 row, into {groups}." : "{open} open of {rows} rows, into {groups}.", { open: preview.open, rows: preview.rows, groups: preview.groups.join(", ") || "—" }) : file ? tr("Reading the file…") : undefined}>
+        <SetRow label={file ? file.name : tr("CSV file")} status={preview ? plural("{open} open of 1 row, into {groups}.", "{open} open of {rows} rows, into {groups}.", preview.rows, { open: preview.open, rows: preview.rows, groups: preview.groups.join(", ") || "—" }) : file ? tr("Reading the file…") : undefined}>
           <label className="tds-file">
             <input type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values" onChange={(e) => (pick(e.target.files?.[0]), (e.target.value = ""))} />
             <span>{file ? tr("Other file") : tr("Choose a CSV file")}</span>
@@ -563,8 +557,8 @@ function CsvImport({ onDone, flash }: { onDone: () => void; flash: Flash }) {
               </SetGroup>
             )}
             <Go>
-              <Button variant="primary" busy={busy} disabled={!preview.open} onClick={run}>
-                {busy ? tr("Importing…") : tr(preview.open === 1 ? "Import {n} to-do" : "Import {n} to-dos", { n: preview.open })}
+              <Button variant="primary" busy={busy} disabled={!preview.open && !preview.updates} onClick={run}>
+                {busy ? tr("Importing…") : !preview.open && preview.updates ? tr("Import") : plural("Import {n} to-do", "Import {n} to-dos", preview.open)}
               </Button>
             </Go>
           </>

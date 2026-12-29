@@ -6,7 +6,7 @@
 // -word (must not match), from:, to:, cc: (as to:), subject:, is:unread, is:read, is:starred, has:attachment,
 // in:inbox, in:done (in:archive), in:later (in:snoozed), in:anywhere. A value may be quoted: from:"Jane Weber".
 // Gmail's other operators (after:, label:, …) are left to Gmail's own search of the whole mailbox.
-import type { InboxMessage, InboxThread } from "./inbox-rules.ts";
+import { readable, type InboxMessage, type InboxThread } from "./inbox-rules.ts";
 import { fold, foldMap, hitParts } from "./search.ts";
 
 export type InboxSearch = {
@@ -38,7 +38,8 @@ type Token = { raw: string; neg: boolean; key: string | null; value: string };
 export const norm = fold;
 const searchText = (text: string) => fold(text).replace(/ +/g, " ");
 
-const TOKEN = /(-?)(?:([a-z_]+):)?(?:"([^"]*)"?|(\S+))/gi;
+// A space may follow the colon of the Inbox's own operators ("from: anna"); after another word ("Note: …") it ends the word.
+const TOKEN = /(-?)(?:([a-z_]+):(?:(?<=\b(?:from|to|cc|subject|is|has|in):)\s+)?)?(?:"([^"]*)"?|(\S+))/gi;
 /** Operators: the Inbox's own and Gmail's. "re:" or "Note:" is a plain word. */
 const OPERATORS = new Set(["from", "to", "cc", "bcc", "subject", "is", "has", "in", "label", "after", "before", "older", "newer", "older_than", "newer_than", "category", "filename", "larger", "smaller", "size", "list", "deliveredto", "rfc822msgid", "around"]);
 
@@ -176,17 +177,18 @@ export function searchThreads<T extends InboxThread>(threads: T[], q: string | I
 }
 
 /** The words a row marks: every plain word and phrase, and the values of from:, to: and subject:. */
-export const marksOf = (s: InboxSearch) => [...new Set([...s.terms, ...s.from, ...s.to, ...s.subject].filter((v) => v && v !== "me"))];
+export const marksOf = (s: InboxSearch) =>
+  [...new Set([...s.terms, ...[...s.from, ...s.to].filter((v) => v !== "me"), ...s.subject].filter(Boolean))];
 
 /** `text` in parts, the found words marked (`hit`), matched without case and accents. Pure. */
 export const highlight = (text: string, words: string[]) => hitParts(text, words);
 
-/** The row's gray line for a search: the newest message that has a searched word, cut around it ("…around the word"),
- *  or null when none has one (the row shows its usual line). Pure. */
+/** The row's gray line for a search: the newest message that has a searched word, as a person reads it (`readable`), cut
+ *  around it ("…around the word"), or null when none has one (the row shows its usual line). Pure. */
 export function snippetOf(t: Pick<InboxThread, "messages">, words: string[], width = 160): string | null {
   if (!words.length) return null;
   for (const m of [...t.messages].reverse()) {
-    const text = m.text.replace(/\s+/g, " ").trim();
+    const text = readable(m.text).replace(/\s+/g, " ").trim();
     const map = foldMap(text);
     const found = Math.min(...words.map((w) => map.text.indexOf(w)).filter((i) => i >= 0));
     const at = map.from[found];
@@ -194,7 +196,10 @@ export function snippetOf(t: Pick<InboxThread, "messages">, words: string[], wid
     let start = at > 40 ? text.lastIndexOf(" ", at - 30) + 1 || at - 30 : 0;
     // A long unbroken string before the word, such as a tracking URL, puts the nearest space too far back
     // for the window to reach the word: start at the word instead.
-    if (at >= start + width) start = text.lastIndexOf(" ", at) + 1;
+    if (at >= start + width) {
+      const space = text.lastIndexOf(" ", at) + 1;
+      start = at >= space + width ? at : space;
+    }
     return (start > 0 ? "…" : "") + text.slice(start, start + width);
   }
   return null;
@@ -217,12 +222,13 @@ export function gmailQuery(q: string): string {
     .trim();
 }
 
-/** The query Slack's search gets: the plain words, phrases and -words only (Slack's from: wants a member id, and the
- *  Inbox's other operators mean nothing there). Empty: Slack is not asked. Pure. */
-export function slackQuery(q: string): string {
-  return tokens(q)
+/** The query Slack's search gets: words, phrases and the attachment filter (`has:file` in Slack).
+ *  Empty: Slack is not asked. Pure. */
+export function slackQuery(q: string | InboxSearch): string {
+  const s = typeof q === "string" ? parseSearch(q) : q;
+  const parts = s.tokens
     .filter((t) => !t.key && t.value.trim())
-    .map((t) => (t.raw.includes('"') ? `${t.neg ? "-" : ""}"${t.value.replace(/"/g, "")}"` : t.raw))
-    .join(" ")
-    .trim();
+    .map((t) => (t.raw.includes('"') ? `${t.neg ? "-" : ""}"${t.value.replace(/"/g, "")}"` : t.raw));
+  if (s.attachment !== undefined) parts.push(s.attachment ? "has:file" : "-has:file");
+  return parts.join(" ").trim();
 }

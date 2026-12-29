@@ -157,6 +157,19 @@ test('published() reads the parts a command publishes', () => {
   assert.deepEqual(p.branches, ['feat-x', 'b1', 'b2'])
 })
 
+test('published() follows a subshell cd and an env prefix (kit/lib/shellwords.mjs)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ps-sub-'))
+  try {
+    fs.mkdirSync(path.join(dir, 'sub'))
+    fs.writeFileSync(path.join(dir, 'sub', 'msg.txt'), 'from the file')
+    const p = published('(cd sub && GIT_EDITOR=true git commit -F msg.txt)', dir)
+    assert.deepEqual(p.texts.map(t => t.text), ['from the file'])
+    assert.equal(p.dir, path.join(dir, 'sub'))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('CLI: staged diff, commit message and deny-add', () => {
   const dir = repo()
   const dl = path.join(dir, 'deny.txt')
@@ -245,4 +258,13 @@ test('mask: short values hide fully, longer ones keep two characters', () => {
   assert.equal(mask('abcde'), 'ab***')
   assert.equal(mask('abcdefghij'), 'ab********')
   assert.equal(mask('abcdefghijklmno'), 'ab********')
+})
+
+test('a diff of a file whose name has a space is read without the tab git puts after it', () => {
+  // git ends the +++ line with a tab when the name has a space; the name may also be quoted.
+  const plain = ['diff --git a/docs/my notes.md b/docs/my notes.md', '--- /dev/null', '+++ b/docs/my notes.md\t', '@@ -0,0 +1 @@', '+hi'].join('\n')
+  assert.deepEqual([...parseDiff(plain).keys()], ['docs/my notes.md'])
+  const quoted = ['diff --git "a/docs/caf\\303\\251 notes.md" "b/docs/caf\\303\\251 notes.md"', '--- /dev/null', '+++ "b/docs/caf\\303\\251 notes.md"\t', '@@ -0,0 +1 @@', `+mail ${STAFF_EMAIL}`].join('\n')
+  assert.deepEqual([...parseDiff(quoted).keys()], ['docs/café notes.md'])
+  assert.deepEqual(scanDiff(quoted, { config: { ...config, ignore: ['docs/**'] }, deny: null }), [])
 })

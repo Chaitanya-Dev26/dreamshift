@@ -3,7 +3,8 @@
 // Pure functions over one stack event; stackflow.ts stores them and sends the answers. Tested in stack.test.ts.
 import type { Link, Option } from './store.ts';
 import type { CardQuestion } from './cardqa.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
+import { unfinishedCard } from '../web/stack.ts';
 
 /** open: waits for the person. back: the agent brought it back (it needs the person again, `note` says why).
  *  decided: the person picked (sent to the agent once `decision.sent`). running / done / failed: what the agent did with
@@ -345,6 +346,5 @@ export function countStates(s: Stack): Partial<Record<StackState, number>> {
 
 /** What keeps a task from being done: cards still open, picks not sent, or work still running. */
 export function unfinished(s: Stack): StackCard[] {
-  if (s.closed) return [];
-  return s.cards.filter((c) => waiting(c) || c.state === 'running' || (c.state === 'decided' && !c.decision?.sent));
+  return s.closed ? [] : s.cards.filter(unfinishedCard);
 }

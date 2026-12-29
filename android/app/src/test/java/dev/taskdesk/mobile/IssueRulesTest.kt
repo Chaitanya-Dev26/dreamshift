@@ -28,6 +28,16 @@ class IssueRulesTest {
         Issue(id = key, key = key, text = text, status = status, assignee = assignee, priority = priority, order = order, at = at, due = due,
             doneAt = doneAt, updatedAt = updatedAt, labels = labels, notes = notes, group = group, creator = creator)
 
+    /** web/issues.test.ts: the new to-do page closes only once the add went through; a failed add (a 503) keeps it
+     *  open with the typed title. */
+    @Test fun addThenCloseKeepsThePageWhenAddingFails() {
+        var closed = false
+        assertFalse(IssueRules.addThenClose("503 Service Unavailable") { closed = true })
+        assertFalse("a failed add keeps the page and its title", closed)
+        assertTrue(IssueRules.addThenClose(null) { closed = true })
+        assertTrue(closed)
+    }
+
     @Test fun lanes() {
         // server/issues.test.ts
         assertEquals(IssueRules.Lane.BACKLOG, IssueRules.laneOf("backlog", null))
@@ -295,6 +305,28 @@ class IssueRulesTest {
         assertTrue(l.issues.all(IssueRules::forPeople))
         val added = json.decodeFromString(Issue.serializer(), Demo.handle("/api/issues", "POST", """{"title":"New one","tidy":true}"""))
         assertEquals("I-1", added.key)
+    }
+
+    /** web/issues.cases.json `groupKeys` and `cleanNames`: a new group's key and the names of tags and groups, shared
+     *  with the web (web/issues.test.ts) and the iPhone (IssueRulesTests). */
+    @Test fun sharedKeyAndNameCases() {
+        val root = json.parseToJsonElement(javaClass.classLoader!!.getResource("issues.cases.json")!!.readText()).jsonObject
+        for (c in root["groupKeys"]!!.jsonObject["cases"]!!.jsonArray.map { it.jsonObject }) {
+            val name = c["name"]!!.jsonPrimitive.content
+            assertEquals(name, c["key"]!!.jsonPrimitive.content, IssueRules.groupKeyFor(name, c["taken"]!!.jsonArray.map { it.jsonPrimitive.content }))
+        }
+        for (c in root["cleanNames"]!!.jsonObject["cases"]!!.jsonArray.map { it.jsonObject }) {
+            val text = c["text"]!!.jsonPrimitive.content
+            val max = if (c["kind"]!!.jsonPrimitive.content == "label") 30 else 40
+            assertEquals(text, (c["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content, IssueRules.cleanName(text, max))
+        }
+        for ((k, valid) in root["groupKeyChecks"]!!.jsonObject["keys"]!!.jsonObject) assertEquals(k, valid.jsonPrimitive.boolean, IssueRules.isGroupKey(k))
+        val colors = root["nextColors"]!!.jsonObject
+        assertEquals(colors["colors"]!!.jsonArray.map { it.jsonPrimitive.content }, IssueRules.GROUP_COLORS)
+        for (c in colors["cases"]!!.jsonArray.map { it.jsonObject }) {
+            val used = c["used"]!!.jsonArray.map { it.jsonPrimitive.content }
+            assertEquals("${used.size}", c["color"]!!.jsonPrimitive.content, IssueRules.nextColor(used))
+        }
     }
 
     /** web/issues.cases.json `blockers`: waiting, ready and Won't do, the keys it waits for, loops and the picker's

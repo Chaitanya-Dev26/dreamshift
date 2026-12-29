@@ -15,15 +15,15 @@ import { slashList } from '../web/slash.ts';
 import { shellBlocks } from './phoneterminal.ts';
 import { isPlanTool } from '../web/plan.ts';
 import { THINK_PHONE_MAX } from './thinking.ts';
-import { cut, isThinking, QUIET_TOOLS, toolArgs, toolItem } from '../web/toolitem.ts';
-import { DATA_DIR, eventsVersion, getEvents, getTask, isHiddenTask, listTasks, ownerOnlyTask, shownTasks, tasksVersion, type ChatEvent, type Task } from './store.ts';
+import { isThinking, QUIET_TOOLS, toolArgs, toolItem } from '../web/toolitem.ts';
+import { DATA_DIR, getTask, isHiddenTask, listTasks, ownerOnlyTask, shownTasks, tasksVersion, type ChatEvent, type Task } from './store.ts';
 import { fixedBotShown } from './fixedbots.ts';
 import { archiveCounts, archivePage, archiveQuery, forPhone, listOf, PHONE_RECENT_ARCHIVE, phoneTask, slimTask, withoutArchive } from './tasklist.ts';
 import { can, isAdmin } from './authz.ts';
-import { LOCAL_CTX, byAgent, type Ctx } from './ctx.ts';
+import { LOCAL_CTX, byAgent, byHand, type Ctx } from './ctx.ts';
 import { tcpFromThisMachine } from './identity.ts';
 import { mobileCtx } from './localctx.ts';
-import { getPerson, isMultiplayer, listPeople } from './people.ts';
+import { getPerson, isMultiplayer, listPeople, onPersonAdded } from './people.ts';
 import { isLocalBrowserPath, LEGACY_PREVIEW_PREFIX, localBrowserAccess, serveLocalBrowser } from './localbrowser.ts';
 import { AVATAR_PATH, serveAvatar } from './avatars.ts';
 import { ICON_PREFIX, serveBuiltinIcon, serveIcon } from './connectoricons.ts';
@@ -31,7 +31,8 @@ import { isServer } from './mode.ts';
 import { RESTART_HEADER, restartHeader } from './serverupdate.ts';
 import { meshConfig } from './mesh.ts';
 import { SHARE_PREFIX, servePhoneShare } from './meshshare.ts';
-import { failed, jsonCached, jsonListBy, jsonVersioned, listDelta, requestUrl } from './routes/router.ts';
+import { failed, json, jsonCached, jsonListBy, listDelta, readBody, requestUrl } from './routes/router.ts';
+import { isThisMachine } from '../kit/lib/localaddr.mjs';
 import { toWire } from './publictask.ts';
 import { closeStreamsFor, openStream, recheckStreams } from './mobilestream.ts';
 import { idempotent, IDEMPOTENT_SERVER_HEADER, tapBody } from './idempotency.ts';
@@ -43,7 +44,8 @@ import { readableConnectorError } from './vaulterrors.ts';
 import { kitText } from './kit.ts';
 import { isSealed } from './sealed.ts';
 import { deleteItem, isOwnVault, itemView, phoneVaultsOf, putSealedItem, resealForPhone, restoreItem, setLevel, setKeepMac, macKeepNeeds } from './pwstore.ts';
-import { macSignedKey, failLogin, retryLogin, approveLogin, answerRemint, claimLogin, checkFreeToken, checkOneVault, phoneKeyOf, slugOf, vaultsOf, denyLogin, endLogin, macKeyOf, notePairing, phoneView, putVault, removeMacKey, removeVault, setMacKey, setPhoneKey, setPhoneList, setPhoneToken, vaultInfo } from './sitelogins.ts';
+import { mintHolds } from './connseal.ts';
+import { macSignedKey, failLogin, retryLogin, approveLogin, answerRemint, startRemint, claimMint, checkFreeToken, checkOneVault, phoneKeyOf, slugOf, vaultsOf, denyLogin, endLogin, macKeyOf, notePairing, phoneView, putVault, removeMacKey, removeVault, setMacKey, setPhoneKey, setPhoneList, setPhoneToken, vaultInfo } from './sitelogins.ts';
 import { dismissAllOnMac } from './loginsonmac.ts';
 /** The channel id of the person's default computer (the one the phone pairs with), or null. */
 const defaultNode = (person: string | null) => {
@@ -55,8 +57,11 @@ import { approveSms, denySms, smsView } from './smscode.ts';
 import { approveOnPhone, forgetOnMac } from './itemsonmac.ts';
 import { computerPlatform, macGuardShown, macHasCap, macStatus, resolveMac } from './macchannel.ts';
 import { approveMacGrant, denyMacGrant, endMacGrant, macGrantsOf, pairBegin, pairMac, unpairMac, unpairQueued } from './macguard.ts';
-import { foldEventsForWire, itemOptsOf, withItems, type WithItemsOptions } from '../shared/items/chatitem.ts';
-import { foldSteps } from './foldedchat.ts';
+import { withItems, type WithItemsOptions } from '../shared/items/chatitem.ts';
+import type { ChatItem } from '../shared/contracts/chatitem.gen.ts';
+import { ITEM_PARAM, ITEM_SHAPE, itemOnlyEvents } from './phoneitems.ts';
+import { clipDots } from '../shared/text/clip.ts';
+import { answerEvents } from './eventsroute.ts';
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: Ctx) => unknown;
 type ApiHandler = (ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, url: URL) => unknown;
@@ -71,7 +76,7 @@ const phoneTasksFor = (ctx: Ctx) => [...shownTasks(), ...listTasks().filter((t) 
 function listedTask(t: Task, compact: boolean, now = Date.now()) {
   const s = compact ? phoneTask(t, now) : slimTask(t);
   const preview = previewOf(t);
-  // The apps up to 0.5.0 read these pages as `previews` and open only /preview/ addresses. Goes after 2027-06-30.
+  // The apps up to 0.5.0 read these pages as `previews` and open only /preview/ addresses. COMPAT-UNTIL 2027-07-01: phone apps up to 0.5.0
   const previews = s.localBrowserPages?.map((p) => ({ ...p, url: p.url.replace(/^\/local-browser\//, LEGACY_PREVIEW_PREFIX) }));
   return { ...s, ...(preview ? { preview } : {}), ...(previews ? { previews } : {}) };
 }
@@ -111,12 +116,15 @@ const UPLOAD_LIMIT = 50 * 1024 * 1024;
 const IMPORT_LIMIT = 45 * 1024 * 1024;
 /** Shared notification sounds (routes/sounds.ts enforces exact 1 MB SOUND_MAX with a friendly message). */
 const SOUND_LIMIT = 2 * 1024 * 1024;
+/** A CSV of to-dos (Settings › To-dos › Import): routes/issues.ts reads up to 8 MB. */
+const CSV_LIMIT = 8 * 1024 * 1024;
 /** The largest request body the listener takes for a path (exported for tests). */
 export function bodyLimitOf(pathname: string): number {
   if (pathname === '/api/dictate' || pathname === '/api/voice') return AUDIO_LIMIT;
   if (pathname === '/api/upload') return UPLOAD_LIMIT;
   if (pathname === '/api/sounds') return SOUND_LIMIT;
   if (pathname === '/api/passwords/import' || pathname === '/api/passwords/preview') return IMPORT_LIMIT;
+  if (pathname === '/api/issues/import/csv') return CSV_LIMIT;
   return BODY_LIMIT;
 }
 
@@ -138,8 +146,8 @@ export function mobileToken(): string {
 }
 
 /** Multiplayer: the pairing token of one person (<DATA_DIR>/mobile-tokens/<person>, 0600); an existing one is kept.
- *  The service makes one for everyone in people.json when the listener starts (ensureMobileTokens); the pairing
- *  script shows it as a QR code for that person's phone. */
+ *  The service makes one for everyone in people.json when the listener starts (ensureMobileTokens) and for a person
+ *  added later (onPersonAdded); the pairing script shows it as a QR code for that person's phone. */
 export function mobileTokenFor(personId: string): string {
   if (!PERSON_ID.test(personId) || !getPerson(personId)) throw new Error(`No person "${personId}" in people.json.`);
   const file = path.join(TOKENS_DIR, personId);
@@ -258,10 +266,10 @@ export async function mobileCtxFor(req: http.IncomingMessage, localCtx = mobileC
 export function phoneToken(ctx: Ctx): { ok: true; token: string } | { ok: false; status: number; error: string } {
   if (process.env.TASKDESK_MOBILE === '0') return { ok: false, status: 409, error: 'The phone listener is off on this server (TASKDESK_MOBILE=0).' };
   if (isMultiplayer()) {
-    if (!ctx.person || ctx.actor.kind !== 'person' || ctx.actor.person !== ctx.person || !getPerson(ctx.person)) return { ok: false, status: 403, error: 'Forbidden' };
+    if (!ctx.person || !byHand(ctx) || ctx.actor.person !== ctx.person || !getPerson(ctx.person)) return { ok: false, status: 403, error: 'Forbidden' };
     return { ok: true, token: mobileTokenFor(ctx.person) };
   }
-  if (ctx.person !== null || ctx.via) return { ok: false, status: 403, error: 'Forbidden' };
+  if (ctx.person !== null || byAgent(ctx)) return { ok: false, status: 403, error: 'Forbidden' };
   return { ok: true, token: mobileToken() };
 }
 
@@ -270,7 +278,7 @@ export function phoneToken(ctx: Ctx): { ok: true; token: string } | { ok: false;
  *  it here (POST /api/mobile/token, routes/mobile.ts) and then talks to `target`, the phone listener on the network
  *  (issue TAS-291: the phone sets up a new server on its own). Pure but for the token; tests mobiletoken.test.ts. */
 export function phoneTokenReply(ctx: Ctx, mobileTarget: string | null): { status: number; body: Record<string, unknown> } {
-  if (ctx.actor.kind === 'agent' || ctx.via) return { status: 403, body: { error: 'Only the person\'s own phone asks for its token.' } };
+  if (byAgent(ctx)) return { status: 403, body: { error: 'Only the person\'s own phone asks for its token.' } };
   const r = phoneToken(ctx);
   if (!r.ok) return { status: r.status, body: { error: r.error } };
   if (!mobileTarget) return { status: 409, body: { error: NO_NETWORK } };
@@ -296,23 +304,15 @@ export function pairReply(ctx: Ctx, opts: { server: boolean; mesh: boolean }): {
 }
 
 /** Only the network's node on this machine may talk to the listener (it binds 127.0.0.1 only anyway). */
-function fromLoopback(req: http.IncomingMessage): boolean {
-  const a = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
-  return a === '127.0.0.1' || a === '::1';
-}
-
-function json(res: http.ServerResponse, status: number, body: unknown) {
-  res.writeHead(status, { 'content-type': 'application/json' });
-  res.end(toWire(body));
-}
+const fromLoopback = (req: http.IncomingMessage): boolean => isThisMachine(req.socket.remoteAddress ?? '');
 
 /** Chat events for the phone: tool calls without their (large) input and output. Each keeps the item model (act,
  *  label, icon, source; web/toolitem.ts) and, for the opened step, its arguments as short `kv` lines ({k, v, d, label}: nested values indented, a step list's steps as labels), its command
  *  (`cmd`) and the start of its output (`result`); `running` while it has no result yet; `quiet` for the plan's
  *  bookkeeping and tool loading, which no app shows as a step. The phone apps show the step list from Task.plan; the
  *  step list's tools still keep their input (small) as `args` for older phone apps, which build the steps themselves
- *  (web/plan.ts; until 2027-06-30, then `args` goes). */
-export function slimEvents(list: ChatEvent[], opts: WithItemsOptions = {}) {
+ *  (web/plan.ts; then `args` goes). COMPAT-UNTIL 2027-07-01: older phone apps that build steps from args */
+export function slimEvents(list: ChatEvent[], opts: WithItemsOptions = {}, whole = false) {
   // Rewound events (`hidden`) are gone from the conversation: the web hides them too.
   const visible = list.filter((e) => !(e as { hidden?: boolean }).hidden);
   // The typed item (shared/items/chatitem.ts) next to the older fields, made from the whole event with `requestStatus`
@@ -320,8 +320,22 @@ export function slimEvents(list: ChatEvent[], opts: WithItemsOptions = {}) {
   const enriched = withItems(visible, { ...opts, outputMax: RESULT_MAX, thinkMax: THINK_PHONE_MAX });
   return enriched.map((e) => {
     const slim = slimEvent(e);
-    return e.item ? { ...slim, item: e.item } : slim;
+    // `whole`: the item with its text, for an app that reads the item (phoneitems.ts leaves the event's copy out).
+    return e.item ? { ...slim, item: whole ? e.item : sentOnce(e.item, slim) } : slim;
   });
+}
+
+/** An item's `text` and `summary` repeat the event's own fields (a Bot's wake-up prompt: 6 KB twice in every row of
+ *  its chat). Builds without `?item=1` read both from the event, never from the item, and their generated decoders
+ *  read a missing one as '' (since the first ChatItem build), so the copy is left out when it is the same. */
+function sentOnce(item: ChatItem, slim: object): ChatItem {
+  const ev = slim as Record<string, unknown>;
+  const it = item as Record<string, unknown>;
+  const same = (['text', 'summary'] as const).filter((k) => typeof it[k] === 'string' && it[k] === ev[k]);
+  if (!same.length) return item;
+  const rest = { ...it };
+  for (const k of same) delete rest[k];
+  return rest as ChatItem;
 }
 /** What a phone gets of one event: a tool's step without its whole input and output. */
 function slimEvent(e: ChatEvent) {
@@ -355,14 +369,13 @@ function slimEvent(e: ChatEvent) {
     // A subagent's step: its progress (web/stepsub.ts), the summary already cut.
     ...(e.sub ? { sub: e.sub } : {}),
   };
-  // cut, not slice: half an emoji at the end is invalid text for the phone apps' decoders.
-  if (isPlanTool(e.name)) return { ...slim, args: cut(e.input, 4000), ...(typeof e.result === 'string' ? { result: cut(e.result, 300) } : {}) };
+  if (isPlanTool(e.name)) return { ...slim, args: clipDots(e.input, 4000), ...(typeof e.result === 'string' ? { result: clipDots(e.result, 300) } : {}) };
   const a = toolArgs(e);
   return {
     ...slim,
-    kv: a.args.slice(0, KV_MAX).map((r) => ({ ...r, v: cut(r.v, KV_VALUE_MAX) })),
-    ...(a.command ? { cmd: cut(a.command, 1000) } : {}),
-    ...(typeof e.result === 'string' ? { result: cut(e.result, isThinking(e) ? THINK_PHONE_MAX : RESULT_MAX) } : {}),
+    kv: a.args.slice(0, KV_MAX).map((r) => ({ ...r, v: clipDots(r.v, KV_VALUE_MAX) })),
+    ...(a.command ? { cmd: clipDots(a.command, 1000) } : {}),
+    ...(typeof e.result === 'string' ? { result: clipDots(e.result, isThinking(e) ? THINK_PHONE_MAX : RESULT_MAX) } : {}),
   };
 }
 /** What a phone gets of an opened step: at most this many arguments, each cut, and the start of the output. */
@@ -370,7 +383,7 @@ const KV_MAX = 30;
 const KV_VALUE_MAX = 240;
 const RESULT_MAX = 1500;
 
-const TASK_ACTIONS = new Set(['reply', 'react', 'send-now', 'cancel-queued', 'explain', 'next', 'todo', 'archive', 'unarchive', 'stop', 'resume', 'start-now', 'compact', 'clear', 'remind', 'unremind', 'place', 'card-command', 'stack-pick', 'stack-undo', 'stack-flush', 'stack-close', 'stack-ask',
+const TASK_ACTIONS = new Set(['reply', 'react', 'send-now', 'cancel-queued', 'explain', 'next', 'todo', 'archive', 'unarchive', 'restore', 'stop', 'resume', 'start-now', 'compact', 'clear', 'remind', 'unremind', 'place', 'card-command', 'stack-pick', 'stack-undo', 'stack-flush', 'stack-close', 'stack-ask',
   // One chat only. routes/tasks.ts checks its normal write right per action and handover.ts checks the owner.
   'delete', 'rewind-preview', 'rewind', 'fork', 'side', 'context', 'slash', 'handover',
   // A Bot from the phone (docs/bots.md): its settings and End Bot, work list and routines.
@@ -445,6 +458,10 @@ export function allowed(method: string, parts: string[]): boolean {
   if (parts[1] === 'tasks' && parts.length === 4 && parts[3] === 'linear') return method === 'GET';
   // Who the phone acts as and the people on a shared server (owners and authors in the list and chat).
   if ((parts[1] === 'me' || parts[1] === 'people') && parts.length === 2) return method === 'GET';
+  // Closing the one-time notice of a shared server (teammates read your chats; their messages wait for your OK).
+  if (parts[1] === 'me' && parts.length === 3 && parts[2] === 'shared-chats-seen') return method === 'POST';
+  // The chats that need the person, for the desktop app's watcher of a server it does not show (electron/watch.cjs).
+  if (parts[1] === 'me' && parts.length === 3 && parts[2] === 'needs-you') return method === 'GET';
   // The Bots section and a Bot's stat tiles (hiring stays on the web; a Bot's settings are task actions below).
   if (parts[1] === 'bots' && parts.length === 3) return (method === 'GET' && parts[2] === 'templates') || (method === 'POST' && parts[2] === 'brief');
   if (parts[1] === 'bots' && parts.length === 2) return method === 'GET';
@@ -500,9 +517,11 @@ export function allowed(method: string, parts: string[]): boolean {
   if (parts[1] === 'usage' && parts.length === 3 && parts[2] === 'plan') return method === 'POST';
   // The models of every provider (ids and labels only): the model picker of a new task and of a task.
   if (parts[1] === 'models' && parts.length === 2) return method === 'GET';
-  // The limit row of a task (pending 'limit'): put an account first ("Switch account") and, for a login Claude
-  // rejected, start the automatic re-login (relogin.ts). The routes check who may use or manage the account.
+  // The limit row of a task (pending 'limit'): put an account first ("Switch account"). The routes check who may use
+  // or manage the account.
   if (parts[1] === 'accounts' && parts.length === 3 && parts[2] === 'switch') return method === 'POST';
+  // Older phone builds started the automatic re-login here; it now answers with the way to Settings › AI providers.
+  // COMPAT-UNTIL 2027-07-05: phone builds before the Claude sign-in form
   if (parts[1] === 'accounts' && parts.length === 4 && parts[3] === 'relogin') return method === 'POST' && parts[2] !== 'add';
   // Settings › AI providers, a Claude account's menu as on the web (ModelsPage.tsx): Check again, Usage cap, Sharing,
   // Remove, and the person's own order (Move up / Move down). The routes check who may (its owner or an admin; sharing
@@ -675,43 +694,10 @@ export function allowed(method: string, parts: string[]): boolean {
   return false;
 }
 
-class TooLargeError extends Error {
-  constructor() {
-    super('Too large');
-  }
-}
-
-function readJson(req: http.IncomingMessage, limit = 16 * 1024): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    let overflow = false;
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => {
-      if (overflow) return;
-      size += c.length;
-      if (size > limit) {
-        overflow = true;
-        chunks.length = 0;
-        return reject(new TooLargeError());
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      if (overflow) return;
-      try {
-        const v = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
-        resolve(v && typeof v === 'object' ? (v as Record<string, unknown>) : {});
-      } catch {
-        reject(new Error('Bad JSON'));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
 /** Push notifications (push.ts): register this phone's device token, forget it (unpair), send a test. */
 async function pushRoute(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, action: string | undefined) {
-  const body = await readJson(req);
+  // Not JSON (400) or too large (413): answered by the listener's catch (router.ts failed, json).
+  const body = await readBody(req, 16 * 1024);
   if (action === undefined) {
     try {
       const r = await registerPhone(body, ctx.person);
@@ -745,12 +731,12 @@ export async function vaultRoute(ctx: Ctx, req: http.IncomingMessage, res: http.
       const queued = unpairQueued(ctx.person);
       const platform = new URL(req.url ?? '/', 'http://x').searchParams.get('platform') === 'android' ? 'android' : 'ios';
       // With an ETag (router.ts jsonCached): the approval popup polls it while the app is open, mostly unchanged (a 304).
-      return jsonCached(req, res, { providers: providers(process.env, platform), accounts: allAccountsOf(person), grants: grantsOf(person).filter((x) => !(x.linked && x.state === 'pending')), logins: isServer() ? { ...phoneView(person), macKeep: macKeepNeeds(person) } : null, sms: isServer() ? smsView(person) : [], mac: { connected: macStatus(ctx.person).online, paired: (g?.paired ?? false) && !(queued && !g?.live), on: g?.on ?? false, phone: g?.phone ?? null, unpairQueued: queued, setOnMac: macHasCap(ctx.person, 'guard-set'), id: g?.mac ?? null, grants: macGrantsOf(ctx.person), pair2: macHasCap(ctx.person, 'guard-pair2'), loginsMac: isServer() ? macSignedKey(person) : null, platform: computerPlatform(ctx.person) ?? 'mac' } });
+      return jsonCached(req, res, { providers: providers(process.env, platform), accounts: allAccountsOf(person), grants: grantsOf(person).filter((x) => !(x.linked && x.state === 'pending')), logins: isServer() ? { ...phoneView(person), hold: mintHolds(person), macKeep: macKeepNeeds(person) } : null, sms: isServer() ? smsView(person) : [], mac: { connected: macStatus(ctx.person).online, paired: (g?.paired ?? false) && !(queued && !g?.live), on: g?.on ?? false, phone: g?.phone ?? null, unpairQueued: queued, setOnMac: macHasCap(ctx.person, 'guard-set'), id: g?.mac ?? null, grants: macGrantsOf(ctx.person), pair2: macHasCap(ctx.person, 'guard-pair2'), loginsMac: isServer() ? macSignedKey(person) : null, platform: computerPlatform(ctx.person) ?? 'mac' } });
     }
     // Dreamshift's own vaults (pwstore.ts): the phone reads them itself (its keep copy of each vault's key, Face ID).
     if (parts.length === 3 && parts[2] === 'passwords' && method === 'GET') return json(res, 200, { person, vaults: phoneVaultsOf(person) });
     if (method !== 'POST') return json(res, 404, { error: 'Not found' });
-    const body = await readJson(req, BODY_LIMIT);
+    const body = await readBody(req, BODY_LIMIT);
     // Changes from the phone: the secret fields come sealed to the vault's key; a lower level needs the vault's key,
     // which only the phone can open (its keep copy), handed over for this one change.
     if (parts[2] === 'passwords' && parts.length === 4) {
@@ -868,13 +854,15 @@ export async function vaultRoute(ctx: Ctx, req: http.IncomingMessage, res: http.
       // A sealed connector's sign-in (docs/security-model.md "Connector sign-ins: the device mints the access token"):
       // the claim after Face ID, before the phone refreshes; later in the approval a refresh the server asked for.
       if (parts.length === 5 && parts[4] === 'claim') {
-        const g = claimLogin(person, parts[3], body.rev, 'phone', 'phone');
-        return json(res, 200, { grant: { id: g.id, state: g.state } });
+        const { grant: g, mint } = await claimMint(person, parts[3], body.rev, 'phone', 'phone', 'phone');
+        return json(res, 200, { grant: { id: g.id, state: g.state }, ...(mint ? { mint } : {}) });
       }
       if (parts.length === 5 && parts[4] === 'minted') return json(res, 200, { ok: answerRemint(person, parts[3], 'phone', body) });
+      // Before a later refresh: only while the server still waits for it (a push or a poll can come late).
+      if (parts.length === 5 && parts[4] === 'remint-start') return json(res, 200, { ok: startRemint(person, parts[3], 'phone') });
       // Face ID passed but the phone could not do it (1Password, the network, the app): ended with why, never denied.
       if (parts.length === 5 && parts[4] === 'fail') {
-        const g = failLogin(person, parts[3], body.error, 'phone');
+        const g = failLogin(person, parts[3], body.error, 'phone', undefined, 'phone', body);
         return json(res, 200, { grant: { id: g.id, state: g.state, error: g.error ?? g.result?.error ?? null }, retry: g.retry !== false && g.kind !== 'change' });
       }
       // The person's "Try again" after a failure: the same request once more (a new id the phone then shows).
@@ -887,7 +875,7 @@ export async function vaultRoute(ctx: Ctx, req: http.IncomingMessage, res: http.
       return json(res, 404, { error: 'Not found' });
     }
     // No new account on the phone (vault.ts PHONE_ACCOUNTS_UNTIL): Google and Microsoft sign in on the server, in
-    // Settings › Connectors. An older app that still offers "Add" gets the way there.
+    // Settings › Connectors. An older app that still offers "Add" gets the way there. COMPAT-UNTIL 2027-07-05: apps that still offer Add account
     if (parts.length === 3 && parts[2] === 'accounts') return json(res, 410, { error: 'Google and Microsoft accounts are added in Settings › Connectors now: their sign-in stays on the server, and "Asks you" still asks here first.' });
     if (parts.length === 4 && parts[2] === 'accounts' && parts[3] === 'remove') {
       // A kit connector at "Asks you" is not the phone's to remove: its level is set in Settings › Connectors.
@@ -910,12 +898,6 @@ export async function vaultRoute(ctx: Ctx, req: http.IncomingMessage, res: http.
     }
     return json(res, 404, { error: 'Not found' });
   } catch (e) {
-    if (e instanceof TooLargeError) {
-      // The rest of a chunked body may still be coming: answer, then close the socket instead of reading it all.
-      res.shouldKeepAlive = false;
-      res.once('finish', () => req.destroy());
-      return json(res, 413, { error: e.message });
-    }
     return json(res, 400, { error: (e as Error).message });
   }
 }
@@ -1008,18 +990,20 @@ export function mobileHandler(api: ApiHandler, media: Handler, localCtx = mobile
           const task = getTask(parts[2]);
           // Same rule as the web's events route: the WhatsApp chat is its owner's alone (authz.ts `can`).
           if (!task || !can(ctx, task, 'read')) return json(res, 404, { error: 'No such chat' });
-          const opts = itemOptsOf(task);
-          const fold = url.searchParams.get('fold');
-          const folded = url.searchParams.get('folded') === '1';
-          const stateTag = `${task.busy ? 1 : 0}.${task.status}`;
-          const tag = `mev.${eventsVersion(task.id)}.${task.owner ?? ''}.${stateTag}.${folded ? 'f' : ''}.${fold ?? ''}`;
-          // gzipped with an ETag of the chat's version: the open chat polls every 2.5 s and mostly gets a 304, which
-          // costs nothing (the body is built only when the chat changed).
-          if (fold) return void jsonVersioned(req, res, tag, () => foldSteps(task, fold, slimEvents));
-          return void jsonVersioned(req, res, tag, () => {
-            const slim = slimEvents(getEvents(task.id), opts);
-            return folded ? foldEventsForWire(slim, opts) : slim;
-          });
+          // The web's handler (eventsroute.ts) in the phone's shape (slimEvents): `?limit=N` the chat's end
+          // ({events, older, from, version}; store.ts eventsPage brings the open cards and every unfinished decision
+          // stack along), `&before=<event id>` the page before that event as the person scrolls up, `&since=<version>`
+          // only what changed (the poll; an older server ignores it and answers the page). A Bot's chat of 37k events
+          // was 20 MB for the phone to download and decode at every change, its page ~0.2 MB gzipped at every change.
+          // gzipped with an ETag of the chat's version: an unchanged chat answers 304 before anything is built.
+          // `&item=1`: the app reads the item, so each event goes once, as its item plus what the item does not carry
+          // (phoneitems.ts); an app without it gets the older shape (the event's fields with the item next to them).
+          // Every build since iPhone 2579 / Android 574 sends it; the older shape goes with issue #8671.
+          // COMPAT-UNTIL 2027-07-05: phone builds before item=1 (iPhone below 2579, Android below 574)
+          const item = url.searchParams.get(ITEM_PARAM) === ITEM_SHAPE;
+          if (!item) return void answerEvents(req, res, task, url.searchParams, { shape: slimEvents, tag: 'mev' });
+          const shape = (l: ChatEvent[], o: WithItemsOptions) => slimEvents(l, o, true);
+          return void answerEvents(req, res, task, url.searchParams, { shape, tag: `mev${ITEM_SHAPE}`, out: itemOnlyEvents });
         }
         // The push stream (mobilestream.ts): Server-Sent Events that say when the list or a chat changed, so the app
         // loads them then instead of polling; only about tasks this person may read.
@@ -1035,6 +1019,9 @@ export function mobileHandler(api: ApiHandler, media: Handler, localCtx = mobile
         // A key's value (Keys › Show/Copy) is a read with nothing to repeat: it skips the kept answers, so the value is
         // never held in memory for a repeat.
         // Terminal snapshots are reads with the session key in the body. Never retain their output for a retry.
+        // Push and the vault (approve, deny, pairing, passwords) exist only here and are the person's own phone: never an
+        // agent, also not a local one that read the shared token (mobileCtxFor judges it like any local caller).
+        if (parts[0] === 'api' && (parts[1] === 'push' || parts[1] === 'vault') && byAgent(ctx)) return json(res, 403, { error: 'Forbidden' });
         if (isRevealPath(parts) || (parts[1] === 'tasks' && parts[3] === 'phone-terminal-read')) return allowed(method, parts) ? api(ctx, req, res, url) : json(res, 404, { error: 'Not found' });
         return idempotent(ctx.person ?? '', req, res, () => {
           if (parts[0] === 'api' && parts[1] === 'push' && parts.length <= 3 && method === 'POST') return pushRoute(ctx, req, res, parts[2]);
@@ -1105,10 +1092,12 @@ export function startMobile(api: ApiHandler, media: Handler, liveView?: LiveView
   // The Dreamshift network (mesh.ts) is the phone's only way in: its node is userspace (no address on this machine), and
   // its `serve` forwards the phone port to 127.0.0.1. Without it (a computer, a server without the network): no phone.
   if (!meshConfig()) return;
-  // Make the tokens now, the pairing script reads them. Single-user: the shared one. Multiplayer: one per person
-  // (people.json is read once at startup, so a new person gets theirs on the next restart).
-  if (isMultiplayer()) ensureMobileTokens();
-  else mobileToken();
+  // Make the tokens now, the pairing script reads them. Single-user: the shared one. Multiplayer: one per person, and
+  // one for a person added while the service runs (people.ts onPersonAdded).
+  if (isMultiplayer()) {
+    ensureMobileTokens();
+    onPersonAdded((p) => void mobileTokenFor(p.id));
+  } else mobileToken();
   const loop = http.createServer(mobileHandler(api, media));
   if (liveView) loop.on('upgrade', mobileUpgrade(liveView));
   loop.on('error', (err) => {

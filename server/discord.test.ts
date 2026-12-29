@@ -163,6 +163,16 @@ test('button labels keep emoji whole at the 80-character limit', async () => {
   assert.equal(body.components[0].components[0].label, `1. ${'a'.repeat(76)}`);
 });
 
+test('a table padded past 2000 characters goes out in parts Discord takes, the buttons on the last', async () => {
+  calls.length = 0;
+  const table = `| When | What |\n|---|---|\n| Mon | ${'x'.repeat(150)} |\n${'| Tue | Standup |\n'.repeat(12)}`;
+  await dc.discordChannel.send(null, { parts: [dc.toDiscord(table)], media: [], choices: [{ label: 'Yes' }], card: 'abc123' });
+  const sent = posted().map((c) => c.body as { content: string; components?: unknown });
+  assert.ok(sent.every((b) => b.content.length <= 2000), `lengths ${sent.map((b) => b.content.length)}`);
+  assert.ok(sent.every((b) => b.content.startsWith('```\n') && b.content.endsWith('\n```')));
+  assert.deepEqual(sent.map((b) => !!b.components), [false, true]);
+});
+
 test('a server message to the bot (a mention, or in a small private server) gets one DM pointer; others get nothing', async () => {
   calls.length = 0;
   const G = { guild_id: '800000000000000001', channel_id: '810000000000000001' };
@@ -234,6 +244,23 @@ test('direct messages sent while Dreamshift was away run on the next session, in
   assert.deepEqual(texts().slice(0, -1), ['Dreamshift was away. Your messages from more than 24 hours ago did not run: send them again if you still need them.', 'Stopped.', 'OK, the next message starts a fresh chat.']);
 });
 
+test('a user taken off the list gets nothing more, even when they wrote last', async () => {
+  const { say } = await import('./channels.ts');
+  const DM2 = '400000000000000002';
+  const to = (channel: string) => calls.filter((c) => c.method === 'POST' && c.route === `/channels/${channel}/messages`);
+  dc.setDiscordAllow(null, [ADA, ZED]);
+  calls.length = 0;
+  event('MESSAGE_CREATE', { id: '950000000000000001', channel_id: DM2, author: { id: ZED, username: 'zed' }, content: 'help', type: 0 });
+  await until('the second user got the help', () => to(DM2).length > 0, 3000);
+  dc.setDiscordAllow(null, [ADA]);
+  calls.length = 0;
+  await say(null, 'Morning briefing', []);
+  assert.equal(to(DM2).length, 0, 'nothing goes to the removed user');
+  // The person writes again: the chat answers there.
+  dm(ADA, 'help', { id: '950000000000000002' });
+  await until('the person got the help', () => to(DM).length > 0, 3000);
+});
+
 test('the allowlist takes user ids only', () => {
   assert.throws(() => dc.setDiscordAllow(null, ['@ada']), /17 to 20 digits/);
   assert.deepEqual(dc.setDiscordAllow(null, [ADA, ` ${ADA} `]).allow, [ADA]);
@@ -266,6 +293,26 @@ test('markdown out, readable text in', () => {
   assert.equal(dc.fromDiscord('bad <t:99999999999999:F>'), 'bad <t:99999999999999:F>');
   assert.ok(dc.isBotToken(TOKEN));
   assert.ok(!dc.isBotToken('xoxb-1'));
+});
+
+test('markdown out: a table goes as a code block without marks, its columns lined up', () => {
+  assert.equal(
+    dc.toDiscord('Result:\n\n| Check | State |\n|---|:---:|\n| `pnpm test` | **green** |\n| [CI](https://example.com/1) | ~~red~~ a \\| b |\n\n**Done**'),
+    [
+      'Result:',
+      '',
+      '```',
+      '| Check                      | State     |',
+      '| -------------------------- | --------- |',
+      '| pnpm test                  | green     |',
+      '| CI (https://example.com/1) | red a | b |',
+      '```',
+      '',
+      '**Done**',
+    ].join('\n'),
+  );
+  // Stars and underscores that belong to code stay; a row with too few cells is no problem.
+  assert.equal(dc.toDiscord('| File | Note |\n|---|---|\n| `src/**/*.ts` |\n| `__init__` | a |'), '```\n| File        | Note |\n| ----------- | ---- |\n| src/**/*.ts |\n| __init__    | a    |\n```');
 });
 
 test('heartbeat interval starts after initial jitter so high jitter does not double-beat and drop', async () => {

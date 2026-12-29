@@ -146,13 +146,15 @@ async function approveOn(person: string, lg: ReturnType<typeof sl.getLoginGrant>
   const ask = device === 'phone' ? (sl.phoneView(person).grants.find((g) => g.id === lg.id) as unknown as { mint: unknown }).mint : sl.macAskOf(lg, pub)!.mint;
   const m = cm.readMint(ask);
   assert.ok(m, 'the device got its boxes');
-  sl.claimLogin(person, lg.id, lg.rev, device === 'phone' ? 'phone' : 'mac', who(device));
+  await sl.claimMint(person, lg.id, lg.rev, device === 'phone' ? 'phone' : 'mac', who(device), device === 'phone' ? 'phone' : pub, 0);
   const keepOpen = (box: unknown, slug: string) => sealed.open(key.getPrivateKey(), pub, box as Parameters<typeof sealed.open>[2], sealed.aadFor('keep', person, slug));
   const r = await cm.mintFromAsk({ person, mint: m, vaultToken: keepOpen(m.keep, m.vault), targetToken: m.moveTo ? keepOpen(m.moveTo.keep, m.moveTo.vault) : undefined }, { open: sealed.open, seal: sealed.seal, fetch: providerFetch });
   const tokens = Object.fromEntries(lg.vaults.map((slug) => [slug, release(person, slug, device)]));
   await sl.approveLogin(person, lg.id, tokens, lg.rev, undefined, device === 'phone' ? 'phone' : 'mac', undefined, r.answer, who(device));
   return r.held;
 }
+/** Two minutes pass: every refresh's lease ran out (a device that answered nothing). */
+const leaseEnds = () => sl.sweep(Date.now() + sl.CLAIM_LEASE_MS + 1);
 /** A device answers every later refresh with what it holds. */
 const holding = new Map<string, unknown>();
 sl.onMintEvent((g, change) => {
@@ -306,13 +308,42 @@ test('a device that does not refresh later in the approval: the access ends and 
   const lg = sl.getLoginGrant(g.linked!)!;
   await approveOn('ann', lg, 'phone');
   assert.equal(v.getGrant(g.id)!.state, 'active');
+  assert.ok(cs.mintHolds('ann').includes(lg.id), 'the key request ended used, the phone keeps what it holds while the approval runs');
   // Nothing holds it (the phone was suspended): no answer in time.
   const { remintFor } = cs;
   const orig = sl.REMINT_MS;
   assert.equal(await Promise.race([remintFor(v.getGrant(g.id)!), new Promise((r) => setTimeout(() => r('waiting'), 50))]), 'waiting');
   sl.forgetMint(lg.id);
   await until('the approval ends', () => v.getGrant(g.id)!.state !== 'active', 5000);
+  assert.ok(!cs.mintHolds('ann').includes(lg.id), 'then the phone drops it');
   assert.ok(orig > 0);
+  // The sign-in stays held for that refresh (the phone may still be at the provider): an empty answer does not free it,
+  // only its token or the end of the lease.
+  sl.answerRemint('ann', lg.id, 'phone', {});
+  const t2 = store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]);
+  const next = sl.getLoginGrant(v.request({ person: 'ann', taskId: t2.id, taskTitle: 'x', account: v.kitAccountsOf('ann').find((a) => a.connector === 'drive')!, reason: 'read files' }).linked!)!;
+  await assert.rejects(sl.claimMint('ann', next.id, next.rev, 'phone', 'phone', 'phone', 0), /being finished/);
+  leaseEnds();
+  v.endTaskGrants(t2.id);
+});
+
+test('concurrent askRemint callers all resolve to null when the device times out', async () => {
+  const t = store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]);
+  const g = v.request({ person: 'ann', taskId: t.id, taskTitle: 'x', account: v.kitAccountsOf('ann').find((a) => a.connector === 'drive')!, reason: 'read files' });
+  const lg = sl.getLoginGrant(g.linked!)!;
+  await approveOn('ann', lg, 'phone');
+  const p1 = sl.askRemint(lg.id, 30);
+  const p2 = sl.askRemint(lg.id, 30);
+  const p3 = sl.askRemint(lg.id, 30);
+  assert.equal(sl.remintWaiting(lg.id), true);
+  const res = await Promise.race([
+    Promise.all([p1, p2, p3]),
+    new Promise<'hung'>((r) => setTimeout(() => r('hung'), 500)),
+  ]);
+  assert.deepEqual(res, [null, null, null]);
+  assert.equal(sl.remintWaiting(lg.id), false);
+  v.end('ann', g.id);
+  leaseEnds();
 });
 
 test('a denial on the device denies the task request; closing the task request closes the key request', async () => {
@@ -349,9 +380,178 @@ test('the computer approves the same way; a rotated refresh token is sealed agai
   // The phone opens the new one with its own copy (the computer may be off next time).
   const now = signinValue('ann', 'gmail', 'phone');
   assert.match(now.mint.refreshToken, /^RT-rotated-/);
-  assert.equal(JSON.parse(now.files[0].content).refresh_token, now.mint.refreshToken, 'the token file too, for "Fills at once"');
+  // This server brings the sign-in with the claim: the device changes only the mint part, the kit writes the file.
+  assert.match(JSON.parse(now.files[0].content).refresh_token, /-refresh$/, 'the token file as it was sealed');
   assert.ok(!onDisk(data).includes(now.mint.refreshToken), 'never in the clear on the server');
   v.end('ann', g.id);
+});
+
+test('two requests of the same sign-in: one refresh at a time, the next claim brings the rotated sign-in, a lost claim frees it but keeps its refresh', async () => {
+  const tasks = [1, 2, 3, 4].map(() => store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]));
+  const [a, b, c, d] = tasks.map((t) => sl.getLoginGrant(v.request({ person: 'ann', taskId: t.id, taskTitle: 'x', account: v.kitAccountsOf('ann').find((x) => x.connector === 'gmail')!, reason: 'read mail' }).linked!)!);
+  const shown = cm.readMint((sl.phoneView('ann').grants.find((x) => x.id === b.id) as unknown as { mint: unknown }).mint)!;
+  // Nothing is claimed for a device without a box of its own, nor while the sign-in is written back ("Fills at once").
+  await assert.rejects(sl.claimMint('ann', b.id, b.rev, 'mac', 'computer:other', 'other-key', 0), /cannot open/);
+  let free = () => {};
+  const held = sl.holdSignin(a.id, () => new Promise<void>((r) => (free = r)));
+  await assert.rejects(sl.claimMint('ann', b.id, b.rev, 'mac', who('computer'), macPub, 0), /being finished/);
+  free();
+  await held;
+  provider.rotate = true;
+  const doneA = approveOn('ann', a, 'phone');
+  await assert.rejects(sl.claimMint('ann', b.id, b.rev, 'mac', who('computer'), macPub, 0), /being finished/);
+  // A rotates the refresh token while B waits for it; B's claim then opens the newest one.
+  const waiting = sl.claimMint('ann', b.id, b.rev, 'mac', who('computer'), macPub);
+  await doneA;
+  provider.rotate = false;
+  const { mint } = await waiting;
+  const fresh = cm.claimedMint(shown, mint);
+  assert.notDeepEqual(fresh.mint.box, shown.box);
+  assert.match(signinValue('ann', 'gmail', 'computer').mint.refreshToken, /^RT-rotated-/);
+  assert.throws(() => cm.claimedMint(fresh.mint, { ...mint, reveal: true }), /changed since it was shown/);
+  // B refreshes (the provider rotates) but answers after its lease (a device that claims and goes away holds the
+  // sign-in for CLAIM_LEASE_MS at most). C was approved meanwhile and wrote its own: B's late one is not written.
+  const keepOpen = (box: unknown, slug: string) => sealed.open(mac.getPrivateKey(), macPub, box as Parameters<typeof sealed.open>[2], sealed.aadFor('keep', 'ann', slug));
+  const refreshOn = async (x: ReturnType<typeof cm.readMint> & object) => {
+    provider.rotate = true;
+    const r = await cm.mintFromAsk({ person: 'ann', mint: x, vaultToken: keepOpen(x.keep, x.vault), targetToken: x.moveTo ? keepOpen(x.moveTo.keep, x.moveTo.vault) : undefined }, { open: sealed.open, seal: sealed.seal, fetch: providerFetch });
+    provider.rotate = false;
+    return r;
+  };
+  const lateB = await refreshOn(fresh.mint);
+  sl.sweep(Date.now() + sl.CLAIM_LEASE_MS + 1);
+  assert.equal(sl.getLoginGrant(b.id)!.state, 'ended');
+  provider.rotate = true;
+  await approveOn('ann', c, 'phone');
+  provider.rotate = false;
+  const byC = signinValue('ann', 'gmail', 'computer').mint.refreshToken;
+  await assert.rejects(sl.approveLogin('ann', b.id, {}, b.rev, undefined, 'mac', undefined, lateB.answer, who('computer')), /ended already/);
+  assert.equal(signinValue('ann', 'gmail', 'computer').mint.refreshToken, byC, 'a newer sign-in is never overwritten');
+  // D answers late too, and nothing was written since its claim: its rotated sign-in is kept.
+  const { mint: forD } = await sl.claimMint('ann', d.id, d.rev, 'mac', who('computer'), macPub, 0);
+  const lateD = await refreshOn(cm.claimedMint(cm.readMint(forD)!, forD).mint);
+  sl.sweep(Date.now() + sl.CLAIM_LEASE_MS + 1);
+  await assert.rejects(sl.approveLogin('ann', d.id, {}, d.rev, undefined, 'mac', undefined, lateD.answer, who('computer')), /ended already/);
+  const after = signinValue('ann', 'gmail', 'computer').mint.refreshToken;
+  assert.notEqual(after, byC);
+  assert.match(after, /^RT-rotated-/);
+  for (const t of tasks) v.endTaskGrants(t.id);
+});
+
+test('one device holds a sign-in: a newer approval waits for the running refresh, takes over, the older one asks again (#3887)', async () => {
+  const [ta, tb] = [1, 2].map(() => store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]));
+  const ga = v.request({ person: 'ann', taskId: ta.id, taskTitle: 'x', account: v.kitAccountsOf('ann').find((x) => x.connector === 'gmail')!, reason: 'read mail' });
+  const a = sl.getLoginGrant(ga.linked!)!;
+  holding.set(a.id, await approveOn('ann', a, 'phone'));
+  assert.ok(cs.mintHolds('ann').includes(a.id));
+  // A refresh later in A's approval runs (its answer has not come): B's claim waits for it.
+  const asked: string[] = [];
+  const spy = (g: { id: string }, change: string) => void (change === 'remint' && asked.push(g.id));
+  sl.onMintEvent(spy);
+  const keep = holding.get(a.id);
+  holding.delete(a.id);
+  const slow = sl.askRemint(a.id, 20);
+  const gb = v.request({ person: 'ann', taskId: tb.id, taskTitle: 'x', account: v.kitAccountsOf('ann').find((x) => x.connector === 'gmail')!, reason: 'send mail' });
+  const b = sl.getLoginGrant(gb.linked!)!;
+  assert.equal(await slow, null, 'A did not answer in time');
+  await assert.rejects(sl.claimMint('ann', b.id, b.rev, 'mac', who('computer'), macPub, 0), /being finished/, 'its refresh still holds the sign-in: the phone may be at the provider');
+  // A's answer comes late and rotated: kept, and the sign-in is free.
+  provider.rotate = true;
+  const late = (await cm.mintHeld(keep, { seal: sealed.seal, fetch: providerFetch })) as Record<string, unknown>;
+  provider.rotate = false;
+  sl.answerRemint('ann', a.id, 'phone', late);
+  const byA = signinValue('ann', 'gmail').mint.refreshToken;
+  assert.match(byA, /^RT-rotated-/, 'a late refresh answer keeps its rotated sign-in');
+  holding.set(b.id, await approveOn('ann', b, 'computer'));
+  assert.equal(v.getGrant(gb.id)!.state, 'active');
+  // B took the sign-in over: the phone drops it, A is never asked again and its approval ends at its next refresh.
+  assert.ok(!cs.mintHolds('ann').includes(a.id) && cs.mintHolds('ann').includes(b.id));
+  asked.length = 0;
+  assert.equal(await cs.remintFor(v.getGrant(ga.id)!), false);
+  assert.deepEqual(asked, [], 'the device that was taken over is not asked');
+  assert.equal(v.getGrant(ga.id)!.state, 'ended');
+  // A late answer of A after the takeover is not written; B's refresh is.
+  provider.rotate = true;
+  const stale = (await cm.mintHeld(keep, { seal: sealed.seal, fetch: providerFetch })) as Record<string, unknown>;
+  sl.answerRemint('ann', a.id, 'phone', stale);
+  assert.equal(signinValue('ann', 'gmail').mint.refreshToken, byA);
+  // A computer that is not connected is not asked, and its approval holds the sign-in for nothing.
+  assert.equal(await sl.askRemint(b.id, 20), null);
+  assert.equal(sl.startRemint('ann', b.id, who('computer')), false);
+  plugMac('ann', 'ann-mac', ['logins-ask', 'logins-mint']);
+  assert.equal(await cs.remintFor(v.getGrant(gb.id)!), true);
+  mc._test.conns.delete('ann');
+  provider.rotate = false;
+  assert.notEqual(signinValue('ann', 'gmail').mint.refreshToken, byA);
+  // A restart frees every sign-in and every holder.
+  sl._restart();
+  assert.deepEqual(cs.mintHolds('ann').filter((id) => id === b.id), []);
+  for (const t of [ta, tb]) v.endTaskGrants(t.id);
+});
+
+test('a claim whose request ends while the device refreshes keeps the rotated sign-in and frees it at the answer (#3887)', async () => {
+  const t = store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]);
+  const lg = sl.getLoginGrant(v.request({ person: 'ann', taskId: t.id, taskTitle: 'x', account: v.kitAccountsOf('ann').find((x) => x.connector === 'gmail')!, reason: 'read mail' }).linked!)!;
+  const { mint } = await sl.claimMint('ann', lg.id, lg.rev, 'phone', 'phone', 'phone', 0);
+  const m = cm.claimedMint(cm.readMint(mint)!, mint).mint;
+  // The chat is archived while the phone is at the provider.
+  v.endTaskGrants(t.id);
+  assert.notEqual(sl.getLoginGrant(lg.id)!.state, 'approving');
+  const keepOpen = (box: unknown, slug: string) => sealed.open(phone.getPrivateKey(), phone.getPublicKey().toString('base64'), box as Parameters<typeof sealed.open>[2], sealed.aadFor('keep', 'ann', slug));
+  provider.rotate = true;
+  const r = await cm.mintFromAsk({ person: 'ann', mint: m, vaultToken: keepOpen(m.keep, m.vault) }, { open: sealed.open, seal: sealed.seal, fetch: providerFetch });
+  provider.rotate = false;
+  const t2 = store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]);
+  const next = sl.getLoginGrant(v.request({ person: 'ann', taskId: t2.id, taskTitle: 'x', account: v.kitAccountsOf('ann').find((x) => x.connector === 'gmail')!, reason: 'read mail' }).linked!)!;
+  await assert.rejects(sl.claimMint('ann', next.id, next.rev, 'mac', who('computer'), macPub, 0), /being finished/, 'the end of the request does not free the sign-in');
+  await assert.rejects(sl.approveLogin('ann', lg.id, {}, lg.rev, undefined, 'phone', undefined, r.answer, 'phone'), /already/);
+  assert.equal(signinValue('ann', 'gmail').mint.refreshToken, `RT-rotated-${provider.n}`);
+  await sl.claimMint('ann', next.id, next.rev, 'mac', who('computer'), macPub, 0);
+  for (const x of [t, t2]) v.endTaskGrants(x.id);
+  sl.failLogin('ann', next.id, 'gave up', 'mac', undefined, who('computer'));
+  leaseEnds();
+});
+
+test('a phone refreshes later only after remint-start, once per ask; a resent claim answer keeps that refresh; a failed claim hands its rotated sign-in over (#3887)', async () => {
+  const [ta, tb] = [1, 2].map(() => store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]));
+  const ask = (t: { id: string }) => sl.getLoginGrant(v.request({ person: 'ann', taskId: t.id, taskTitle: 'x', account: v.kitAccountsOf('ann').find((x) => x.connector === 'gmail')!, reason: 'read mail' }).linked!)!;
+  const a = ask(ta);
+  const keep = await approveOn('ann', a, 'phone');
+  assert.equal(sl.startRemint('ann', a.id, 'phone'), false, 'nothing asked: a late push refreshes nothing');
+  const asked = sl.askRemint(a.id, 5000);
+  assert.equal(sl.startRemint('ann', a.id, who('computer')), false, 'only its device');
+  assert.equal(sl.startRemint('ann', a.id, 'phone'), true);
+  assert.equal(sl.startRemint('ann', a.id, 'phone'), false, 'a push and a poll of the same ask: one refresh');
+  // A claim answer of A sent again is refused and does not end the refresh that runs now.
+  await assert.rejects(sl.approveLogin('ann', a.id, {}, a.rev, undefined, 'phone', undefined, {}, 'phone'), /already/);
+  const b = ask(tb);
+  await assert.rejects(sl.claimMint('ann', b.id, b.rev, 'phone', 'phone', 'phone', 0), /being finished/);
+  provider.rotate = true;
+  const first = (await cm.mintHeld(keep, { seal: sealed.seal, fetch: providerFetch })) as Record<string, unknown>;
+  sl.answerRemint('ann', a.id, 'phone', first);
+  assert.ok(await asked);
+  // A newer refresh writes a newer sign-in; the first answer sent again (or in a /fail) never brings back its token,
+  // which the provider took since.
+  const again = sl.askRemint(a.id, 5000);
+  assert.equal(sl.startRemint('ann', a.id, 'phone'), true);
+  sl.answerRemint('ann', a.id, 'phone', (await cm.mintHeld(keep, { seal: sealed.seal, fetch: providerFetch })) as Record<string, unknown>);
+  provider.rotate = false;
+  assert.ok(await again);
+  const newest = signinValue('ann', 'gmail').mint.refreshToken;
+  sl.answerRemint('ann', a.id, 'phone', first);
+  sl.failLogin('ann', a.id, 'late', 'phone', undefined, 'phone', { error: 'late', resealed: first.resealed });
+  assert.equal(signinValue('ann', 'gmail').mint.refreshToken, newest, 'an answer sent again is never written back');
+  // B's phone refreshes at its claim but cannot hand the answer over: its /fail brings the rotated sign-in, kept.
+  const { mint } = await sl.claimMint('ann', b.id, b.rev, 'phone', 'phone', 'phone', 0);
+  const m = cm.claimedMint(cm.readMint(mint)!, mint).mint;
+  const keepOpen = (box: unknown, slug: string) => sealed.open(phone.getPrivateKey(), phone.getPublicKey().toString('base64'), box as Parameters<typeof sealed.open>[2], sealed.aadFor('keep', 'ann', slug));
+  provider.rotate = true;
+  const r = await cm.mintFromAsk({ person: 'ann', mint: m, vaultToken: keepOpen(m.keep, m.vault) }, { open: sealed.open, seal: sealed.seal, fetch: providerFetch });
+  provider.rotate = false;
+  sl.failLogin('ann', b.id, 'no network', 'phone', undefined, 'phone', { error: 'no network', resealed: (r.answer as { resealed?: unknown }).resealed });
+  assert.equal(signinValue('ann', 'gmail').mint.refreshToken, `RT-rotated-${provider.n}`);
+  leaseEnds();
+  for (const t of [ta, tb]) v.endTaskGrants(t.id);
 });
 
 test('a refresh that fails on the device ends the request with the reason; nothing is replaced', async () => {
@@ -362,7 +562,8 @@ test('a refresh that fails on the device ends the request with the reason; nothi
   provider.fail = 'invalid_grant';
   await assert.rejects(approveOn('ann', lg, 'phone'), /sign the connector in again/);
   provider.fail = '';
-  sl.failLogin('ann', lg.id, 'invalid_grant: sign in again', 'phone');
+  sl.failLogin('ann', lg.id, 'invalid_grant: sign in again', 'phone', undefined, 'phone');
+  leaseEnds();
   assert.equal(v.getGrant(g.id)!.state, 'ended');
   assert.equal(JSON.stringify(cs.credItem('ann', 'gmail')!.item.fields), was);
 });
@@ -388,7 +589,8 @@ test('Try again on the phone after a failure asks for the connector again, as of
   let t = store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]);
   let login = sl.getLoginGrant(ask().linked!)!;
   for (let i = 0; i < 5; i++) {
-    sl.failLogin('ann', login.id, 'no network', 'phone');
+    sl.failLogin('ann', login.id, 'no network', 'phone', undefined, 'phone');
+    leaseEnds();
     login = await tryAgain(login.id);
   }
   await approveOn('ann', login, 'phone');
@@ -397,7 +599,8 @@ test('Try again on the phone after a failure asks for the connector again, as of
   // The agent asked again by itself before the tap: the tap is for that request, not for a teammate's in the same chat.
   t = store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]);
   const first = ask();
-  sl.failLogin('ann', first.linked!, 'no network', 'phone');
+  sl.failLogin('ann', first.linked!, 'no network', 'phone', undefined, 'phone');
+  leaseEnds();
   ask('cid');
   const own = ask();
   await approveOn('ann', await tryAgain(first.linked!), 'phone');
@@ -411,7 +614,8 @@ test('Try again in the app gives the chat its access too; a failed request leave
   const ask = (account = gmail) => v.request({ person: 'ann', taskId: t.id, taskTitle: 'x', account, reason: 'read mail' });
   const failed = () => _failedApprovals('ann').filter((r) => r.taskId === t.id).map((r) => r.id);
   const login = ask().linked!;
-  sl.failLogin('ann', login, 'no network', 'phone');
+  sl.failLogin('ann', login, 'no network', 'phone', undefined, 'phone');
+  leaseEnds();
   assert.deepEqual(failed(), [login]);
   await approveOn('ann', await tryAgain(login, true), 'phone');
   assert.ok(accessIn(t.id), 'the chat has its access');
@@ -421,14 +625,16 @@ test('Try again in the app gives the chat its access too; a failed request leave
   const ms = v._addAccount('ann', 'microsoft', 'ann@example.com');
   const onPhone = ask(ms);
   v.fail('ann', onPhone.id, 'no network');
-  sl.failLogin('ann', ask().linked!, 'no network', 'phone');
+  sl.failLogin('ann', ask().linked!, 'no network', 'phone', undefined, 'phone');
+  leaseEnds();
   ask();
   assert.deepEqual(failed(), [onPhone.id]);
   ask(ms);
   assert.deepEqual(failed(), []);
   // A failure that a second try cannot help stays refused, as for a website login (retryLogin).
   const hopeless = ask().linked!;
-  sl.failLogin('ann', hopeless, 'item not found', 'phone');
+  sl.failLogin('ann', hopeless, 'item not found', 'phone', undefined, 'phone');
+  leaseEnds();
   await assert.rejects(tryAgain(hopeless, true), /cannot be tried again/);
   v.endTaskGrants(t.id);
 });
@@ -470,10 +676,13 @@ test('a sign-in sealed before (in the vault that asks): its next request moves i
   const t2 = store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]);
   const g2 = v.request({ person: 'ann', taskId: t2.id, taskTitle: 'y', account: v.kitAccountsOf('ann').find((a) => a.connector === 'drive')!, reason: 'read more files' });
   assert.equal(sl.getLoginGrant(g2.linked!)!.mint?.vault, keys.slug);
+  assert.deepEqual(sl.getLoginGrant(g2.linked!)!.mint?.moveTo, lg.mint?.moveTo, 'both move it to the same new item');
+  const shown2 = cm.readMint((sl.phoneView('ann').grants.find((x) => x.id === g2.linked) as unknown as { mint: unknown }).mint)!;
   // A third chat's approval failed before the move: Try again asks for the sign-in where it is by then.
   const t3 = store.createTask({ prompt: 'p', cwd: '/tmp', model: 'm', owner: 'ann' } as Parameters<typeof store.createTask>[0]);
   const g3 = v.request({ person: 'ann', taskId: t3.id, taskTitle: 'z', account: v.kitAccountsOf('ann').find((a) => a.connector === 'drive')!, reason: 'read files too' });
-  sl.failLogin('ann', g3.linked!, 'no network', 'phone');
+  sl.failLogin('ann', g3.linked!, 'no network', 'phone', undefined, 'phone');
+  leaseEnds();
   await approveOn('ann', lg, 'computer');
   assert.equal(v.accessOf(g.id)!.cred!.minted!.accessToken.startsWith('AT-'), true);
   const now = cs.credItem('ann', 'drive')!;
@@ -485,6 +694,8 @@ test('a sign-in sealed before (in the vault that asks): its next request moves i
   const lg2 = sl.getLoginGrant(g2.linked!)!;
   assert.deepEqual({ vault: lg2.mint?.vault, id: lg2.mint?.id, moveTo: lg2.mint?.moveTo }, { vault: now.vault.slug, id: now.item.id, moveTo: undefined });
   assert.ok(cm.readMint((sl.phoneView('ann').grants.find((x) => x.id === lg2.id) as unknown as { mint: unknown }).mint), 'the phone gets its boxes');
+  // A phone that showed the second request before the move opens the moved sign-in from its claim's answer.
+  assert.deepEqual(cm.claimedMint(shown2, sl.mintAskOf(lg2, 'phone')).moved, true);
   await approveOn('ann', lg2, 'phone');
   assert.equal(v.accessOf(g2.id)!.cred!.minted!.accessToken.startsWith('AT-'), true);
   assert.equal(cs.credItem('ann', 'drive')!.item.id, now.item.id, 'still the one sign-in');

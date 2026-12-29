@@ -11,6 +11,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
+import androidx.compose.ui.graphics.toArgb
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -75,9 +77,13 @@ import dev.taskdesk.mobile.setup.SetupChecklistButton
 import dev.taskdesk.mobile.setup.ServerWizard
 import dev.taskdesk.mobile.ui.TaskListScreen
 import dev.taskdesk.mobile.ui.DreamshiftTheme
+import dev.taskdesk.mobile.vault.SmsConsent
 
 class MainActivity : ComponentActivity() {
     companion object {
+        /** The navigation bar scrims of enableEdgeToEdge()'s own default (three-button navigation only). */
+        private val LIGHT_SCRIM = android.graphics.Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
+        private val DARK_SCRIM = android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b)
         const val EXTRA_TASK = "taskId"
         const val EXTRA_OPEN = "open"
         const val EXTRA_GRANT = "grant"
@@ -106,14 +112,24 @@ class MainActivity : ComponentActivity() {
     private val brandOverride = kotlinx.coroutines.flow.MutableStateFlow<BrandOverride?>(null)
     /** Android's "may Dreamshift read this one SMS?" screen (SMS User Consent). */
     private val smsConsent = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { r ->
-        dev.taskdesk.mobile.vault.SmsConsent.result(r.resultCode, r.data)
+        SmsConsent.result(r.resultCode, r.data)
+    }
+
+    /** The system bars and the window behind Compose in the look the app draws. */
+    private fun followLook(dark: Boolean) {
+        enableEdgeToEdge(
+            SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark },
+            SystemBarStyle.auto(LIGHT_SCRIM, DARK_SCRIM) { dark },
+        )
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(dev.taskdesk.mobile.ui.palette(dark).bg.toArgb()))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         I18n.init(this) // the app's language before the first frame (I18n.kt)
-        enableEdgeToEdge()
+        followLook(AppTheme.isDarkNow(this)) // the look before the first frame, also when Appearance differs from the system
         LinkOpening.net = netHook
+        SmsConsent.attach(smsConsent)
         // Android gives a recreated activity its original launch intent. A tap (especially a reply) is one-shot.
         if (savedInstanceState == null) handle(intent)
         else if (savedInstanceState.getString(EXTRA_SID) == store.currentServer.value) {
@@ -125,6 +141,10 @@ class MainActivity : ComponentActivity() {
         PhoneSetup.resume()
         setContent {
             DreamshiftTheme {
+                // Light/dark no longer restarts the activity (configChanges uiMode), and Settings › App › Appearance can
+                // differ from the system: the bar icons and the window behind Compose follow the look the app draws.
+                val dark = dev.taskdesk.mobile.ui.isAppDark()
+                LaunchedEffect(dark) { followLook(dark) }
                 val serverKey by store.currentServer.collectAsStateWithLifecycle()
                 // Another server is current: every screen starts fresh, nothing remembered of the last server shows.
                 androidx.compose.runtime.key(serverKey) {
@@ -187,9 +207,23 @@ class MainActivity : ComponentActivity() {
                 // A settings change with Undo (SettingsUndo.kt), in the same toast as a decision's.
                 val undoScope = androidx.compose.runtime.rememberCoroutineScope()
                 androidx.compose.runtime.DisposableEffect(Unit) {
-                    val post: (String, suspend () -> Unit) -> Unit = { text, back -> store.toast.value = Store.Toast(text, undo = { undoScope.launch { runCatching { back() } } }) }
+                    var topicToast: Pair<String, Store.Toast>? = null
+                    val post: (String, String?, suspend () -> Unit) -> Unit = { text, topic, back ->
+                        // A failed Undo says why in the same words as the Store's (UndoText.attempt).
+                        val t = Store.Toast(text, undo = { undoScope.launch { UndoText.attempt(text, store.pairing.value != null) { back() }?.let { store.toast.value = Store.Toast(it) } } })
+                        store.toast.value = t
+                        topicToast = topic?.let { it to t }
+                    }
+                    val take: (String) -> Unit = { topic -> topicToast?.let { (k, t) -> if (k == topic && store.toast.value === t) store.toast.value = null } }
                     SettingsUndo.post = post
-                    onDispose { if (SettingsUndo.post === post) SettingsUndo.post = null }
+                    SettingsUndo.take = take
+                    onDispose { if (SettingsUndo.post === post) SettingsUndo.post = null; if (SettingsUndo.take === take) SettingsUndo.take = null }
+                }
+                // A chat a screen made (a hired Bot, a connector's agent chat) with Undo (NewChatUndo.kt).
+                androidx.compose.runtime.DisposableEffect(Unit) {
+                    val post: (String, String) -> Unit = { what, id -> store.newChatMade(what, id) }
+                    NewChatUndo.post = post
+                    onDispose { if (NewChatUndo.post === post) NewChatUndo.post = null }
                 }
                 // Open links in › Server browser (LinkOpening.kt): a tapped link opens in this live view.
                 LaunchedEffect(hasBrowser) { LinkOpening.serverBrowser.value = hasBrowser }
@@ -229,7 +263,7 @@ class MainActivity : ComponentActivity() {
                 // The vault polls every few seconds: the root follows only these two answers of it.
                 val smsOpen by store.vault.page.collectPicked { pg -> pg?.sms?.any { it.state == "pending" } == true }
                 val vaultPending by store.vault.page.collectPicked { pg -> store.vault.pending(pg).isNotEmpty() }
-                LaunchedEffect(smsOpen) { if (smsOpen) dev.taskdesk.mobile.vault.SmsConsent.listen(this@MainActivity, smsConsent) }
+                LaunchedEffect(smsOpen) { if (smsOpen) SmsConsent.listen(this@MainActivity) }
                 LaunchedEffect(sub) { store.vault.openPage(sub != null) }
                 // Codes, requests and keys stay out of screenshots and the recent-apps view. The demo's sample requests
                 // hold nothing secret, so its approval sheet can be shown (the store screenshots).
@@ -242,6 +276,8 @@ class MainActivity : ComponentActivity() {
                 // Projects (Projects.kt): the project New task starts in, and the project page that is open.
                 var newTaskProject by rememberSaveable { mutableStateOf<String?>(null) }
                 LaunchedEffect(newTask) { if (!newTask) newTaskProject = null }
+                // Undo of a new chat (Store.undoNewChat): New chat opens again with its text.
+                LaunchedEffect(Unit) { for (u in store.newChatAgain) if (!newTask) { store.loadNewTask(); newTask = true } }
                 var projectPage by rememberSaveable { mutableStateOf<String?>(null) }
                 val projectsInfo by store.projects.collectAsStateWithLifecycle()
                 // A page of a task's preview: beside the chat when the window has room (a foldable, two screens, a
@@ -411,7 +447,7 @@ class MainActivity : ComponentActivity() {
                     onPhoneKey = { id, n -> onPhone(id, n).also { if (it) KeyHints.used(this@MainActivity, id) } }
                     onDispose { onPhoneKey = null }
                 }
-                var newTaskRepeat by remember { mutableStateOf(false) }
+                var newTaskRepeat by rememberSaveable { mutableStateOf(false) }
                 // The task list; with a `pick` it is "Share to…" (a row or Bot takes the share, New task on top).
                 val taskListFor: @Composable (dev.taskdesk.mobile.ui.ListPick?) -> Unit = { pick ->
                     TaskListRoute(
@@ -478,6 +514,7 @@ class MainActivity : ComponentActivity() {
                         savePicture = { b -> Api(pairing!!).setProfilePicture(b) },
                         loadSpeech = { Api(pairing!!).speech() },
                         saveSpeech = { b -> Api(pairing!!).saveSpeech(b) },
+                        // COMPAT-UNTIL 2027-07-12: servers before POST /api/speech/test
                         // The web's test (POST /api/speech/test); a server before it: the same path as the mic in the
                         // reply box, speech to text, then Dreamshift's clean-up, timed here.
                         testDictation = { wav ->
@@ -531,6 +568,7 @@ class MainActivity : ComponentActivity() {
                         dev.taskdesk.mobile.ui.LeaveDemoBar(onLeave = store::unpair)
                     }) else null,
                 ) {
+                    var inTabScaffold = false
                     when {
                         pairing == null || addingServer -> {
                             val joining by store.joining.collectAsStateWithLifecycle()
@@ -588,6 +626,7 @@ class MainActivity : ComponentActivity() {
                                 onIssue = store::bugIssue,
                                 repo = bugReports?.repo,
                                 github = bugReports?.github,
+                                perf = remember(sheet) { PerfStore.lines() },
                             ) }
                         }
                         addAccount && pairing != null -> {
@@ -625,7 +664,7 @@ class MainActivity : ComponentActivity() {
                             // Environments, with the network blocks (the old pages Network and "server", Updates and system, open it too).
                             else if (sub == "devices" || sub == "network" || sub == "server") dev.taskdesk.mobile.ui.DevicesScreen(
                                 Api(pairing!!), pairing!!, me, windowsOnly = store.vault.computerPlatform == "windows",
-                                offline = offline, onDisconnect = { if (servers.size <= 1) subpage.value = null; store.unpair() },
+                                offline = offline, onDisconnect = { if (servers.size <= 1) subpage.value = null; store.signOut() },
                                 servers = dev.taskdesk.mobile.ui.ServerChoice.of(servers, serverKey, onSwitch = { store.switchServer(it) }, onAdd = { store.addingServer.value = true }),
                                 onRemove = { store.removeServer(it) },
                             ) { subpage.value = null }
@@ -657,13 +696,14 @@ class MainActivity : ComponentActivity() {
                         // On a wide window the new task and the chat take the right column, beside the list (Tasks only).
                         newTask && (!frame || tab == Store.Tab.TASKS) -> {
                             val close = { newTask = false; newTaskRepeat = false; store.shared.value = null }
-                            BackHandler { close() }
+                            // Back without Start (New task's own Back handler): a waiting draft it took waits again.
+                            val back = { box: NewTaskRules.Box -> newTask = false; newTaskRepeat = false; store.closeNewTask(box) }
                             NewTaskRoute(
                                 offline, voiceOn, shared,
                                 incognitoOn = me?.incognito == true,
                                 developer = personal.developer,
-                                onBack = close,
-                                onDictate = store::dictate,
+                                onBack = back,
+                                onDictate = { wav, done -> store.dictateInto(RecordOwner.NEW_TASK, wav, done) },
                                 hireApi = if (me?.caps?.bots == true && pairing != null && !pairing!!.isDemo) dev.taskdesk.mobile.api.Api(pairing!!) else null,
                                 onStart = { n -> store.newTask(n.prompt, n.cwd, n.place, n.provider, n.modelId, n.files, n.voice, n.incognito, n.traits, n.projectId, n.repeatCron, n.tz) { newTask = false; newTaskRepeat = false } },
                                 onOpenTask = { tid -> close(); store.refresh(); store.open(tid) },
@@ -719,7 +759,9 @@ class MainActivity : ComponentActivity() {
                                 onNew = { store.loadNewTask(pid); newTaskProject = pid; newTask = true },
                             )
                         }
-                        else -> Scaffold(
+                        else -> {
+                            inTabScaffold = true
+                            Scaffold(
                             containerColor = LocalPalette.current.bg,
                             bottomBar = {
                                 // A wide window has the rail instead (WideFrame).
@@ -821,6 +863,7 @@ class MainActivity : ComponentActivity() {
                                     Store.Tab.SETTINGS -> settingsScreen()
                                 }
                             }
+                            }
                         }
                     }
                     if (pairing != null) dev.taskdesk.mobile.ui.ApprovalPopup(store.vault)
@@ -847,8 +890,9 @@ class MainActivity : ComponentActivity() {
                         },
                     )
                     // The shortcut hint after a tap on a main action with a keyboard connected (PhoneKeys.kt).
-                    dev.taskdesk.mobile.ui.KeyHintPill(Modifier.align(Alignment.BottomCenter))
-                    ToastHost(Modifier.align(Alignment.BottomCenter))
+                    val bottomBar = inTabScaffold && !frame
+                    dev.taskdesk.mobile.ui.KeyHintPill(Modifier.align(Alignment.BottomCenter), bottomBar = bottomBar)
+                    ToastHost(Modifier.align(Alignment.BottomCenter), bottomBar = bottomBar)
                 }
                 }
                 }
@@ -900,6 +944,7 @@ class MainActivity : ComponentActivity() {
         val systemHiddenDay by store.systemHiddenDay.collectAsStateWithLifecycle()
         val fixingSystem by store.fixingSystem.collectAsStateWithLifecycle()
         val meshNoticeClosed by store.meshNoticeClosed.collectAsStateWithLifecycle()
+        val sharedNoticeClosed by store.sharedNoticeClosed.collectAsStateWithLifecycle()
         val foldedProjects by store.foldedProjects.collectAsStateWithLifecycle()
         val folders by store.folders.collectAsStateWithLifecycle()
         // Until the app knows who it acts as (GET /api/me, else who it was when the list was saved) the Mine filter
@@ -945,7 +990,7 @@ class MainActivity : ComponentActivity() {
             fixingSystem = fixingSystem,
             onFixSystem = if (!Viewer.of(listMe).shared || me?.admin == true) store::fixSystem else null,
             onHideSystem = store::hideSystemNotice,
-            meshNotice = if (meshNoticeClosed) null else ServerInfo.meshNotice(me?.meshSwitch),
+            meshNotice = (if (meshNoticeClosed) null else ServerInfo.meshNotice(me?.meshSwitch)) ?: (if (sharedNoticeClosed) null else ServerInfo.sharedChatsNotice(me?.sharedChats)),
             onCloseMesh = store::closeMeshNotice,
             servers = servers,
             projects = projectsInfo, foldedProjects = foldedProjects, onFoldProject = store::toggleProject, onSort = store::setListSort,
@@ -971,7 +1016,7 @@ class MainActivity : ComponentActivity() {
         shared: Store.Shared?,
         incognitoOn: Boolean,
         developer: Boolean,
-        onBack: () -> Unit,
+        onBack: (NewTaskRules.Box) -> Unit,
         onDictate: (ByteArray, (String) -> Unit) -> Unit,
         hireApi: Api?,
         onStart: (dev.taskdesk.mobile.ui.NewTask) -> Unit,
@@ -994,6 +1039,7 @@ class MainActivity : ComponentActivity() {
         val modelsLoaded by store.modelsLoaded.collectAsStateWithLifecycle()
         NewTaskScreen(
             folders, places, models, providers, favorites, store::toggleFavorite, sending, error, offline, voiceOn, shared,
+            lastPlace = remember { store.lastPlace() },
             incognitoOn = incognitoOn,
             developer = developer,
             onBack = onBack,
@@ -1009,6 +1055,7 @@ class MainActivity : ComponentActivity() {
             modelsLoaded = modelsLoaded,
             startRepeat = startRepeat,
             api = api,
+            failedDictations = store.failedDictations,
         )
     }
 
@@ -1040,6 +1087,7 @@ class MainActivity : ComponentActivity() {
         val sending by store.sending.collectAsStateWithLifecycle()
         val error by store.error.collectAsStateWithLifecycle()
         val chatLoaded by store.chatLoaded.collectAsStateWithLifecycle()
+        val chatOlder by store.chatOlder.collectAsStateWithLifecycle()
         val chatLoadError by store.chatLoadError.collectAsStateWithLifecycle()
         val sharedIn by store.sharedInto.collectPicked { it?.takeIf { s -> s.first == id }?.second }
         val task by store.tasks.collectPicked { l -> l.firstOrNull { it.id == id } }
@@ -1094,6 +1142,8 @@ class MainActivity : ComponentActivity() {
             ReplyActions(
                 send = { text, askId, files, voice, failed -> store.reply(text, askId, files, voice, failed) },
                 dictate = store::dictate,
+                dictateInto = store::dictateInto,
+                failedDictations = store.failedDictations,
                 retryKept = store::retryKept,
                 editKept = store::editKept,
                 putBack = putBack,
@@ -1124,6 +1174,10 @@ class MainActivity : ComponentActivity() {
             chatSteps = me?.chatSteps,
             loadError = chatLoadError,
             onRetryLoad = store::reloadChat,
+            olderEvents = chatOlder,
+            onLoadEarlier = store::loadEarlierChat,
+            onLoadAllEarlier = { store.loadAllEarlierChat() },
+            onDropEarlier = store::dropEarlierChat,
             sharedIn = sharedIn,
             onSharedTaken = { store.sharedInto.value = null },
             // Made once per chat: a new CardActions on every refresh of the task list (each step of a
@@ -1181,10 +1235,10 @@ class MainActivity : ComponentActivity() {
 
     /** The toast: it collects its flow itself, so a toast coming and going redraws only itself. */
     @Composable
-    private fun ToastHost(modifier: Modifier) {
+    private fun ToastHost(modifier: Modifier, bottomBar: Boolean = false) {
         val toast by store.toast.collectAsStateWithLifecycle()
         val active = toast ?: return
-        ToastBar(active, modifier, onNext = { n -> store.toast.value = null; store.open(n) }, onDone = { if (store.toast.value === active) store.toast.value = null })
+        ToastBar(active, modifier, bottomBar = bottomBar, onNext = { n -> store.toast.value = null; store.open(n) }, onDone = { if (store.toast.value === active) store.toast.value = null })
     }
 
     /** A priority task entered Needs you while its chat is not open: the banner at the top. Below it, a voice recording
@@ -1207,7 +1261,7 @@ class MainActivity : ComponentActivity() {
             if (paired) {
                 val tasks by store.tasks.collectAsStateWithLifecycle()
                 dev.taskdesk.mobile.ui.RecordingPill(
-                    title = { box -> if (box == RecordOwner.NEW_TASK) tr("New chat") else tasks.firstOrNull { it.id == box }?.title?.ifBlank { null } ?: tr("Reply") },
+                    title = { box -> if (box == RecordOwner.NEW_TASK) tr("New chat") else tasks.firstOrNull { it.id == box }?.let { IssueKey.split(it.title).title }?.ifBlank { null } ?: tr("Reply") },
                     modifier = if (banner == null) Modifier.statusBarsPadding() else Modifier,
                     onOpen = onOpenBox,
                     send = { box, wav -> VoiceOutbox.send(this@MainActivity, box, wav, "") },
@@ -1241,7 +1295,8 @@ class MainActivity : ComponentActivity() {
             // closes or the person leaves the page. A lost connection never counts as approval.
             while (store.pairing.value == paired) {
                 delay(3000)
-                val updated = runCatching { api.events(taskId) }.getOrNull()
+                // The chat's end, where the card waits (a Bot's whole chat, every 3 s, was 100 MB).
+                val updated = runCatching { api.events(taskId, limit = dev.taskdesk.mobile.api.ChatPage.SIZE) }.getOrNull()
                     ?.firstOrNull { it.id == card.id && it.approval?.url == approval.url }
                 if (approval.gone() || updated?.answered == true || updated?.closed != null ||
                     updated?.approval?.done != null || updated?.approval?.gone() == true) {
@@ -1353,6 +1408,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         // The link hook holds this activity: a new one (a turn, a fold) sets its own in onCreate.
         if (LinkOpening.net === netHook) LinkOpening.net = null
+        SmsConsent.detach(smsConsent)
         super.onDestroy()
     }
 
@@ -1429,6 +1485,11 @@ class MainActivity : ComponentActivity() {
             store.loadTeam()
         }
         val task = intent?.getStringExtra(EXTRA_TASK)?.takeIf { it.isNotBlank() }
+        // `--ez demo true --es taskId t4 --es demoStreaming "<text>"` (CI screenshots): that text on its way in the
+        // opened chat (AgentText.demo; `\n` in it is a new line). The iPhone's `-demoStreaming`.
+        if (task != null && intent?.getBooleanExtra("demo", false) == true) {
+            intent?.getStringExtra("demoStreaming")?.takeIf { it.isNotEmpty() }?.let { AgentText.demo(task, it.replace("\\n", "\n")) }
+        }
         intent?.getStringExtra(EXTRA_BRAND)?.let { raw -> brandOverride.value = BrandRules.parseOverride(raw) }
         val page = intent?.getStringExtra(EXTRA_OPEN)
         val sid = intent?.getStringExtra(EXTRA_SID)
@@ -1515,11 +1576,11 @@ private fun NotificationDestination(store: Store, editing: Boolean, onOpen: (Str
 
 /** What just happened, for 6 s, with Undo (where the action has one) and Next task (the oldest in Needs you). */
 @Composable
-private fun ToastBar(t: Store.Toast, modifier: Modifier, onNext: (String) -> Unit, onDone: () -> Unit) {
+private fun ToastBar(t: Store.Toast, modifier: Modifier, bottomBar: Boolean = false, onNext: (String) -> Unit, onDone: () -> Unit) {
     val p = LocalPalette.current
     LaunchedEffect(t.at) { delay(6_000); onDone() }
     Row(
-        modifier.navigationBarsPadding().padding(start = 16.dp, end = 16.dp, bottom = 84.dp).fillMaxWidth()
+        modifier.navigationBarsPadding().padding(start = 16.dp, end = 16.dp, bottom = Wide.toastBottomDp(bottomBar).dp).fillMaxWidth()
             .heightIn(min = 52.dp).background(p.ink, RoundedCornerShape(12.dp)).padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

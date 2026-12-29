@@ -68,6 +68,8 @@ test('failureFromText: the known words only, everything else unknown', () => {
   assert.equal(kind('Google Antigravity stopped answering: nothing came from it for 30 minutes, so Dreamshift ended the turn'), 'transient');
   assert.equal(kind('API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'), 'transient');
   assert.equal(kind('UNAVAILABLE (code 503): The service is currently unavailable.'), 'transient');
+  assert.equal(kind('NOT_FOUND (code 404): Requested entity was not found.'), 'transient');
+  assert.equal(kind('NOT_FOUND (code 404): models/does-not-exist is not found.'), 'unknown');
   assert.equal(kind('API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited'), 'transient', 'a busy server is no quota');
   assert.equal(kind('429 Too Many Requests'), 'transient');
   assert.equal(kind('Claude Code process exited with code 1. stderr: Failed to start transient service unit: Unit td-x.service was already loaded or has a fragment file.'), 'local');
@@ -75,6 +77,7 @@ test('failureFromText: the known words only, everything else unknown', () => {
   assert.equal(kind('Your workspace is out of credits. Ask your workspace owner to refill in order to continue.'), 'quota');
   assert.equal(kind("You've hit your session limit · resets 3pm"), 'quota');
   assert.equal(kind('402 Insufficient credits. Add more using https://openrouter.ai/settings/credits'), 'quota');
+  assert.equal(kind('You exceeded your current quota, please check your plan and billing details.'), 'quota', 'OpenAI without credits');
   assert.equal(kind('Claude Code process exited with code 1'), 'unknown', 'a bare crash names no cause');
   assert.equal(kind('INVALID_ARGUMENT (code 400): missing field.'), 'unknown');
   assert.equal(kind('Invalid input for the selected model.'), 'unknown');
@@ -147,6 +150,7 @@ test('ACP: the JSON-RPC code decides; -32603 and errors without a code by their 
   assert.deepEqual(acpFailure({ message: waiting, code: -32603 }), { kind: 'session', text: waiting, source: 'text', code: -32603 });
   assert.equal(kind(-32603, 'Internal error'), 'unknown', 'an internal error names nothing: no move');
   assert.equal(kind(-32603, 'UNAVAILABLE (code 503): try again later'), 'transient');
+  assert.equal(kind(-32603, 'NOT_FOUND (code 404): Requested entity was not found.'), 'transient');
   assert.equal(kind(-32603, 'RESOURCE_EXHAUSTED: quota reached'), 'quota');
   // The agent process ended: the caller hands its stderr along, which may say why.
   assert.equal(acpFailure({ message: 'Antigravity ended (exit 1)' }, 'Antigravity ended (exit 1) Error: rate limit exceeded').kind, 'quota');
@@ -176,6 +180,15 @@ test('structured signals that replaced word patterns give the same kind', () => 
   assert.equal(acpFailure({ message: 'Internal error: Configuration value not found: GOOSE_TEMPERATURE', code: -32603 }).kind, 'unknown');
 });
 
+test('own loop: a token count of 402 in a 429 response preserves the retry', () => {
+  for (const tokens of [401, 402, 403]) {
+    const body = JSON.stringify({ error: { message: `Tokens per min: Limit 10000, Used 9800, Requested ${tokens}.`, code: 'rate_limit_exceeded' } });
+    const failure = httpFailure(429, body, 75_000);
+    assert.equal(failure.kind, 'transient', body);
+    assert.equal(retryDelay(failure, body, 1, 3), 75);
+  }
+});
+
 test('own loop: the HTTP status, a 429 a pause unless its body says the credits or the budget are gone', () => {
   const kind = (status: number, body = '{"error":{"message":"x"}}') => httpFailure(status, body).kind;
   assert.equal(kind(401), 'auth');
@@ -184,6 +197,10 @@ test('own loop: the HTTP status, a 429 a pause unless its body says the credits 
   assert.equal(kind(429, '{"error":{"message":"Rate limit exceeded: too many requests per minute"}}'), 'transient');
   assert.equal(kind(429, '{"error":{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day"}}'), 'quota');
   assert.equal(kind(429, 'Your monthly budget is used up'), 'quota');
+  // OpenAI's answer to a key without credits: also a 429, and waiting does not help.
+  assert.equal(kind(429, '{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}'), 'quota');
+  assert.equal(kind(429, '{"error":{"code":"insufficient_quota"}}'), 'quota');
+  assert.equal(kind(429, '{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}'), 'transient');
   for (const s of [408, 500, 502, 503, 504]) assert.equal(kind(s), 'transient', String(s));
   for (const s of [400, 404, 413]) assert.equal(kind(s), 'request', String(s));
   assert.equal(httpFailure(429, 'slow down', 20_000).retryAfterMs, 20_000);

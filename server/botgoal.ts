@@ -3,7 +3,7 @@ import type { WorkflowJob } from './store.ts';
 import { nextCron } from './cronzone.ts';
 
 import { chartColors, charts, goalOnTarget, metrics, metricFields, type Goal, type Metrics } from './goaltypes.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
 export type { Goal } from './goaltypes.ts';
 
 export function changeMetric(bot: Metrics, jobs: WorkflowJob[], input: unknown, owner: boolean, tz: string) {
@@ -75,7 +75,6 @@ export function trackingJob(goal: Goal | undefined, jobs: WorkflowJob[], _owner:
     tz,
     nextRunAt,
     fresh: true,
-    // clip, not slice: a limit inside an emoji drops one character, never half a surrogate pair.
     title: clip(goal.metric, 48),
     prompt: 'Measure the approved Bot goal. Follow the goal instructions for this run.',
   };

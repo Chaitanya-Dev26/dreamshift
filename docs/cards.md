@@ -206,8 +206,11 @@ Every card that asks the person something has the decision stack's look (web `we
   prompt; it points at the first empty field when the card comes in. The first empty field takes the focus when the
   card comes in, but only while the person is not typing somewhere else (`isTyping`), so a card never steals keys. ↵ in a
   one-line field keeps the value and moves on; a long field takes ↵ as a new line (⌘↵ sends). Without options the
-  card sends after the last field (and with its Send row, ⌘↵); with options a pick sends the values along, also the
-  text still in the reply box for the field.
+  card sends after the last field (and with its Send row, ⌘↵); with options a pick sends the values along. Either way
+  the text typed in the reply box for the field goes with it. A message that already waited in the reply box when the
+  form came in is no field's value: it stays in the box, no field's value is put over it, and Send sends it as a
+  message (web `fieldText` in `web/cardtarget.ts`, iPhone `CardTarget.fieldText`, Android `CardTargetRule.fieldText`;
+the three run the same cases, `web/cardtarget.cases.json`).
 
 ## 1. The dock
 
@@ -216,8 +219,36 @@ On the iPhone, the one place in a chat that needs the person: pinned between the
 1. the open question cards of the agent (`ask`, not answered, not closed, not `deciding`, no `proposal`);
 2. else an open proposal (`ask` with `proposal`) as a compact "Dreamshift suggests" card;
 3. else the open done card: the newest `done` event that no person message (other than a question only, mode `wait`, or
-   an Explain) came after, and whose next step was not chosen;
+   an Explain) came after, whose next step was not chosen, that is not `closed` and not `deciding` (`report_done` puts
+   its card up with `deciding` while the orchestrator decides whether the work is done, like `ask_user`; a "not done
+   yet" closes it before the flag clears and marks it `turnedBack`, so it never opens and its to-dos never count:
+   not on the to-do list, no issues, the card before it keeps its own (it is no done report, below); Back to Bots
+   closes it too but keeps its to-dos). One rule on every client: `openDoneAt` in
+   `shared/items/chatitem.ts`, iOS `DockRules.openDone`, Android `Cards.openDoneOf`; all three run the
+   `open` cases of `web/dock.cases.json`;
 4. else nothing (no card is open).
+
+- **The done report** is the newest done card that stands: not rewound, not `deciding`, not `turnedBack` (one closed
+  by Back to Bots or with a step chosen still stands). Only it is the work's result: its to-dos count, its summary is
+  the notification's "Done: …" and a finished blocker's summary, and it closes the open bug-report offers above it,
+  ends a decision stack's watch and finishes the step list. A card still deciding or turned back does none of that;
+  for those the card before it stays the report. One rule: `doneStands` and `doneReportOf` in
+  `shared/items/chatitem.ts` (the web runs the `doneReport` cases of `web/dock.cases.json`); the phones use
+  `doneStands` (iOS `DockRules.doneStands`, Android `Cards.doneStands`) for the bug-report offers (the `open` cases)
+  and the priority peek (`peekAsk`, the `peek` cases, run by all three).
+- **A next step or its reminder picked by index** is always the newest done card's (`pickedDoneOf` in
+  `shared/items/chatitem.ts`; the `next` and `remind` actions, a teammate's held pick, the web's pick shown at once),
+  never an older card's: while the newest one is still deciding the pick gets 409 ("The orchestrator still decides
+  on this card."), once it was turned back 400, and the card before it is not touched. No app shows the older card
+  open in that window (`openDoneAt`), so its step N is one the person was never offered. The apps' picks carry no card
+  id: the index is checked against the newest card only. Every check of a pick (no card or no such step 400,
+  alternatives take one step, a step already chosen or starting 409, deciding 409, turned back 400) is one helper,
+  `pickOf` in `server/routes/tasks.ts`, for the `next` route, the `remind` route's step and a teammate's pick in a
+  shared chat. A teammate's pick the route would refuse is refused at once instead of waiting for the owner's OK; a
+  held pick names its card (`doneId`). When the owner allows it, the same checks run on the newest card: a newer card
+  that stands gives 409 ("This step was picked on an older done card. Pick one on the newest card."), one still
+  deciding 409, one turned back 400. A replay that fails sent nothing, and the chat's row says so with the reason
+  ("Bob's pick was not sent: …") in place of "Ann allowed Bob's message".
 
 - Only one question card is open (see "One open card"): no tabs. Old data with several open questions shows the
   newest, then the next after an answer.
@@ -352,6 +383,19 @@ with **Take it over** / **No**, shown only to the person the Bot is offered to (
 cases `web/takeover.cases.json`, run by the web, iPhone and Android): for everyone else it is not in the chat at all, and
 it puts the Bot in nobody's Needs you. It closes by itself when the offer ends.
 
+### A teammate's message
+
+On a shared server a chat's turns run as its owner, so what someone else sends there (a message, a card's answer, a next
+step, a stack decision, Resume, a side chat, an item for a Bot's work list; also an admin, also their agent) starts no turn: the server holds it on a
+card in the owner's chat (proposal kind `teammate`, `server/teammatemsg.ts` `holdRequest`), and the answer says
+`held: true`. The card ("Message from Bob", the text, **Allow** / **Decline**, keys 1 and 2, ⌘K "Allow Bob's message")
+shows only to the owner (`proposalShown`, cases `web/takeover.cases.json`) and goes first in the dock, before the agent's
+own cards. It counts as a question: Needs you and a push for the owner, also while the agent works. Only the owner's own
+click decides (`answerTeammate`; a teammate, an admin and every agent get 403): Allow sends the request as it was sent,
+in the teammate's name ("[Bob wrote this, not Ann …]"), Decline drops it; the activity row says which. The owner's own
+agents (from their other chats and Bots) and the people on a Bot's team or its manager are not held. Stop is never held.
+When the chat is handed over while the card is open, the card goes to the new owner: the message would run as them.
+
 ## 2. Questions
 
 Questions and answers stay in the chat on every client (web, desktop app, iPhone); there is no Questions sheet or column.
@@ -385,6 +429,9 @@ Answer cards are gone):
 After a decision in a chat (an option, a next step, a proposal, Archive, a reminder) every client stays in the chat: the toast has a **Next chat** button (web: →) that opens the next chat that needs the person. The iPhone has
 a setting on the device, "Open the next chat after a decision" (off by default), that opens it **at once** instead; the web and the desktop app have the same switch, by the same name, for a chat that is put away (off by default, per device: Archive, a merge or a reminder opens it at once, a chat that goes on stays open). Off is the default on every device, so the person sees what they just decided and can press Undo. The chat's row leaves Needs you at once (only the chat stays open). The call never waits (no waiting bar, no waiting for the network: the call runs behind the screen). A toast
 says what happened ("Sent", "Archived", "Back Fri 9:35"), with **Undo** when the action has one (Archive, reminder).
+Undo of Archive is the same call on every app (`restore` with the state from before): a chat from Later is back in Later
+with its reminder and what the agent was to do then, a chat whose turn was running goes on, one between turns is back
+as Stopped with Resume.
 Next = the chat in Needs you that waits longest (oldest `updatedAt`), not the current one. Nothing left: back to the
 list (iPhone) or stay (web), with "Nothing else needs you". A call that fails after the screen moved on shows as an
 alert (iPhone) or a toast (web).
@@ -431,7 +478,8 @@ alert (iPhone) or a toast (web).
   Duo they were left behind as empty glass circles at the bottom (#464 brought the swap; #546 and #563 patched single
   triggers and it came back). `scripts/duo-poses.sh` (Mac, Duo simulator) folds, unfolds and partly folds around an
   open chat and the ways it closes, and checks that nothing is left behind: run it after every change to the chat
-  pages' navigation or bars.
+  pages' navigation or bars, with an app built with Xcode 27 (an older SDK puts the app into the Duo's narrow
+  compatibility window, and the script stops on it).
 - iPad: the same two columns, and one page in a narrow window (Slide Over, a third of Split View, a small Stage
   Manager window); the same split view collapses and expands as the window crosses the size-class line. The chat
   and its reply box keep a readable width (`Readable.width`, 820 pt) in the middle of a wider column. A keyboard:

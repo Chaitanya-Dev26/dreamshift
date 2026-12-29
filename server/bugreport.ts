@@ -22,13 +22,16 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { uploadMayGo } from './routes/media.ts';
 import { readSafe } from './safefile.ts';
+import { HOME_DIRS, maskSecrets } from './secretmask.ts';
 import { DATA_DIR, addEvent, getEvents, getTask, patchEvent, type ChatEvent, type Task } from './store.ts';
 import { isThinking } from '../web/toolitem.ts';
 import { getSettings, saveSettings } from './settings.ts';
 import { isMultiplayer, listPeople } from './people.ts';
 import { isServer } from './mode.ts';
 import { getProvider } from './providers.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip, clipDots } from '../shared/text/clip.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
+import { isEmail } from '../kit/lib/mailaddr.mjs';
 
 export const SCHEMA = 'taskdesk.bug-report/1';
 export const DEFAULT_REPORT_URL = 'https://reports.taskdesk.dev/api/taskdesk-reports';
@@ -43,8 +46,8 @@ const PER_HOUR = 10;
 const OFFER_GAP = 24 * 3600_000;
 const RETRY_DAYS = 7;
 const KEEP_DAYS = 90;
-/** A client's performance lines in a report: a summary of the last day and a few hang stacks. */
-const PERF_LINES = 6;
+/** A client's performance lines in a report: the last day, two days of typing and of opening, a few hang stacks. */
+const PERF_LINES = 8;
 const PERF_LINE_MAX = 2000;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -92,26 +95,6 @@ const OCTET = '(?:25[0-5]|2[0-4]\\d|[01]?\\d\\d?)';
 // Not a version after a name (a browser version after its name).
 const IPV4 = new RegExp(`(?<![A-Za-z0-9.])(?<![A-Za-z]/)(?:${OCTET}\\.){3}${OCTET}(?!\\.?[A-Za-z0-9])`, 'g');
 const IPV6 = /(?<![A-Za-z0-9:.])(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?![\w:])|(?<![A-Za-z0-9:.])(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{0,4}(?::[0-9a-f]{1,4}){0,5}(?![\w:])/gi;
-/** A Windows home folder (C:\Users\<name>, d:/users/<name>, or JSON-escaped with doubled backslashes) or a WSL home
- *  seen from Windows (\\wsl.localhost\<distro>\home\<name>, \\wsl$\…): the drive or share goes too, so only ~ is left.
- *  A name may have spaces (a local account made with a full name, "Alice Smith") when a folder follows it. */
-const WINDOWS_HOME = /\b[A-Za-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+(?:[^\\/\s'"]+(?: [^\\/\s'":]+){1,3}(?=[\\/])|[^\\/\s'"]+)|\\{2,}wsl(?:\.localhost|\$)\\+[^\\\s'"]+\\+home\\+[^\\\s'"]+/gi;
-const URL_PASSWORD = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^:\s/@"']*:)(?!\[secret\])([^\s/@"']+)@/g;
-const AUTH_SCHEME = /\b((?:[Bb]earer|Basic)\s+)(?!\[secret\])([^\s"',;]{8,})/g;
-// A quoted value, here and below, ends at the quote it began with, backslashes included: \"…\" is JSON in JSON. A line
-// that was cut may have none. A name that ends in _PWD / -PWD (MYSQL_PWD) is a password; a plain PWD or OLDPWD is the
-// shell's folder.
-const KEY_VALUE = /\b([A-Za-z0-9_-]*?(?:api[_-]?key|secret[_-]?key|private[_-]?key|passphrase|token|secret|password|passwd|pass|[_-]pwd|authorization|cookie|session)(?:\\*["'])?\s*[:=]\s*(?:[^\s\w"',;]*(?:Bearer|Basic|Token|Digest|ApiKey|Api-Key|Negotiate|NTLM)\s+)?)(?:(\\*["'])(?!\2).+?(?:(?<!\\)\2|$)|(?!\\+["'])[^\s"',;]{6,})/gim;
-// A secret flag with a space before its value, as command lines write it ("--password hunter2"; the `=` form is
-// KEY_VALUE's). The flag's name ends in the secret word ("--admin-password", "--github-token"), so "--max-tokens 4096"
-// and "--token-count 5" stay; a next flag is no value. keytool writes one dash ("-storepass", "-srckeypass").
-const SECRET_FLAG = /(?<![\w-])(--(?:[a-z0-9]+-)*(?:password|passwd|passphrase|(?:secret|private)-?key|secret|token|api-?key|apikey)(?![\w-])\s+|-(?:src|dest)?(?:store|key)pass\s+)(?:(\\*["'])(?!\2).+?(?:(?<!\\)\2|$)|(?!\[secret\]|-|\\+["'])[^\s"',;]+)/gim;
-// "gh secret set NAME --body X" (or -b X, --body=X): the secret's value.
-const GH_SECRET = /(\bgh\s+secret\s+set\b[^\r\n]*?\s(?:--body|-b)(?:\s+|=))(?:(\\*["'])(?!\2).+?(?:(?<!\\)\2|$)|(?!\[secret\]|-|\\+["'])[^\s"',;]+)/gm;
-// A .netrc entry, on one line or several: "machine host login name password X" (also "default …").
-const NETRC = /(\b(?:machine\s+\S+|default)(?:\s+(?:login|account|port)\s+\S+)*\s+password\s+)(?!\[secret\])(\S+)/g;
-// curl's "-u name:password" / "--user name:password": the password part. Only after curl: "docker run -u 1000:1000" is ids.
-const CURL_USER = /(\bcurl\b[^\r\n]*?\s(?:-u\s*|--user[\s=]+)(?:\\*["'])?[^\s:"']*:)(?!\[secret\])([^\s"']+)/g;
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** The words this install knows that would name someone or something: people, Linux users, homes, hosts. */
@@ -142,9 +125,6 @@ export function knownWords(): string[] {
   return [...words].sort((a, b) => b.length - a.length);
 }
 
-/** A masked value keeps its quotes. */
-const quoted = (_: string, before: string, quote = '') => `${before}${quote}[secret]${quote}`;
-
 /** A text as it may leave: secrets, emails, phone numbers, IPs, old *.ts.net host names and the known words replaced. */
 export function mask(text: string, known: string[] = knownWords()): string {
   let t = text;
@@ -152,16 +132,7 @@ export function mask(text: string, known: string[] = knownWords()): string {
     const label = w.includes('/') ? '~' : w.includes('@') ? '[email]' : '[name]';
     t = t.replace(new RegExp(w.includes('/') ? escape(w) : `(?<![A-Za-z0-9])${escape(w)}(?![A-Za-z0-9])`, 'gi'), label);
   }
-  return t
-    .replace(WINDOWS_HOME, '~')
-    .replace(/\/(?:home|Users)\/[^/\s'"]+/g, '~')
-    .replace(URL_PASSWORD, '$1[secret]@')
-    .replace(SECRET_FLAG, quoted)
-    .replace(GH_SECRET, quoted)
-    .replace(NETRC, '$1[secret]')
-    .replace(CURL_USER, '$1[secret]')
-    .replace(KEY_VALUE, quoted)
-    .replace(AUTH_SCHEME, '$1[secret]')
+  return maskSecrets(t.replace(HOME_DIRS, '~'), '[secret]')
     .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[email]')
     .replace(/\b[\w-]+(?:\.[\w-]+)*\.ts\.net\b/gi, '[host].ts.net')
     .replace(TOKEN_RUN, replaceToken)
@@ -386,7 +357,7 @@ export function buildReport(input: BuildInput): Report {
   };
   if (input.summary?.trim()) report.summary = clip(m(input.summary.trim()), 500);
   const contact = input.contact?.trim();
-  if (contact && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(contact) && contact.length <= 254) report.contact = contact;
+  if (contact && isEmail(contact)) report.contact = contact;
   if (include.system) {
     report.app = { version: appVersion(), commit: commit(), mode: isServer() ? 'server' : 'mac', multiplayer: isMultiplayer() };
     report.system = { os: os.platform(), release: os.release(), arch: os.arch(), node: process.version, claude_code: claudeCodeVersion(), memory_gb: Math.round(os.totalmem() / 1e9) };
@@ -435,9 +406,7 @@ export const reportsDir = (dataDir = DATA_DIR) => path.join(dataDir, 'bug-report
 const fileOf = (id: string) => path.join(reportsDir(), `${id.replace(/[^a-z0-9_]/gi, '')}.json`);
 
 export function saveStored(s: Stored) {
-  fs.mkdirSync(reportsDir(), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(`${fileOf(s.id)}.tmp`, JSON.stringify(s), { mode: 0o600 });
-  fs.renameSync(`${fileOf(s.id)}.tmp`, fileOf(s.id));
+  writeFileAtomic(fileOf(s.id), JSON.stringify(s), { mode: 0o600, dirMode: 0o700 });
 }
 export function getStored(id: string): Stored | null {
   try {
@@ -516,8 +485,10 @@ export async function deliver(id: string, fetcher: Fetcher = fetch): Promise<Sto
 
 /** Stores a report the person sent and tries it at once. */
 export async function sendReport(input: BuildInput & { offerId?: string }, fetcher: Fetcher = fetch): Promise<Stored> {
-  const offered = input.offerId ? getStored(input.offerId) : null;
-  const id = offered && offered.status === 'offered' && (offered.person ?? null) === (input.person ?? null) ? offered.id : undefined;
+  // Only the person's own offer fills in the report: someone else's offer (its summary, source and chat) is not theirs.
+  const stored = input.offerId ? getStored(input.offerId) : null;
+  const offered = stored && (stored.person ?? null) === (input.person ?? null) ? stored : null;
+  const id = offered && offered.status === 'offered' ? offered.id : undefined;
   const report = buildReport({ ...input, id, source: input.source ?? offered?.report.source, summary: input.summary ?? offered?.report.summary, task: input.task ?? (offered?.task ? getTask(offered.task) : null) });
   const s: Stored = { id: report.report_id, person: input.person, task: input.task?.id ?? offered?.task, status: 'pending', at: Date.now(), tries: 0, report };
   saveStored(s);
@@ -546,7 +517,7 @@ export function startReportTimers() {
 /** Errors that are not Dreamshift's bugs: limits, the person's own stop, a computer that went away, sign-ins, a model
  *  the provider cannot run (#1600), a removed provider (#1369). */
 export function notABug(text: string): boolean {
-  return /usage limit|rate.?limit|quota|out of (?:credits|quota)|stopped by|you stopped|not logged in|not signed in|please run \/login|invalid api key|refused the key|overloaded|credit balance|went offline|is offline|not connected|is not installed|Claude Code (?:\d[\d.]* )?is too old|runs only on |cannot reach\. Move this task to |cannot run the model|Pick another model/i.test(text);
+  return /usage limit|rate.?limit|quota|out of (?:credits|quota)|stopped by|you stopped|not logged in|not signed in|please run \/login|invalid api key|refused the key|spending limit is used up|overloaded|credit balance|went offline|is offline|not connected|is not installed|Claude Code (?:\d[\d.]* )?is too old|runs only on |cannot reach\. Move this task to |cannot run the model|Pick another model/i.test(text);
 }
 
 const offered = new Map<string, number>();
@@ -570,7 +541,7 @@ export function offerReport(taskId: string, source: Exclude<ReportSource, 'manua
   offered.set(sig, now);
   const report = buildReport({ person, source, summary, task, kind: 'bug' });
   saveStored({ id: report.report_id, person, task: taskId, status: 'offered', at: now, tries: 0, report });
-  const short = summary.length > 220 ? `${clip(summary, 220)}…` : summary;
+  const short = clipDots(summary, 220);
   addEvent(taskId, {
     kind: 'ask',
     question: 'Report this error to the Dreamshift team?',
@@ -674,7 +645,7 @@ const firstLine = (s: string | undefined) => (s ?? '').split('\n').map((x) => x.
 export function issueOf(r: PreviewReport): { title: string; body: string } {
   const idea = r.kind === 'idea';
   const head = firstLine(r.text) || firstLine(r.summary) || (idea ? 'Idea' : 'Bug');
-  const title = head.length > 120 ? `${clip(head, 119)}…` : head;
+  const title = clipDots(head, 120);
   const out: string[] = [];
   const section = (name: string, lines: (string | undefined | null | false)[], code = false) => {
     const l = lines.filter((x): x is string => !!x);

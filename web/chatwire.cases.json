@@ -1,0 +1,18 @@
+{
+  "about": "What the phone apps ask the phone listener for when a chat opens, scrolls up, opens a fold, polls the open chat and polls the list: each case's path in `requests` is the one the app builds (iOS API.eventsPath / API.foldPath / API.listPath, Android ChatPage.path / ChatPage.foldPath / ChatPage.listPath; iOS ChatPageTests and Android ChatPageTest build every case, and the open chat's and the loaded-ahead chat's limits are the apps' page sizes). The open chat's poll sends its page's query with `since` (the version of the chat it has, server/eventsroute.ts) and gets only what changed. The apps read each event's item (`item=1`, server/phoneitems.ts). `olderBuilds`: the same chat requests of builds from before `item=1`, which still get the older shape. server/mobilewire.test.ts replays every case against a large chat and holds each answer to its byte budget. t1, e42, f7 and v9 stand for a real task, event, fold id and chat version. A case with `app` is that app's alone.",
+  "requests": [
+    { "name": "open chat", "folded": true, "limit": 300, "path": "/api/tasks/t1/events?folded=1&limit=300&item=1" },
+    { "name": "page before", "folded": true, "limit": 300, "before": "e42", "path": "/api/tasks/t1/events?folded=1&limit=300&before=e42&item=1" },
+    { "name": "chat loaded ahead", "folded": false, "limit": 60, "path": "/api/tasks/t1/events?limit=60&item=1" },
+    { "name": "fold", "fold": "f7", "path": "/api/tasks/t1/events?fold=f7&item=1" },
+    { "name": "find in chat", "folded": true, "path": "/api/tasks/t1/events?folded=1&item=1" },
+    { "name": "poll since", "folded": true, "limit": 300, "since": "v9", "path": "/api/tasks/t1/events?folded=1&limit=300&item=1&since=v9" },
+    { "name": "task list", "delta": false, "path": "/api/tasks?archived=none&for=phone" }
+  ],
+  "olderBuilds": [
+    { "name": "open chat", "path": "/api/tasks/t1/events?folded=1&limit=300", "limit": 300 },
+    { "name": "page before", "path": "/api/tasks/t1/events?folded=1&limit=300&before=e42", "limit": 300, "before": "e42" },
+    { "name": "chat loaded ahead", "path": "/api/tasks/t1/events?limit=60", "limit": 60 },
+    { "name": "fold", "path": "/api/tasks/t1/events?fold=f7", "fold": "f7" }
+  ]
+}

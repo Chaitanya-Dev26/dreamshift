@@ -3,6 +3,7 @@
 // key), silence filtering, filler words and your dictionary. Everything else picks itself: the model for your languages
 // (Recommended / Faster / More accurate from the catalog), the language, the hardware, and the clean-up on a cheap
 // model of your main provider. Server side: server/routes/speech.ts; pure rules: web/speech.ts.
+import { escUsed } from "./typing.ts";
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { api, type SpeechCloudId, type SpeechPrefs, type SpeechStatus, type SpeechTestResult } from "./api.ts";
 import { micErrorHere, micProblem, Recorder } from "./voice.ts";
@@ -17,11 +18,13 @@ import { Embedded } from "./surface.tsx";
 import { I } from "./icons.tsx";
 import { Logo } from "./Logo.tsx";
 import { record } from "./undo.ts";
+import { useAfterUndo } from "./useAfterUndo.ts";
 import { Bars, VOICE_SETTING } from "./Voice.tsx";
 import { downloadPercent, formatSize, shownRole, speechLanguageChoices } from "./speech.ts";
 import { langCursor, langList, suggestLangs, type LangRow } from "./langsearch.ts";
 import { installLive, liveLocale, liveStatus, loadLiveLanguage, localRecognition, readLiveLanguage, saveLiveLanguage, type LiveLanguage, type LiveStatus } from "./livetext.ts";
 import { DEFAULT_MIC, dropEntry, firstMic, loadOrder, mergeOrder, moveEntry, realInputs, saveOrder, type Mic } from "./mics.ts";
+import { clipDots } from "../shared/text/clip.ts";
 
 const GrokMark = () => (
   // design-lint: allow (the Grok brand mark, from lobehub/lobe-icons, MIT)
@@ -82,6 +85,8 @@ export function VoicePage({ flash, server, top }: { flash: (text: string) => voi
   useEffect(() => {
     void load();
   }, [load]);
+  // Z of a stopped download starts it again: read the models, so the progress (and its polling) shows.
+  useAfterUndo("voice", load);
   // While a model downloads, look every second.
   const busy = !!s?.models.some((m) => m.state === "downloading" || m.state === "verifying");
   useEffect(() => {
@@ -418,6 +423,7 @@ function LiveTextRow() {
 
 /** Settings › Voice › Microphone: this device's microphones in your order; voice input uses the first
  *  one that is connected (web/mics.ts; the desktop app's dictation gets the same order). */
+// COMPAT-UNTIL 2027-07-12: older servers without cleanupChoices labels
 /** A clean-up model's name: the server's display name, else (older servers) the id. */
 const modelName = (m: string, labels?: Record<string, string>) => labels?.[m] || (/^(sonnet|haiku|opus)$/.test(m) ? m[0].toUpperCase() + m.slice(1) : m);
 
@@ -685,7 +691,7 @@ function KeyDialog({ cloud, url, picking = false, onClose, onDone }: { cloud: Sp
         onClose={() => !busy && onClose()}
         onKeyDown={(e) => {
           if (e.key === "Escape" && !busy) {
-            e.stopPropagation();
+            escUsed(e);
             onClose();
           }
         }}
@@ -933,7 +939,7 @@ function LanguageAdd({ offered, added, nameOf, add }: { offered: string[]; /** a
   };
   const onKey = (e: React.KeyboardEvent) => {
     e.stopPropagation();
-    if (e.key === "Escape" && !query) { e.preventDefault(); close(); }
+    if (e.key === "Escape" && !query) { escUsed(e); close(); }
     else if (e.key === "ArrowDown") { e.preventDefault(); setHi(next?.code); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setHi(previous?.code); }
     else if (e.key === "Enter") { e.preventDefault(); pick(current); }
@@ -1071,7 +1077,7 @@ function Snippets({ p, save }: { p: SpeechPrefs; save: (patch: Partial<SpeechPre
         </span>
       </div>
       {snippets.map((s) => (
-        <SetRow key={s.cue} label={s.cue} status={s.text.length > 80 ? `${s.text.slice(0, 80)}…` : s.text}>
+        <SetRow key={s.cue} label={s.cue} status={clipDots(s.text, 80)}>
           <IconButton size="sm" className="close-x speech-word-x" label={tr("Remove {name}", { name: s.cue })} onClick={() => void save({ snippets: snippets.filter((x) => x.cue !== s.cue) })}>
             <I.close />
           </IconButton>

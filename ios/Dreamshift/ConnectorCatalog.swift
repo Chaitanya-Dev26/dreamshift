@@ -402,12 +402,25 @@ enum CatalogRules {
         out.connected = names
         return out
     }
-    /// The account name as Connect takes it (the server does the same): lower case, other characters as dashes.
+    /// Letters NFKD does not split, as kit/lib/letters.mjs spells them; the cases in web/letters.cases.json hold the three to it.
+    private static let spell: [Unicode.Scalar: String] = [
+        "ı": "i", "ə": "a", "ø": "o", "æ": "ae", "œ": "oe", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ß": "ss",
+        "ħ": "h", "ŧ": "t",
+    ]
+    /// Lower case with accents off and letters like ø, ł, ß spelled in ASCII (kit/lib/letters.mjs `asciiFold`, then lower
+    /// case); every other character stays. The account name and a to-do group's key (`IssueRules.groupKeyFor`).
+    static func asciiLower(_ s: String) -> String {
+        let split = s.decomposedStringWithCompatibilityMapping
+        let bare = String(String.UnicodeScalarView(split.unicodeScalars.filter { !CharacterSet.nonBaseCharacters.contains($0) }))
+        return bare.lowercased().unicodeScalars.map { spell[$0] ?? String($0) }.joined()
+    }
+    /// The account name as Connect takes it (the server does the same): accents off ("Büro" → buro), letters like đ and
+    /// ł spelled out, lower case, other characters as dashes.
     static func accountName(_ s: String) -> String {
-        let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let plain = asciiLower(s.trimmingCharacters(in: .whitespacesAndNewlines))
         var out = ""
         var dash = false
-        for ch in lower.unicodeScalars {
+        for ch in plain.unicodeScalars {
             if ("a" ... "z").contains(ch) || ("0" ... "9").contains(ch) || ch == "-" {
                 if dash && !out.isEmpty { out.append("-") }
                 dash = false
@@ -455,8 +468,8 @@ enum CatalogRules {
                             vars: missing.vars.map { .init(name: $0, label: nil, help: nil, required: true, default: nil) })
     }
 
-    /// Stars, short: 950, 1.2K, 34K (the person's locale).
-    static func starsText(_ n: Int) -> String { n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1))) }
+    /// Stars, short, the one rule of every count (ShortCount): 950, 1.2k, 34k.
+    static func starsText(_ n: Int) -> String { ShortCount.text(Double(n)) }
 
     /// An https link of a key's help (the service's key page); nil for anything else.
     static func helpLink(_ s: String?) -> URL? {

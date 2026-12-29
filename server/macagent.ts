@@ -12,6 +12,7 @@
 // A command that restarts this service (scripts/install.sh, pnpm restart) would cut the channel it runs on and lose
 // its result. Run here, those scripts only leave a mark ($TASKDESK_RESTART_MARK); the restart follows once the server
 // acknowledged the result, in a one-shot launchd job of its own (scripts/restart-service.sh --detached).
+import { endProcess, signalGroup } from './capout.ts';
 import { claudeHere } from './claudethere.ts';
 import { cuaPermissions } from './macperms.ts';
 import { appleSpeechHelper } from './speech/apple.ts';
@@ -39,6 +40,7 @@ import { channelOf, computerChannel, setComputerChannel } from './serverupdate.t
 import { thisComputerChannel } from './devices.ts';
 import { addGrant, allowed, askHere, dismissHere, endGrantHere, forgetPhoneHere, guardFile, guardInfo, hasHelper, pair, pairBegin, revokeGrant, setGuardHere, setWindowHere, unpair } from './macguardmac.ts';
 import { homeData } from './datahome.ts';
+import { clipEnd } from '../shared/text/clip.ts';
 
 /** The same file: real paths (links resolved, also of a file not there yet), case-insensitive like APFS on the Mac. */
 export function samePath(a: string, b: string): boolean {
@@ -141,7 +143,7 @@ export async function updateHere(o: { env?: NodeJS.ProcessEnv; repo?: string; ho
         p.on('close', (code) => (clearTimeout(t), resolve({ code, out })));
       }));
   const r = await run(script);
-  if (r.code !== 0) return { exitCode: r.code, output: r.out.slice(-2000).replace(/^[\uDC00-\uDFFF]/, ''), ms: Date.now() - started, error: 'The update did not start on this computer.' };
+  if (r.code !== 0) return { exitCode: r.code, output: clipEnd(r.out, 2000), ms: Date.now() - started, error: 'The update did not start on this computer.' };
   return { exitCode: 0, output: JSON.stringify({ state: 'started' }), ms: Date.now() - started };
 }
 
@@ -806,11 +808,11 @@ export async function execute(m: { t?: string; command?: string; cwd?: string; n
     if ('error' in checked) return { exitCode: null, output: '', ms: 0, error: checked.error };
     const a = checked.action;
     // This computer's own Dreamshift data (tasks, chats, memory; linkedserver.ts) stays on this computer.
-    const at = (f: string) => samePath(expand(a.args!.path), f);
-    const refused = a.name === 'file.read' || a.name === 'file.write' ? (at(guardFile()) ? 'The Mac guard file stays on this Mac.' : at(loginsKeyFile()) ? 'The logins key file stays on this Mac.' : at(tokensFile()) ? 'The 1Password tokens stay on this Mac.' : at(doneFile()) ? 'The list of changes this Mac ran stays on this Mac.' : refuseLocalData(expand(a.args!.path))) : null;
+    const at = (f: string) => samePath(absolutePath(a.args!.path), f);
+    const refused = a.name === 'file.read' || a.name === 'file.write' ? (at(guardFile()) ? 'The Mac guard file stays on this Mac.' : at(loginsKeyFile()) ? 'The logins key file stays on this Mac.' : at(tokensFile()) ? 'The 1Password tokens stay on this Mac.' : at(doneFile()) ? 'The list of changes this Mac ran stays on this Mac.' : refuseLocalData(absolutePath(a.args!.path))) : null;
     if (refused) return { exitCode: 1, output: '', ms: Date.now() - started, error: refused };
     if (a.name === 'file.read') {
-      const file = expand(a.args!.path);
+      const file = absolutePath(a.args!.path);
       const st = fs.statSync(file);
       if (!st.isFile()) return { exitCode: 1, output: '', ms: Date.now() - started, error: 'not a file' };
       const fd = fs.openSync(file, 'r');
@@ -820,7 +822,7 @@ export async function execute(m: { t?: string; command?: string; cwd?: string; n
       return { exitCode: 0, output: buf.toString('utf8') + (st.size > FILE_MAX ? `\n… (${st.size - FILE_MAX} more bytes)` : ''), ms: Date.now() - started };
     }
     if (a.name === 'file.write') {
-      const file = expand(a.args!.path);
+      const file = absolutePath(a.args!.path);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, a.args!.content);
       return { exitCode: 0, output: `Wrote ${Buffer.byteLength(a.args!.content)} bytes to ${file}`, ms: Date.now() - started };
@@ -835,7 +837,7 @@ export async function execute(m: { t?: string; command?: string; cwd?: string; n
   }
 }
 
-function expand(p: string): string {
+function absolutePath(p: string): string {
   const full = p === '~' ? os.homedir() : p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
   if (!path.isAbsolute(full)) throw new Error('Use an absolute path (or ~/…).');
   return full;
@@ -843,7 +845,7 @@ function expand(p: string): string {
 
 function cwdOf(cwd?: string): string {
   try {
-    const d = cwd ? expand(cwd) : os.homedir();
+    const d = cwd ? absolutePath(cwd) : os.homedir();
     return fs.statSync(d).isDirectory() ? d : os.homedir();
   } catch {
     return os.homedir();
@@ -865,7 +867,7 @@ function run(bin: string, args: string[], cwd: string, timeoutMs: number, starte
     };
     p.stdout.setEncoding('utf8').on('data', add);
     p.stderr.setEncoding('utf8').on('data', add);
-    const t = setTimeout(() => killGroup(p, 'SIGTERM'), timeoutMs);
+    const t = setTimeout(() => signalGroup(p, 'SIGTERM'), timeoutMs);
     p.on('error', (e) => {
       clearTimeout(t);
       resolve({ exitCode: null, output: out.slice(-max), ms: Date.now() - started, error: e.message });
@@ -930,23 +932,8 @@ const used = (id: string) => {
   if (leases.touch(id, Date.now())) busyChanged();
 };
 
-function killGroup(p: ChildProcess, signal: NodeJS.Signals) {
-  try {
-    if (p.pid) process.kill(-p.pid, signal);
-  } catch {
-    try {
-      p.kill(signal);
-    } catch {
-      // gone
-    }
-  }
-}
-
 function endProcs() {
-  for (const p of procs.values()) {
-    killGroup(p, 'SIGTERM');
-    setTimeout(() => killGroup(p, 'SIGKILL'), 5_000).unref();
-  }
+  for (const p of procs.values()) void endProcess(p, { group: true, graceMs: 5_000 });
 }
 
 /** spawn / stdin / stdin-end / kill from the server. Exported for the tests. */
@@ -1001,7 +988,7 @@ export function onProc(id: string, m: { t?: string; kind?: unknown; argv?: unkno
     p.stdin?.write(Buffer.from(m.d, 'base64'));
   }
   else if (m.t === 'stdin-end') p.stdin?.end();
-  else if (m.t === 'kill') killGroup(p, m.signal === 'SIGKILL' || m.signal === 'SIGINT' ? m.signal : 'SIGTERM');
+  else if (m.t === 'kill') signalGroup(p, m.signal === 'SIGKILL' || m.signal === 'SIGINT' ? m.signal : 'SIGTERM');
 }
 
 export const _procs = procs;

@@ -18,13 +18,13 @@ object TourModel {
     /** Who makes each ACP agent (web/vendors.ts `AGENT_VENDOR`); an unknown agent counts as open source. */
     val AGENT_VENDOR = mapOf(
         "kiro" to "amazon", "opencode" to "open", "cursor" to "cursor", "gemini" to "google", "github-copilot-cli" to "github", // i18n-ignore: ids
-        "pi-acp" to "open", "muse-code" to "meta", "goose" to "open", "qwen-code" to "alibaba", "grok-build" to "xai", // i18n-ignore: ids
+        "muse-code" to "meta", "goose" to "open", "qwen-code" to "alibaba", "grok-build" to "xai", "devin" to "cognition", // i18n-ignore: ids
     )
 
     /** The vendors in web/vendors.ts `VENDORS` order, with their labels (brand names; "Open source" is translated where shown). */
     private val VENDORS = listOf(
         "google" to "Google", "openai" to "OpenAI", "amazon" to "Amazon", "meta" to "Meta", "cursor" to "Cursor", // i18n-ignore: brand names
-        "github" to "GitHub", "xai" to "xAI", "alibaba" to "Alibaba", "open" to "Open source", // i18n-ignore: brand names
+        "github" to "GitHub", "xai" to "xAI", "alibaba" to "Alibaba", "cognition" to "Cognition", "open" to "Open source", // i18n-ignore: brand names
     )
 
     fun vendorOf(agent: String?): String = AGENT_VENDOR[agent.orEmpty()] ?: "open"
@@ -37,6 +37,7 @@ object TourModel {
     /** The name key of web/vendors.ts `nameKey`: lower case, no spaces. */
     fun nameKey(s: String): String = s.lowercase().filterNot { it.isWhitespace() }
 
+    // COMPAT-UNTIL 2027-07-12: older servers without `installable`
     /** An agent the tour may offer: on this machine, or one Dreamshift can install (an older server says nothing: offer it). */
     fun offered(e: CatalogEntry): Boolean = e.installed == true || e.installable != false
 

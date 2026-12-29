@@ -19,7 +19,8 @@ const { catalogPage, catalogRows, topRows } = await import('./connectorcatalog.t
 const { ConnectorIndex } = await import('./connectorindex.ts');
 const { GithubList, githubEntry } = await import('./connectorgithub.ts');
 const { LOW_USAGE_REACH, PopularityData, lowUsage, oneReachPerDomain, popularityOf, rankOf, reachScore, readRanks, trustedDomain, usageScore } = await import('./connectorpopularity.ts');
-const { fetchIcon, iconHash, iconPath, privateAddress, resetIcons, serveIcon } = await import('./connectoricons.ts');
+const { fetchIcon, iconHash, iconPath, resetIcons, serveIcon } = await import('./connectoricons.ts');
+const { blockedAddress } = await import('./netaddr.ts');
 
 const kit: KitEntry[] = [
   // A setup that replaces the registry's same server (same address): the registry entry is left out.
@@ -534,6 +535,18 @@ test('index: a full fetch over pages, saved compact, read back; then only what c
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('index: a malformed page keeps the last index', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-index-'));
+  const file = path.join(dir, 'connector-index.json');
+  const now = Date.parse('2026-12-01T00:00:00Z');
+  await new ConnectorIndex({ file, fetch: (async () => Response.json({ servers: [item('com.a/one')] })) as typeof fetch, convert, now: () => now }).refresh();
+  // A week later the full fetch gets an answer with no servers array: the last index stays.
+  const bad = new ConnectorIndex({ file, fetch: (async () => Response.json({ error: 'temporarily unavailable' })) as typeof fetch, convert, now: () => now + 7 * 24 * 60 * 60_000 });
+  await assert.rejects(bad.refresh(), /list of servers/);
+  assert.deepEqual(bad.entries().map((m) => m.registryName), ['com.a/one']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('index: never reaches the network in a test without an injected fetch, nor with TASKDESK_CONNECTOR_INDEX=off', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-index-'));
   const idx = new ConnectorIndex({ file: path.join(dir, 'x.json') });
@@ -577,9 +590,9 @@ function deps(o: { addr?: string; status?: number; type?: string; body?: Buffer;
 }
 
 test('private, loopback, link-local and CGNAT addresses are refused, also inside IPv6', () => {
-  for (const ip of ['10.1.2.3', '127.0.0.1', '169.254.169.254', '172.16.5.4', '172.31.255.1', '192.168.1.1', '100.64.0.1', '0.0.0.0', '::1', '::', 'fc00::1', 'fd12::1', 'fe80::1', '::ffff:10.0.0.1', '::ffff:7f00:1', '::127.0.0.1', '::7f00:1', '64:ff9b::a00:1', '2002:a00:1::1', 'not-an-ip'])
-    assert.equal(privateAddress(ip), true, ip);
-  for (const ip of ['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111']) assert.equal(privateAddress(ip), false, ip);
+  for (const ip of ['10.1.2.3', '127.0.0.1', '169.254.169.254', '172.16.5.4', '172.31.255.1', '192.168.1.1', '100.64.0.1', '0.0.0.0', '::1', '::', 'fc00::1', 'fd12::1', 'fe80::1', '::ffff:10.0.0.1', '::ffff:7f00:1', '::127.0.0.1', '::7f00:1', '64:ff9b::a00:1', '2002:a00:1::1', '192.0.2.1', '203.0.113.9', '2001:db8::1', '::ffff:198.51.100.1', 'not-an-ip'])
+    assert.equal(blockedAddress(ip), true, ip);
+  for (const ip of ['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111']) assert.equal(blockedAddress(ip), false, ip);
 });
 
 test('fetchIcon: private address, http, a redirect to http, too big, not an image, wrong bytes', async () => {
@@ -641,6 +654,13 @@ test('icon route: only addresses the catalog named, served from the cache, SVG w
   const priv = deps({ addr: '192.168.0.10' });
   assert.equal((await get(`/connector-icons/${iconHash(privUrl)}.png`, priv)).status, 502);
   assert.equal(priv.gets.length, 0);
+});
+
+test('a team registry entry takes its registry name as its id, so Connect can add it', () => {
+  const team = { id: 'acme-weather', title: 'Acme Weather', about: 'Forecasts', category: 'data', registryName: 'com.acme/weather', teamSource: 'https://registry.example.com', server: { transport: 'http', url: 'https://weather.example.com/mcp' }, auth: { kind: 'oauth' }, source: 'team' };
+  const c = catalogRows({ kit: [team], registry: [] });
+  assert.equal(catalogPage(c, {}, false).entries[0].id, 'com.acme/weather');
+  assert.equal(c.find('acme-weather')?.e.title, 'Acme Weather');
 });
 
 test('takesAccounts: every connector that reaches an account of the person takes more than one, under names of their own', async () => {

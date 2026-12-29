@@ -3,7 +3,8 @@
 // (web/InboxCalendar.tsx): the day's bounds in the person's time zone, one event's shape, the join link of a meeting,
 // the merge and sort. Tests web/inboxcalendar.test.ts.
 import { instantOf, wallOf } from './wallclock.ts';
-import { clip } from './imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
+import { urlChar, urlEnd } from './urlfind.ts';
 
 /** One event as the kit reads it from the Calendar API (kit/lib/inboxsync.mjs `readAgenda`), trimmed. */
 export type RawEvent = {
@@ -125,7 +126,7 @@ export function dayRange(day: string, tz: string): [number, number] {
 const MEET = /^https:\/\/meet\.google\.com\/[a-z0-9-]+/i;
 const ZOOM = /^https:\/\/([\w-]+\.)?zoom\.(us|com)\/(j|my|w|s)\/[\w.?=&%-]+/i;
 const TEAMS = /^https:\/\/teams\.(microsoft|live)\.com\/(l\/meetup-join|meet)\/\S+/i;
-const WEBEX = /^https:\/\/([\w-]+\.)?webex\.com\/\S+/i;
+const WEBEX = /^https:\/\/(?!help\.)([\w-]+\.)?webex\.com\/\S+/i;
 
 /** Which meeting service a link joins, or null when it is no meeting link. */
 export function joinKind(url: string): JoinKind | null {
@@ -136,10 +137,12 @@ export function joinKind(url: string): JoinKind | null {
   return null;
 }
 
-/** Web addresses in a text (location, description), https only, trailing punctuation cut. */
+/** Web addresses in a text (location, description), https only, the signs after it cut (urlEnd). An address also ends at
+ *  the punctuation of every other script (urlChar in web/urlfind.ts). */
+const HTTPS_URL = new RegExp(String.raw`https:\/\/${urlChar(`<>"'()`)}+`, "giu");
 export function urlsIn(text: string | undefined): string[] {
   const out: string[] = [];
-  for (const m of String(text ?? "").matchAll(/https:\/\/[^\s<>"'()（），。；！？、]+/gi)) out.push(m[0].replace(/[.,;:!?)\]>]+$/, ""));
+  for (const m of String(text ?? "").matchAll(HTTPS_URL)) out.push(urlEnd(m[0]));
   return out;
 }
 
@@ -196,7 +199,7 @@ export const onDay = (e: Pick<CalEvent, "start" | "end">, [from, to]: [number, n
 
 /** Every account's events of one day, merged: all-day first, then by start, then by end, then by title. The same
  *  meeting in two of the person's calendars (an invite to both accounts) shows once. When the copies share a provider
- *  UID, one the person has not declined takes precedence over a declined copy. */
+ *  UID, one the person has not declined takes precedence over a declined copy, and a Join link either copy has stays. */
 export function mergeAgenda(lists: CalEvent[][], range: [number, number]): CalEvent[] {
   const seen = new Map<string, number[]>();
   const out: CalEvent[] = [];
@@ -206,6 +209,7 @@ export function mergeAgenda(lists: CalEvent[][], range: [number, number]): CalEv
     for (const e of list) {
       if (!onDay(e, range)) continue;
       // Copies of an invite share its iCalUID; each occurrence of a series has its own time.
+      // COMPAT-UNTIL 2027-07-06: older kits that send calendar events without iCalUID
       // Older kits omit the UID, so retain their title/time/link comparison.
       const key = e.iCalUID ? JSON.stringify([e.iCalUID, e.allDay, e.start, e.end]) : `${e.allDay ? "d" : "t"}|${e.start}|${e.end}|${e.title.toLowerCase()}|${e.join?.url ?? ""}`;
       const occurrence = counts.get(key) ?? 0;
@@ -214,7 +218,12 @@ export function mergeAgenda(lists: CalEvent[][], range: [number, number]): CalEv
       const previous = positions[occurrence];
       // An untitled event is safe to match only when the provider gave it an identity.
       if ((e.iCalUID || e.title) && previous !== undefined) {
-        if (e.iCalUID && out[previous]!.declined && !e.declined) out[previous] = e;
+        const kept = out[previous]!;
+        const sameResponse = !!kept.declined === !!e.declined && !!kept.tentative === !!e.tentative;
+        if (e.iCalUID && ((kept.declined && !e.declined) || (sameResponse && !kept.join && e.join))) out[previous] = e;
+        const winner = out[previous]!;
+        const other = winner === kept ? e : kept;
+        if (!winner.join && other.join) out[previous] = { ...winner, join: other.join };
         continue;
       }
       positions[occurrence] = out.length;

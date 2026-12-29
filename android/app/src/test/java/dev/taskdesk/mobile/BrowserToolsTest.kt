@@ -21,7 +21,13 @@ class BrowserToolsTest {
         assertNull(previewAddress("https://user:pass@example.com/"))
         assertEquals("https://example.com/page", previewAddress("https://example.com/page"))
         assertEquals("https://example.com/docs?q=1", previewAddress("example.com/docs?q=1"))
-        assertEquals("https://www.google.com/search?q=hello+world", previewAddress("hello world"))
+        assertEquals("https://example.com/?q=a%20b", previewAddress("https://example.com/?q=a b"))
+        assertEquals("https://example.com/?q=a%7Cb&p=%25zz&r=%41", previewAddress("https://example.com/?q=a|b&p=%zz&r=%41"))
+        assertEquals("https://a.com/p%5B1%5D#/route%23anchor", previewAddress("https://a.com/p[1]#/route#anchor"))
+        assertEquals("http://[::1]:5173/a", previewAddress("[::1]:5173/a"))
+        assertEquals("https://www.google.com/search?q=hello%20world", previewAddress("hello world"))
+        // Words with a colon are searched, not refused as a scheme.
+        assertEquals("https://www.google.com/search?q=TypeError%3A%20x", previewAddress("TypeError: x"))
         // A host with letters of any script is an address too (web/omnibox.test.ts).
         assertEquals("https://xn--mller-kva.de/kontakt", previewAddress("müller.de/kontakt"))
         assertEquals("https://xn--mller-kva.de", previewAddress("https://müller.de"))
@@ -36,8 +42,8 @@ class BrowserToolsTest {
         assertEquals("https://www.google.com/search?q=1.2.3.4.5", previewAddress("1.2.3.4.5"))
         assertEquals("https://www.google.com/search?q=127.1", previewAddress("127.1"))
         // A four-part IPv4 address and a site whose last label has a letter stay addresses.
-        assertEquals("https://10.0.0.1:3000", previewAddress("10.0.0.1:3000"))
-        assertEquals("https://192.168.1.1/x", previewAddress("192.168.1.1/x"))
+        assertEquals("http://10.0.0.1:3000", previewAddress("10.0.0.1:3000"))
+        assertEquals("http://192.168.1.1/x", previewAddress("192.168.1.1/x"))
         assertEquals("https://example.com", previewAddress("example.com"))
         assertEquals("https://v2.example.com", previewAddress("v2.example.com"))
     }
@@ -53,20 +59,32 @@ class BrowserToolsTest {
         assertNull(PickRect(0.1f, 0.1f, 0f, 0.2f).crop(400, 800))
     }
 
+    @Test fun previewCaptureShowsTheAppAddressNotTheListener() {
+        val id = "0123456789abcdef"
+        val toApp = { a: String -> PreviewAddress.toApp(a, 40123, mapOf(41000 to id)) }
+        val pick = BrowserPick(url = "http://127.0.0.1:41000/login", tag = "button")
+        val shared = BrowserDraft.shown("http://127.0.0.1:41000/login", byteArrayOf(1), pick, toApp)
+        assertEquals("taskdesk://netshare/$id/login", shared.url)
+        assertEquals("taskdesk://netshare/$id/login", shared.pick?.url)
+        val file = BrowserDraft.shown("http://127.0.0.1:40123/preview/abc/plan.html", byteArrayOf(1), null, toApp)
+        assertEquals("/preview/abc/plan.html", file.url)
+        assertNull(file.pick)
+        // A page on the web keeps its address.
+        assertEquals("https://example.com/a", BrowserDraft.shown("https://example.com/a", byteArrayOf(1), pick, toApp).pick?.url)
+    }
+
     @Test fun browserDraftMessage() {
-        val pick = BrowserPick("button\nprimary", "#go", PickRect(0f, 0f, 1f, 1f), "https://example.com", "Header · at App.tsx:10")
+        val pick = BrowserPick.fromServer(ServerPick("https://example.com", "Shop", "button.go", "#go", "Go", "<button>Go</button>", PickRect(0f, 0f, 40f, 20f), ServerPick.Viewport(400.0, 800.0)))
         val withImage = BrowserDraft("https://example.com", byteArrayOf(1, 2, 3), pick).message("Make it blue", "/tmp/shot.png")
-        assertTrue(withImage.startsWith("Make it blue\n\n${Picks.HEAD}\n- [image #1]: button primary\n  selector: #go\n  page: https://example.com\n  react: Header · at App.tsx:10"))
+        assertTrue(withImage.startsWith("Make it blue\n\n${Picks.HEAD}\n${Picks.lines(pick, 1).joinToString("\n")}\n\n"))
         assertTrue(withImage.contains("/tmp/shot.png (image #1)"))
 
         val (body, picks) = Picks.split(Attachments.split(withImage).first)
         assertEquals("Make it blue", body)
-        assertEquals(1, picks.size)
-        assertEquals(1, picks[0].n)
-        assertEquals("#go", picks[0].selector)
+        assertEquals(listOf(Picks.Shown(1, "<button class=\"go\"> \"Go\"", "", "#go", "https://example.com")), picks)
 
         val noImage = BrowserDraft("https://example.com", null, pick).message("Fix padding", null)
-        assertTrue(noImage.contains("- element: button primary"))
+        assertTrue(noImage.contains("- element: <button class=\"go\">"))
         assertFalse(noImage.contains("Attached files"))
 
         val areaShot = BrowserDraft("https://example.com", byteArrayOf(9), null).message("Check layout", "/tmp/area.png")

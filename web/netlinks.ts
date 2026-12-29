@@ -44,7 +44,8 @@ export function routeLink(raw: string, ctx: NetCtx): NetLink {
   // dreamshift:// is the same link as its taskdesk:// form (deeplink.ts).
   const s = canonicalLink(String(raw ?? '').trim());
   if (!s) return WEB;
-  // The app's deep link. `taskdesk://share?id=…` (no id in the path) is the iPhone share extension's: not ours.
+  // The app's deep link; `share/<id>` is the older form of `netshare/<id>` and opens too, with no end date (links
+  // saved in chats). `taskdesk://share?id=…` (no id in the path) is the iPhone share extension's: not ours.
   const deep = /^taskdesk:\/\/(netshare|share)\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i.exec(s);
   if (deep) {
     const id = deep[2].toLowerCase();
@@ -84,7 +85,7 @@ export function routeLink(raw: string, ctx: NetCtx): NetLink {
 
 /** The only app link the chat's Markdown keeps (md.tsx; DOMPurify drops other `taskdesk:` addresses): a share link,
  *  with an optional page path. */
-export const SHARE_HREF = /^(?:taskdesk|dreamshift):\/\/netshare\/[a-f0-9]{12,32}(\/[^\s"'<>]*)?$/; // either name (deeplink.ts)
+export const SHARE_HREF = /^(?:taskdesk|dreamshift):\/\/(?:netshare|share)\/[a-f0-9]{12,32}([/?#][^\s"'<>]*)?$/; // either name and link form (deeplink.ts)
 
 /** The canonical share link (server/meshshare.ts `shareDeepLink`): opens in every app. */
 export const shareLink = (id: string) => `${LINK_SCHEME}://netshare/${id}`;

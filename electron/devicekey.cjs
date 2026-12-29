@@ -28,6 +28,8 @@ const { spawn } = require('node:child_process');
 const { createCipheriv, createDecipheriv, createECDH, createHash, createPublicKey, hkdfSync, randomBytes, verify } = require('node:crypto');
 const { t: L } = require('./i18n.cjs');
 const connmint = require('./connmint.cjs');
+const { clip } = require('./clip.cjs');
+const { writeFileAtomic } = require('./writeatomic.cjs');
 
 // ---------- sealed boxes and the pairing code (the same as server/sealed.ts and server/macguardsig.ts) ----------
 
@@ -112,15 +114,16 @@ function readUnpairOf(keyB64, mac, text, signatureB64) {
   }
 }
 
+// server/onepass.ts slugOf, the same rule: a vault's slug is stored and seals its token, so it keeps leaving the
+// letters NFKD does not split (ø, ł, ß) out instead of spelling them like an account name (kit/lib/letters.mjs).
 const slugOf = (name) => name.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'vault';
 
 // ---------- the request, checked (the same as server/loginsmac.ts readAsk / askText / readShare) ----------
 
 const ID = /^login_[a-f0-9]{12}$/;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
-// Never ends on the first half of an emoji: web/imagerefs.ts `clip`, which server/loginsmac.ts uses, so both read the
-// same request the same way.
-const str = (v, n) => String(v ?? '').slice(0, n).replace(/[\uD800-\uDBFF]$/, '');
+// The same cut as server/loginsmac.ts (clip), so both read the same request the same way.
+const str = (v, n) => clip(String(v ?? ''), n);
 const boxOk = (s) => s && s.v === SEALED_V && typeof s.epk === 'string' && typeof s.box === 'string' && s.box.length <= 8000 && s.epk.length <= 200;
 /** A vault's name as the dialog shows it: one that is not its slug's own name says the slug too. */
 const shownName = (n, slug) => (n && slugOf(n) === slug ? n : n ? `${n} (${slug})` : slug);
@@ -304,16 +307,9 @@ function pickPasswordStore({ env = process.env, argv = process.argv, names }) {
   return null;
 }
 
+/** Windows keeps only the read-only bit of the mode: the user's own profile folder protects it there. */
 function writePrivate(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, text, { mode: 0o600 });
-  fs.renameSync(tmp, file);
-  try {
-    fs.chmodSync(file, 0o600);
-  } catch {
-    // Windows: the user's own profile folder protects it
-  }
+  writeFileAtomic(file, text, { mode: 0o600 });
 }
 
 /**

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { cleanEnv } from './env.ts';
 import { runAs, type RunAsPerson } from './runas.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 export const MAX_READ = 1024 * 1024;
 export const MAX_DIFF = 512 * 1024;
@@ -108,10 +109,11 @@ if git -c core.fsmonitor=false rev-parse --is-inside-work-tree >/dev/null 2>&1; 
 else find . -mindepth 1 \\( -name .git -o -name node_modules \\) -prune -o -type f -print0 2>/dev/null; fi | ${SWAP} | head -n ${MAX_ALL + 1} | ${SWAP}`;
 // Text search in the folder's files ($3, fixed text, any case): git grep in a repository (tracked and untracked, not
 // ignored), else grep. Each hit: path NUL line NUL text (grep: path NUL line:text), one more than MAX_HITS to tell
-// there are more, lines cut at 4096 (the longest Linux path) so a long path keeps its line number.
+// there are more, lines cut at 4096 bytes (the longest Linux path) so a long path keeps its line number. LC_ALL=C: a Mac's
+// cut stops at the first line that is not UTF-8.
 const GREP = `cd -- "$p" || exit 4
 if git -c core.fsmonitor=false rev-parse --is-inside-work-tree >/dev/null 2>&1; then git -c core.fsmonitor=false -c grep.fallbackToNoIndex=false grep -z -I -n -i -F --untracked --no-color -e "$3" -- . 2>/dev/null
-else grep -rIniF --null --exclude-dir=.git --exclude-dir=node_modules -e "$3" . 2>/dev/null; fi | head -n ${MAX_HITS + 1} | cut -c1-4096`;
+else grep -rIniF --null --exclude-dir=.git --exclude-dir=node_modules -e "$3" . 2>/dev/null; fi | head -n ${MAX_HITS + 1} | LC_ALL=C cut -c1-4096`;
 
 export const SCRIPTS = {
   all: `${RESOLVE}
@@ -296,23 +298,20 @@ export async function writePath(person: RunAsPerson | undefined, root: string, r
     return { size, mtime: mtime * 1000 };
   }
   const real = realIn(root, rel);
+  // The rename below needs only a writable folder: ask for the file's own permission, as the person's script does.
+  try {
+    fs.accessSync(real, fs.constants.W_OK);
+  } catch {
+    throw new FileError(400, 'Not a file you can open here.');
+  }
   const fd = openRegular(real, fs.constants.O_RDONLY);
-  let mode: number;
   try {
     const st = fs.fstatSync(fd);
     if (sinceSec !== null && Math.floor(st.mtimeMs / 1000) !== sinceSec) throw new FileError(409, 'The file changed on disk since you opened it. Reload it first.');
-    mode = st.mode & 0o7777;
   } finally {
     fs.closeSync(fd);
   }
-  const tmp = path.join(path.dirname(real), `.taskdesk-save.${process.pid}.${Date.now()}`);
-  try {
-    fs.writeFileSync(tmp, text, { mode, flag: 'wx' });
-    fs.renameSync(tmp, real);
-  } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
-  }
+  writeFileAtomic(real, text); // keeps the file's mode
   const after = fs.statSync(real);
   return { size: after.size, mtime: Math.floor(after.mtimeMs / 1000) * 1000 };
 }

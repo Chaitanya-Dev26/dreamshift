@@ -36,6 +36,7 @@ data class Pairing(val host: String, val port: Int, val token: String, val mesh:
         /** What a scanned or pasted old pairing link (`isOldCode`) and an old saved pairing (`Pairing.isOld`) say. */
         val OLD_CODE: String get() = tr("This is an old Tailscale code. Dreamshift now connects through the Dreamshift network: make a phone code in Settings › Environments › Add › Add phone on a device that is in already.")
 
+        // COMPAT-UNTIL 2027-07-12: older servers' Tailscale pair links (refused with OLD_CODE)
         /** A `taskdesk://pair?…` link of older servers (a pairing over Tailscale): no longer accepted (`OLD_CODE`). */
         fun isOldCode(link: String): Boolean {
             val u = runCatching { URI(DeepLink.canonical(link).trim()) }.getOrNull() ?: return false
@@ -172,9 +173,10 @@ object PairCode {
 
     data class Address(val host: String, val port: Int)
 
-    /** With or without dashes and spaces, any case, O for 0 and I or L for 1: the 12 signs, or null. */
+    /** With or without dashes and spaces, any case, O for 0 and I or L for 1, full-width or with the Japanese long vowel
+     *  mark as a dash (TextIn): the 12 signs, or null. */
     fun normalize(text: String): String? {
-        val s = text.uppercase().replace(Regex("[\\s\\-_.·–—]"), "").replace('O', '0').replace('I', '1').replace('L', '1')
+        val s = TextIn.plain(text).uppercase().replace(Regex("[\\s\\-_.·–—]"), "").replace('O', '0').replace('I', '1').replace('L', '1')
         return if (s.length == LENGTH && s.all { it in ALPHABET }) s else null
     }
 

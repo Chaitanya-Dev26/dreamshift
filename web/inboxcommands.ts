@@ -4,7 +4,7 @@
 // do itself (Reply, Star, Label, Trash, …) opens the conversation and runs there (`queueAct` / `takeAct`).
 // The command list is pure and tested (inboxcommands.test.ts).
 import { t } from "./i18n.ts";
-import { clip } from "./imagerefs.ts";
+import { clip } from "../shared/text/clip.ts";
 import { channelName, type InboxSource, type InboxThread } from "./inbox-rules.ts";
 
 /** Runs one Inbox command in the list or the open thread: `detail` is the command's `act`. */
@@ -99,8 +99,6 @@ export function inboxCommands(s: InboxSel | null): InboxCommand[] {
   const out: InboxCommand[] = [];
   if (th) {
     const name = th.subject || th.people.join(", ");
-    // clip, not slice: the hint never holds half an emoji.
-    // clip, not slice: the hint never holds half an emoji.
     const hint = name ? t("The selected conversation: {name}", { name: clip(name, 60) }) : undefined;
     const c = (act: InboxAct, label: string, keys?: string) => out.push({ act, label, keys, hint });
     c("done", th.state === "done" ? t("Back to the Inbox") : t("Done: archive"), "E");

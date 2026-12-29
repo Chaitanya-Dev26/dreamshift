@@ -21,7 +21,7 @@ const { fireReminders } = await import('./runner.ts');
 const { resolveRemind, remindLabel } = await import('./routes/tasks.ts');
 const { LOCAL_CTX } = await import('./ctx.ts');
 const { viewOf } = await import('../web/view.ts');
-const { remindAtOf, cardPresets } = await import('../web/when.ts');
+const { remindAtOf } = await import('../web/when.ts');
 
 const H = 3600_000;
 const newTask = () => {
@@ -49,10 +49,6 @@ test('remindAtOf: relative from the click, ISO, words; never the past', () => {
   assert.equal(remindAtOf('mon 9am', now), new Date(2026, 10, 23, 9).getTime());
   assert.equal(remindAtOf('soon', now), null);
   assert.equal(remindAtOf('+0h', now), null);
-  const p = cardPresets(now);
-  assert.deepEqual(p.map((x) => x.label), ['In 1 h', 'In 3 h', 'Tomorrow 9:00', 'Monday 9:00']);
-  assert.equal(p[2].at, new Date(2026, 10, 21, 9).getTime());
-  assert.equal(p[3].at, new Date(2026, 10, 23, 9).getTime());
 });
 
 test('report_done: a remind step needs a valid at; it is stored with the card', async () => {
@@ -94,6 +90,49 @@ test('picking a remind step hides the task, keeps the card open; when due the ag
   assert.deepEqual(sent[0].slice(2), ['continue', 'system', undefined]);
   assert.equal(store.getTask(t.id)!.remindAt, null);
   assert.equal(store.getTask(t.id)!.remindThen, null);
+});
+
+test('a pick by index while the newest done card is deciding gets 409 and never takes an older card\'s step', async () => {
+  const t = newTask();
+  const step = { label: 'Check in 2 h', description: 'd', kind: 'remind' as const, at: '+2h' };
+  const a = store.addEvent(t.id, { kind: 'done', summary: 'Waiting', links: [], nextSteps: [step, { label: 'Deploy', description: 'd', kind: 'here' as const }] });
+  store.addEvent(t.id, { kind: 'done', summary: 'Not yet', links: [], nextSteps: [step], deciding: true });
+  for (const [path, body] of [['next', { index: 0 }], ['next', { index: 1 }], ['next', { indices: [1] }], ['remind', { step: 0 }]] as const) {
+    const r = await callApi(LOCAL_CTX, 'POST', `/api/tasks/${t.id}/${path}`, body);
+    assert.equal(r.status, 409, `${path} ${JSON.stringify(body)}`);
+    assert.match(String((r.body as { error?: string }).error), /still decides/);
+  }
+  const older = store.getEvents(t.id).find((e) => e.id === a.id) as { reminded?: number[]; chosen?: number };
+  assert.equal(older.reminded, undefined);
+  assert.equal(older.chosen, undefined);
+  assert.equal(store.getTask(t.id)!.remindAt ?? null, null);
+  // A card turned back offers no step, and the one before it is not picked instead.
+  const u = newTask();
+  store.addEvent(u.id, { kind: 'done', summary: 'Waiting', links: [], nextSteps: [step] });
+  store.addEvent(u.id, { kind: 'done', summary: 'Not yet', links: [], nextSteps: [step], closed: 'Not done yet.', turnedBack: true });
+  assert.ok('error' in resolveRemind(u, { step: 0 }));
+  assert.equal((await callApi(LOCAL_CTX, 'POST', `/api/tasks/${u.id}/next`, { index: 0 })).status, 400);
+  assert.equal((await callApi(LOCAL_CTX, 'POST', `/api/tasks/${u.id}/remind`, { step: 0 })).status, 400);
+  assert.equal(store.getTask(u.id)!.remindAt ?? null, null);
+});
+
+test('a remind step of a card whose step was already chosen gets 409, as through next', async () => {
+  const t = newTask();
+  const step = { label: 'Check in 2 h', description: 'd', kind: 'remind' as const, at: '+2h' };
+  store.addEvent(t.id, { kind: 'done', summary: 'Done', links: [], nextSteps: [{ label: 'Deploy', description: 'd', kind: 'here' as const }, step], chosen: 0 });
+  assert.equal((await callApi(LOCAL_CTX, 'POST', `/api/tasks/${t.id}/next`, { index: 1 })).status, 409);
+  assert.equal((await callApi(LOCAL_CTX, 'POST', `/api/tasks/${t.id}/remind`, { step: 1 })).status, 409);
+  assert.equal(store.getTask(t.id)!.remindAt ?? null, null);
+});
+
+test("a pick that names an older done card (stale doneId) gets 409 and leaves the newest card as it was", async () => {
+  const t = newTask();
+  const a = store.addEvent(t.id, { kind: 'done', summary: 'Done', links: [], nextSteps: [{ label: 'Deploy', description: 'd', kind: 'here' as const }] });
+  const b = store.addEvent(t.id, { kind: 'done', summary: 'Done again', links: [], nextSteps: [{ label: 'Merge', description: 'd', kind: 'here' as const }] });
+  const r = await callApi(LOCAL_CTX, 'POST', `/api/tasks/${t.id}/next`, { index: 0, doneId: a.id });
+  assert.equal(r.status, 409);
+  assert.match(String((r.body as { error?: string }).error), /older done card/);
+  assert.equal((store.getEvents(t.id).find((e) => e.id === b.id) as { chosen?: number }).chosen, undefined);
 });
 
 test('setting and clearing a reminder leaves a running task in Working', async () => {
@@ -270,18 +309,17 @@ test("remindLabel: the app's time zone, else the server's", () => {
   assert.equal(remindLabel(at, 42), remindLabel(at));
 });
 
-test('every quick pick of a done card hides the task in Reminders until then (Alice, 21.11.)', async () => {
+test('a quick pick on a done card hides the task in Reminders until then (Alice, 21.11.)', async () => {
   const { viewOf } = await import('./push.ts');
-  for (const p of cardPresets()) {
-    const t = newTask();
-    await tools(t.id)('report_done').handler({ summary: 'Both done.' });
-    assert.equal(viewOf(store.getTask(t.id)!), 'input');
-    assert.equal((await callApi(LOCAL_CTX, 'POST', `/api/tasks/${t.id}/remind`, { until: p.at })).status, 200, p.label);
-    const task = store.getTask(t.id)!;
-    assert.equal(task.remindAt, p.at, p.label);
-    assert.equal(viewOf(task), 'reminders', p.label);
-    assert.ok(store.getEvents(t.id).some((e) => e.kind === 'activity' && e.act === 'remind'), p.label);
-  }
+  const until = Date.now() + H;
+  const t = newTask();
+  await tools(t.id)('report_done').handler({ summary: 'Both done.' });
+  assert.equal(viewOf(store.getTask(t.id)!), 'input');
+  assert.equal((await callApi(LOCAL_CTX, 'POST', `/api/tasks/${t.id}/remind`, { until })).status, 200);
+  const task = store.getTask(t.id)!;
+  assert.equal(task.remindAt, until);
+  assert.equal(viewOf(task), 'reminders');
+  assert.ok(store.getEvents(t.id).some((e) => e.kind === 'activity' && e.act === 'remind'));
 });
 
 test('a reminder renames the task to why it waits: the step or option title, or one from the model (Alice, 02.12.)', async () => {

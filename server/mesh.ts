@@ -12,11 +12,12 @@
 // person's device). The key never goes into a log or a task event.
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 import path from 'node:path';
-import type { Ctx } from './ctx.ts';
+import { byAgent, type Ctx } from './ctx.ts';
 import { isMultiplayer } from './people.ts';
 import { prettyHost } from '../web/device.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
 import { LINK_SCHEME } from '../web/deeplink.ts';
 import { homeData } from './datahome.ts';
 
@@ -71,11 +72,8 @@ export function setHeadscaleForTest(fn: Headscale | null) {
 }
 
 type HsUser = { id: number | string; name: string };
-type HsNode = { id: number | string; name?: string; given_name?: string; givenName?: string; user?: { name?: string }; ip_addresses?: string[]; ipAddresses?: string[]; last_seen?: unknown; lastSeen?: unknown; online?: boolean; tags?: string[]; pre_auth_key?: { id?: number | string } | null; preAuthKey?: { id?: number | string } | null };
+type HsNode = { id: number | string; name?: string; given_name?: string; givenName?: string; user?: { name?: string }; ip_addresses?: string[]; ipAddresses?: string[]; last_seen?: unknown; lastSeen?: unknown; online?: boolean; expiry?: unknown; tags?: string[]; pre_auth_key?: { id?: number | string } | null; preAuthKey?: { id?: number | string } | null };
 
-/** An agent (or another task's agent through `api`) asks: never for joining or removing devices. Single-user: the
- *  person's own clicks act as 'system' (LOCAL_CTX), an agent as 'agent' or with `via`. */
-const byAgent = (ctx: Ctx) => ctx.actor.kind === 'agent' || !!ctx.via;
 
 /** The Headscale user of a context (the person, or the one owner of a server without people.json). */
 function userFor(ctx: Ctx): string | null {
@@ -168,11 +166,7 @@ function rememberKey(id: string, note: KeyNote) {
   const keys = readKeys();
   for (const [k, v] of Object.entries(keys)) if (!(note.at - v.at < KEEP_MS)) delete keys[k];
   keys[id] = note;
-  const file = KEYS_FILE();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(keys, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeFileAtomic(KEYS_FILE(), JSON.stringify(keys, null, 2), { mode: 0o600 });
 }
 
 /**
@@ -262,6 +256,18 @@ export async function allMeshNodes(): Promise<{ id: string; name: string; person
   return out;
 }
 
+/**
+ * A node that signed out (the desktop app's Sign out or a new join logs its old node out, `taskdesk-net --logout`) or
+ * was expired: Headscale keeps it with an expiry in the past, and it can never come back without a new invite link.
+ * Nodes never expire by themselves here (`node.expiry: 0`, scripts/server/mesh.sh), so only a sign-out sets one.
+ */
+export function signedOut(n: { expiry?: unknown }, now = Date.now()): boolean {
+  const e = n.expiry as { seconds?: number | string } | string | null | undefined;
+  const at = typeof e === 'string' ? Date.parse(e) : e && e.seconds != null ? Number(e.seconds) * 1000 : NaN;
+  // Go's zero time (0001-01-01) and a missing expiry: none.
+  return Number.isFinite(at) && at > 0 && at <= now;
+}
+
 export async function meshDevices(ctx: Ctx): Promise<MeshDevice[]> {
   const user = userFor(ctx);
   if (!user || !meshConfig()) return [];
@@ -271,7 +277,8 @@ export async function meshDevices(ctx: Ctx): Promise<MeshDevice[]> {
   const paired = await import('./macchannel.ts').then((m) => ({ list: m.macStatus(ctx.person ?? null).macs, same: m.sameComputer })).catch(() => null);
   const shown = (name: string, kind: DeviceKind) => (kind === 'phone' ? name : (paired?.list.find((m) => paired.same(m, { name }))?.label ?? prettyHost(name)));
   return nodes
-    .filter((n) => n.user?.name === user && !(n.tags ?? []).length)
+    // A signed-out node is no device of the person's any more: it does not show as one that is offline.
+    .filter((n) => n.user?.name === user && !(n.tags ?? []).length && !signedOut(n))
     .map((n) => {
       const seen = (n.last_seen ?? n.lastSeen) as { seconds?: number | string } | string | undefined;
       const lastSeen = typeof seen === 'string' ? seen : seen?.seconds ? new Date(Number(seen.seconds) * 1000).toISOString() : null;
@@ -307,11 +314,7 @@ function readNames(): Record<string, string> {
   }
 }
 function writeNames(names: Record<string, string>) {
-  const file = NAMES_FILE();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(names, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeFileAtomic(NAMES_FILE(), JSON.stringify(names, null, 2), { mode: 0o600 });
 }
 
 /** Custom name the person gave one of their mesh devices, or null if never renamed. */
@@ -325,7 +328,6 @@ export function customDeviceName(ctx: Ctx, id: string): string | null {
 /** Gives one of the person's own mesh devices a custom display name. */
 export async function renameDevice(ctx: Ctx, id: string, name: string): Promise<{ ok: true; name: string } | { ok: false; status: number; error: string }> {
   if (byAgent(ctx)) return { ok: false, status: 403, error: 'Only the person can rename a device.' };
-  // clip, not slice: a limit inside an emoji drops one character, never half a surrogate pair.
   const clean = clip(name.trim(), 80);
   if (!clean) return { ok: false, status: 400, error: 'The name is empty.' };
   const user = userFor(ctx);

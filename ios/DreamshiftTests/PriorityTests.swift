@@ -65,4 +65,19 @@ final class PriorityTests: XCTestCase {
         _ = try Demo.handle(path: "/api/tasks/t1/priority", method: "POST", body: JSONSerialization.data(withJSONObject: ["on": false]))
         XCTAssertEqual(try t1()?.isPriority, false)
     }
+
+    /// Undo of a priority change: every case of web/priority.cases.json, as web/priority.test.ts and Android's PriorityTest.
+    func testPriorityBackCases() throws {
+        struct Back: Decodable { var on: Bool; var minutes: Int }
+        struct Case: Decodable { var name: String; var before: TaskItem.Priority?; var back: Back }
+        struct File: Decodable { var now: Double; var cases: [Case] }
+        let url = try XCTUnwrap(Bundle(for: PriorityTests.self).url(forResource: "priority.cases", withExtension: "json"))
+        let file = try JSONDecoder().decode(File.self, from: Data(contentsOf: url))
+        XCTAssertGreaterThanOrEqual(file.cases.count, 5)
+        for c in file.cases {
+            let b = TaskItem.priorityBack(c.before, now: file.now)
+            XCTAssertEqual(b.on, c.back.on, c.name)
+            XCTAssertEqual(b.minutes, c.back.minutes, c.name)
+        }
+    }
 }

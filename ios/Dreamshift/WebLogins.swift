@@ -247,6 +247,7 @@ struct LoginGrantItem: Codable, Identifiable {
 /// `manager`: onepassword, bitwarden, keepassxc, or taskdesk (Dreamshift's own vaults, listed under Your vaults instead).
 struct LoginVaultInfo: Codable, Identifiable { var slug: String; var name: String; var account: String?; var tier: String; var items: Int?; var indexedAt: Double?; var sealedTo: String?; var manager: String?; var id: String { slug } }
 struct LoginKeyInfo: Codable { var publicKey: String; var code: String }
+/// COMPAT-UNTIL 2027-07-12: older servers without platform/presence (a Mac with Touch ID)
 /// A computer set up for passwords: `platform` mac, windows or linux and `presence` touchid, hello or dialog (how it
 /// asks; ComputerCheck in MacGuard.swift). Older servers send neither: a Mac with Touch ID.
 struct LoginMacInfo: Codable { var publicKey: String; var host: String; var label: String?; var code: String; var platform: String?; var presence: String? }
@@ -259,6 +260,7 @@ struct WebLoginsPage: Codable {
     var minutes: Int
     var key: LoginKeyInfo?
     var mac: LoginMacInfo?
+    /// COMPAT-UNTIL 2027-07-12: older servers that send only mac
     /// Every computer set up for passwords (several Macs, PCs, Linux desktops); older servers send only `mac`.
     var computers: [LoginMacInfo]?
     var macToAdd: LoginMacToAdd?
@@ -269,6 +271,9 @@ struct WebLoginsPage: Codable {
     /// This iPhone's keep copy of each Dreamshift vault the linked computer has none of yet: sealed to the computer here,
     /// so both devices show and open the same vaults (MacView.swift addMacLogins, server/pwstore.ts macKeepNeeds).
     var macKeep: [String: SealedToken?]?
+    /// The approvals whose opened connector sign-in this phone keeps for a refresh later (server connseal.ts
+    /// mintHolds): MintHolder drops everything else it holds. nil from a server before it sent the list.
+    var hold: [String]?
     var vaults: [LoginVaultInfo]
     var grants: [LoginGrantItem]
     var fills: [LoginFill]?
@@ -404,7 +409,7 @@ struct WebLoginsSections: View {
                         PwAppLogo(app: app, size: 22).tipOnHold(app.name)
                     }
                     IconColWho(name: v.name, sub: v.items == nil && page.listTokens?[v.slug] != nil ? tr("list not read yet") : nil)
-                    NumCell(n: v.items, symbol: "key", tip: v.items == 1 ? tr("1 login") : tr("{n} logins", ["n": v.items ?? 0]), width: 40)
+                    NumCell(n: v.items, symbol: "key", tip: plural("1 login", "{n} logins", v.items ?? 0), width: 40)
                     IconCell(symbol: v.tier == "free" ? LevelIcon.of("free") : LevelIcon.of("approval"),
                              tip: v.tier == "free" ? "\(tr("Fills at once")) · \(tr("Free: agents use these logins without asking you"))" : "\(tr("Needs your approval here")) · \(tr("On request: you approve on your phone or computer (fingerprint or face)"))")
                 }
@@ -718,8 +723,8 @@ struct AddVaultSheet: View {
                 let r = try await sendList(api: api, person: page.person, slug: slug, name: pick, token: t)
                 // One login says so in the singular (Android's VaultModel.addVault the same).
                 let added = r.failed == nil
-                    ? (r.items == 1 ? tr("{name} is added: 1 login.", ["name": pick]) : tr("{name} is added: {n} logins.", ["name": pick, "n": r.items]))
-                    : (r.items == 1 ? tr("{name} is added: 1 login, some not read yet.", ["name": pick]) : tr("{name} is added: {n} logins, some not read yet.", ["name": pick, "n": r.items]))
+                    ? (plural("{name} is added: 1 login.", "{name} is added: {n} logins.", r.items, ["name": pick]))
+                    : (plural("{name} is added: 1 login, some not read yet.", "{name} is added: {n} logins, some not read yet.", r.items, ["name": pick]))
                 text = added.replacingOccurrences(of: "..", with: ".")
             }
             token = ""
@@ -812,7 +817,7 @@ struct OtherManagerSheet: View {
         do {
             let r = try await api.siteLoginsAddFreeOther(manager: manager, name: val("name"), account: account, fields: sent)
             vals = [:]
-            done((true, r.items == 1 ? tr("{name} added: 1 login agents can use.", ["name": r.name]) : tr("{name} added: {n} logins agents can use.", ["name": r.name, "n": r.items])))
+            done((true, plural("{name} added: 1 login agents can use.", "{name} added: {n} logins agents can use.", r.items, ["name": r.name])))
         } catch { self.error = error.localizedDescription }
     }
 }

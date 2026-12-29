@@ -23,6 +23,25 @@ const fresh = () => {
 }
 const fb = { type: 'feedback', description: 'Merge Taskdesk PRs without asking after green CI', body: 'Merge and deploy after CI is green.', why: 'Tim said so on 2026-12-01.' }
 
+test('indexEdit: a note\'s line is replaced where it stands or added at the end, and MEMORY.md is written once, only when changed', () => {
+  const { store } = fresh()
+  fs.mkdirSync(store.dir, { recursive: true })
+  const file = path.join(store.dir, 'MEMORY.md')
+  fs.writeFileSync(file, '# Notes\n- [A](a.md) — old\n- [B](b.md) — b\n')
+  const ix = store.indexEdit()
+  assert.equal(ix.line('b.md'), '- [B](b.md) — b')
+  ix.put('a.md', '- [A](a.md) — new $& stays')
+  ix.put('c.md', '- [C](c.md) — c')
+  assert.equal(fs.readFileSync(file, 'utf8'), '# Notes\n- [A](a.md) — old\n- [B](b.md) — b\n', 'nothing written before write()')
+  ix.write()
+  assert.equal(fs.readFileSync(file, 'utf8'), '# Notes\n- [A](a.md) — new $& stays\n- [B](b.md) — b\n- [C](c.md) — c\n')
+  fs.utimesSync(file, new Date(1e12), new Date(1e12))
+  const same = store.indexEdit()
+  same.put('b.md', '- [B](b.md) — b')
+  same.write()
+  assert.equal(fs.statSync(file).mtimeMs, 1e12, 'an unchanged index is not rewritten')
+})
+
 test('the store is ~/.taskdesk/memory unless TASKDESK_MEMORY_DIR names another', () => {
   assert.equal(storeDir('/home/alice', {}), '/home/alice/.taskdesk/memory')
   assert.equal(storeDir('/home/alice', { TASKDESK_MEMORY_DIR: '~/notes' }), '/home/alice/notes')
@@ -41,6 +60,13 @@ test('a note round-trips, and Claude Code notes (type at the top or under metada
   assert.equal(slugOf('Größe & Über: Test!'), 'grosse-uber-test')
   assert.equal(slugOf('Æsop Søren Akıncı Łukasz Þór Đakovo Œuvre'), 'aesop-soren-akinci-lukasz-thor-dakovo-oeuvre')
   assert.equal(slugOf('STRAẞE'), 'strasse')
+})
+
+test('slugOf: the kit slug cut to 60 characters, never ending on a dash', () => {
+  assert.equal(slugOf(`${'a'.repeat(59)} b`), 'a'.repeat(59))
+  assert.equal(slugOf('Ünïcödé Ⅻ ﬁle'), 'unicode-xii-file')
+  assert.equal(slugOf(null), '')
+  assert.equal(slugOf(42), '42')
 })
 
 test('a backslash reads back as it was saved, so saving a note as read never doubles it', () => {
@@ -185,7 +211,7 @@ test('save refuses: wrong type, no why for feedback, secrets, near duplicates (u
   const { store } = fresh()
   assert.throws(() => store.save({ ...fb, type: 'misc' }), /type must be/)
   assert.throws(() => store.save({ ...fb, why: undefined }), /needs a why/)
-  assert.throws(() => store.save({ type: 'reference', description: 'Stripe key', body: 'The key is sk-live-abcdefghijklmnopqrstuvwxyz123' }), /secret|API key/i)
+  assert.throws(() => store.save({ type: 'reference', description: 'Stripe key', body: `The key is ${['sk', 'live', 'abcdefghijklmnopqrstuvwxyz123'].join('_')}` }), /secret|Stripe key/i)
   assert.throws(() => store.save({ type: 'reference', description: 'x', body: 'x'.repeat(LIMITS.body + 1) }), /longer than/)
   store.save(fb)
   assert.throws(() => store.save({ ...fb, name: 'other-name', description: 'Merge Taskdesk PRs without asking once CI is green' }), /nearly the same: "merge-taskdesk-prs/)
@@ -255,6 +281,19 @@ test('search ranks title words over body words; brief puts this folder first and
   store.save({ type: 'reference', description: 'Go toolchain', body: 'Pinned go version.', new: true })
   assert.deepEqual(store.search('go').map((h) => h.name), ['go-toolchain'])
   assert.ok(!store.search('googl').some((h) => h.name === 'go-toolchain'))
+})
+
+test('search excerpts find accent-folded matches without losing the original text', () => {
+  const { store } = fresh()
+  const prefix = 'Unrelated context. 🧭 '.repeat(25)
+  store.save({ type: 'reference', description: 'Travel notes', body: `${prefix}Café in İstanbul serves coffee.`, new: true })
+  const [hit] = store.search('cafe')
+  assert.ok(hit, 'search finds the accented match')
+  assert.match(hit.excerpt, /^….*Café in İstanbul serves coffee/)
+  assert.ok(hit.excerpt.isWellFormed(), 'never cut through an emoji')
+  // The same fold as every search: ß as ss.
+  store.save({ type: 'reference', description: 'Office address', body: 'Hauptstraße 5', new: true })
+  assert.deepEqual(store.search('hauptstrasse').map((h) => h.excerpt), ['Hauptstraße 5'])
 })
 
 test('lint finds duplicates, missing types, index drift and paths that are gone', () => {
@@ -432,6 +471,18 @@ test('lint names notes with a secret (Claude Code can write them natively)', () 
   assert.deepEqual(store.lint().secrets, ['tok'])
 })
 
+test('a MEMORY.md kept in a dotfiles repo stays a link when a save changes the index', () => {
+  const { home, store } = fresh()
+  const dot = path.join(home, 'dotfiles')
+  fs.mkdirSync(dot, { recursive: true })
+  fs.mkdirSync(store.dir, { recursive: true })
+  fs.writeFileSync(path.join(dot, 'MEMORY.md'), '# Mine\n')
+  fs.symlinkSync(path.join(dot, 'MEMORY.md'), path.join(store.dir, 'MEMORY.md'))
+  store.save(fb)
+  assert.ok(fs.lstatSync(path.join(store.dir, 'MEMORY.md')).isSymbolicLink())
+  assert.match(fs.readFileSync(path.join(dot, 'MEMORY.md'), 'utf8'), /^# Mine\n- \[.*\]\(.*\.md\)/)
+})
+
 test('adopt keeps a linked settings.json a link; unadopt gives Claude Code its folder back', () => {
   const { home } = fresh()
   const dot = path.join(home, 'dotfiles')
@@ -594,6 +645,14 @@ test('import: Codex memories and Antigravity Knowledge Items come in like Claude
   assert.ok(s.from.includes(other))
 })
 
+test("import: a Codex group's folder with spaces keeps its whole path", () => {
+  const { home } = fresh()
+  const codex = path.join(home, '.codex', 'memories_v2')
+  fs.mkdirSync(codex, { recursive: true })
+  fs.writeFileSync(path.join(codex, 'MEMORY.md'), `# Task Group: Invoice exports\napplies_to: cwd=${home}/Source/Client Work; reuse_rule=same repo\n- run make export\n`)
+  assert.deepEqual(codexItems(codex, home).map((i) => i.project), ['~/Source/Client Work'])
+})
+
 test('import: no Codex or Antigravity folders, nothing happens', () => {
   const { home, store } = fresh()
   assert.deepEqual(importOthers({ home, store, env: {} }), { imported: [], updated: [], skipped: 0, secrets: [], renamed: [], from: [] })
@@ -701,4 +760,43 @@ test('import: a long description or body is cut to the store\'s limits at whole 
   assert.equal(store.get('antigravity-long-notes').body, 'x'.repeat(3980) + '\n\n(shortened)')
   assert.ok(!store.notes().some((n) => lone.test(n.description + n.body)))
   assert.deepEqual(store.lint({ home }).tooLong, [])
+})
+
+test('import: one naming rule for every import; items of one name, or one 60-character beginning, keep their own notes (#6155, #7787)', () => {
+  const { home, store } = fresh()
+  const t0 = Date.parse('2026-12-01T00:00:00Z')
+  const put = (p, text) => {
+    fs.mkdirSync(path.dirname(p), { recursive: true })
+    fs.writeFileSync(p, text)
+    fs.utimesSync(p, new Date(t0), new Date(t0))
+  }
+  const group = (folder, fact) => [`# Task Group: Deployment`, `scope: How ${folder} is deployed`, `applies_to: cwd=${home}/Source/${folder}; reuse_rule=same repo`, '## Reusable knowledge', `- ${fact}`].join('\n')
+  put(path.join(home, '.codex', 'memories_v2', 'MEMORY.md'), `${group('shop', 'shop deploys with fly')}\n${group('blog', 'blog deploys with pages')}\n`)
+  for (const id of ['ki-shop', 'ki-blog']) {
+    put(path.join(home, '.gemini', 'antigravity', 'knowledge', id, 'metadata.json'), JSON.stringify({ title: 'Deployment', summary: `How ${id} is deployed` }))
+    put(path.join(home, '.gemini', 'antigravity', 'knowledge', id, 'artifacts', 'a.md'), `${id} facts`)
+  }
+  const claude = (project) => put(path.join(home, '.claude', 'projects', project, 'memory', 'build.md'), `---\nname: build\ndescription: Build steps of ${project}\ntype: project\n---\n${project}\n`)
+  for (const p of ['first', `${'a'.repeat(61)}-blue`, `${'a'.repeat(61)}-green`]) claude(p)
+  const r = importAll({ home, store })
+  assert.equal(r.imported.length, 7, JSON.stringify(r))
+  const names = store.notes().map((x) => x.name).sort()
+  assert.deepEqual(names.filter((x) => x.startsWith('codex-')), ['codex-deployment', 'codex-deployment--blog'])
+  assert.deepEqual(names.filter((x) => x.startsWith('antigravity-')), ['antigravity-deployment', 'antigravity-deployment--ki-shop'])
+  assert.equal(names.filter((x) => x.startsWith('build')).length, 3, 'two projects whose names share 60 characters too')
+  assert.deepEqual(new Set(store.notes().map((x) => x.body.split('\n')[0])).size, 7, 'every item kept its own text')
+  const again = importAll({ home, store })
+  assert.deepEqual([again.imported, again.updated], [[], []], 'the next import gives every item the same note')
+})
+
+test('save: two long names with the same first 60 characters stay two notes; the same name again updates its note (#7841)', () => {
+  const { store } = fresh()
+  const prefix = 'When working in the taskdesk repository on anything under server/routes, '
+  const a = store.save({ name: `${prefix}run pnpm typecheck before every commit`, type: 'user', description: 'Run typecheck before commits', body: 'Run pnpm typecheck.' })
+  const b = store.save({ name: `${prefix}add a test for every new endpoint`, type: 'user', description: 'Add a test for every endpoint', body: 'Every endpoint gets a test.' })
+  assert.notEqual(a.name, b.name)
+  assert.deepEqual([a.created, b.created], [true, true])
+  const again = store.save({ name: `${prefix}add a test for every new endpoint`, type: 'user', description: 'Add a test for each endpoint', body: 'Every new endpoint gets a test.' })
+  assert.deepEqual([again.name, again.updated], [b.name, true])
+  assert.equal(store.notes().length, 2)
 })

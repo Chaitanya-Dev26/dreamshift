@@ -1,14 +1,14 @@
 // Shared by the web and the phone provider list. Keep this independent of window and browser storage.
 import type { ProviderKind, ProviderStatus } from './api.ts';
 import { agentIdOf } from './provideraccount.ts';
+import { providerLimit } from './vendors.ts';
 
 export type FallbackProvider = Pick<ProviderStatus, 'id' | 'kind' | 'name' | 'ready' | 'status' | 'baseUrl' | 'limitedUntil' | 'usage'> & {
   caps?: Pick<NonNullable<ProviderStatus['caps']>, 'elsewhere'>;
   accountIds?: string[];
 };
 
-const providerExhausted = (p: FallbackProvider, now: number) =>
-  (!!p.limitedUntil && p.limitedUntil > now) || !!p.usage?.some((u) => u.pct >= 100 && (!u.resetsAt || u.resetsAt > now));
+const providerExhausted = (p: FallbackProvider, now: number) => !!providerLimit(p, now);
 
 const isCreditProvider = (p: FallbackProvider) =>
   p.kind === 'openrouter' || p.kind === 'anthropic' || (p.kind === 'codex' && (!!p.baseUrl || /^OpenAI API key\b/i.test(p.status)));
@@ -46,6 +46,7 @@ export function creditFallbacks(providers: FallbackProvider[], current: string |
  * `current` that still has room (subscriptions and API keys alike), in the person's one order (`order`, GET
  * /api/providers `subscriptions`), so the first button is the provider where the server's walk stopped (server/fallback.ts
  * `walkOrder`; every switch starts at the top, so higher providers come first). Providers the order does not name follow, in the old ranking (free ones first, then credit-based ones). Without
+ * COMPAT-UNTIL 2027-07-12: older servers without the subscriptions order
  * an order (an older server) the old rule: free ones, else credit-based ones.
  */
 export function limitOffers(providers: FallbackProvider[], current: string | undefined, order: string[] | undefined, now = Date.now(), away = false): FallbackProvider[] {
