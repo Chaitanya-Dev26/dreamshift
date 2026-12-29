@@ -23,7 +23,8 @@ Dreamshift no longer supports Tailscale as a way in (TAS-298). Its engine is sti
 - **Coordination server:** [Headscale](https://github.com/juanfont/headscale) (BSD-3), one pinned version (`scripts/install-headscale.sh`, SHA-256 checked), run as `taskdesk-headscale.service`. Its own relay (DERP) and STUN; no outside relay map, so no traffic or metadata goes to Tailscale's servers. Public on 443/tcp of the public address (control and relay over HTTPS, the certificate from Let's Encrypt by TLS-ALPN-01) and 3478/udp; the server's node takes direct connections on 41642/udp; the sign-in address (below) is on 8444/tcp. The name is `TASKDESK_MESH_HOST`, by default `<public IPv4 with dashes>.sslip.io` (no domain needed). Let's Encrypt gives at most 5 certificates per name in 7 days, and every install on one IP asks for the same default name: when that limit is used up, `mesh.sh` takes `<public IPv4>.nip.io` by itself (kept in `/etc/taskdesk/mesh.conf`; a name you set is never replaced). When no certificate comes, `mesh.sh` names the reason from Headscale's log: the rate limit (with another name and the date Let's Encrypt gives), 443/tcp blocked from outside (a connection error, too many failed tries, or no clear reason after the wait: a cloud firewall in front of the server, which ufw cannot see, leaves no connection error in the log), with the setup page's steps to open it at the server's provider, or Let's Encrypt's own error (caa…).
 - **The server's node:** a second `tailscaled` in userspace (`taskdesk-mesh.service`, socket `/run/taskdesk-mesh/tailscaled.sock`). It has no network interface, so a system Tailscale the machine runs for anything else is untouched. `tailscale serve` there forwards port 80 to Dreamshift's unix socket and names the caller's person in `Tailscale-User-Login`; `identity.ts` reads that header only on serve's socket and only a login `<id>@taskdesk.invalid` counts.
 - **People:** each person is one Headscale user `<person id>@taskdesk.invalid`. Only Dreamshift makes these users (through Headscale's CLI socket, root and group `headscale` only), so the name is the person: `personByLogin` (`people.ts`) maps it while `TASKDESK_MESH_CONTROL` is set. `.invalid` can never be a real email domain, so no other login can look like one.
-- **Access rule:** every person's devices may reach only the server (`tag:taskdesk`), never each other's devices (`/etc/headscale/policy.hujson`).
+- **Access rule:** every person's devices may reach only the server (`tag:taskdesk`), never each other's devices (`/etc/headscale/policy.hujson`, written from `deploy/headscale-policy.hujson` by `mesh.sh` and kept current by every update, `mesh-auto.sh`, which Headscale reads again on SIGHUP without a restart).
+- **Starting fast:** the same rule gives every person's device `cache-network-maps`: its node keeps its last network map in its own state folder and, when it starts again (an app back in front, the desktop app after a restart), is connected from it at once, while it talks to Headscale in the background. Without it each start waited for Headscale's map (about 1 s) and a network check that picks the relay (3 s when STUN gets no answer) before the first request could go out, and a first handshake that went to the stale path of before cost another 5 s (WireGuard's retry): measured on one machine, 3.9 to 9 s to the first answer after a restart, now under 50 ms (`TestRestartStartsFromSavedMap` in `mesh/meshclient/fastrestart_test.go`, which fails without the attribute). The phones need no new build for it.
 - **Devices:** `mesh/` (Go module, `tailscale.com/tsnet`): a userspace node and a local proxy on `127.0.0.1`. No system VPN, no VPN entitlement on iOS, no root: it carries only the app's own traffic.
 
 ## Sign-ins
@@ -91,13 +92,27 @@ Besides its own window, a computer reaches the server in four more ways. Each go
 
 Not yet over the Dreamshift network: the server browser's live video (WebRTC needs a TURN path through the network; the live view's JPEG pictures work).
 
-## Requests and the connection (phone apps)
+## Requests and the connection (every app)
 
-One model for every request of the iPhone and Android apps. Before it, the
+One model for every request of the iPhone and Android apps, and for every change (a send, an action) of the web and
+desktop app (`web/connection.ts`, `change` in `web/api.ts`: the same budgets, failure kinds and waits; the browser
+cannot tell "refused" from "no answer", so a failed fetch counts as no answer unless the browser knows it is offline,
+and a proxy's 502/503/504 without the service's own error text counts as no answer too; it has no node to start). Before it, the
 apps failed fast and differently in each place: a send while the node started again after a return to the app or a
 network change showed "Cannot reach the server over the Dreamshift network", a new chat whose answer was lost showed
 "Not started" and, sent again with a new id, started twice (#984), one failed list load made the app view only, and
 each waiting request ran a failed node start again, each up to a minute.
+
+The web and desktop app's live connection (`/ws`) finds a dead path the same way the phones' stream does with its
+heartbeats, but faster: after 10 s without any message the window sends `{"type":"ping"}` and the service answers
+`{"type":"pong"}` at once (`server/index.ts`); no message within 10 s after it, the window drops the socket, makes
+itself view only and connects again (`web/liveprobe.ts`). Coming to the front, the network coming back and a send
+that got no answer ask at once, with the same 10 s (a shorter deadline dropped slow but working connections). The
+backoff of the next tries starts over only once the service answered on the new connection, so a service that stalls
+again and again is not asked every second. A dropped socket also ends the reads still waiting for an answer on the old
+path, and a connection that opens again ends those started while it was down (`abortStaleReads` in `web/api.ts`; a
+read whose answer is already coming stays); each goes out again once the window is connected, at most twice. Before,
+the window waited 50 s of silence (its old rule, kept for a service that does not answer pings).
 
 1. **One readiness state.** The node is stopped, starting, ready or recovering (requests got no answer a moment ago,
    or the phone's network just changed; `MeshNet.state`, `MeshNode.state()`). There is one start at a time, shared by
@@ -109,7 +124,7 @@ each waiting request ran a failed node start again, each up to a minute.
    two such requesters ended each other's node every few seconds and neither server ever connected. A join with a new
    server's code (`takeOver`) and a notification's button in the background still start the other server's node.
 2. **Every request waits, then tries again by one rule.** `web/connection.cases.json` is the rule (iPhone
-   `ConnectionRules` in `ios/Dreamshift/Connection.swift`, Android `api/ConnectionRules.kt`; both run every case). A
+   `ConnectionRules` in `ios/Dreamshift/Connection.swift`, Android `api/ConnectionRules.kt`, web `web/connection.ts`; all three run every case). A
    request has a budget (a read 20 s, a send 30 s, longer when its own timeout is longer). A failure is one of:
    `refused` (nothing took the connection, e.g. the node's proxy is gone), `unreachable` (the proxy found no path to
    the server: its 502 says `X-Taskdesk-Net-Error: unreachable`), `noNetwork`, `start` (the node did not start) or
@@ -153,6 +168,30 @@ each waiting request ran a failed node start again, each up to a minute.
    writes to its own node on 127.0.0.1, so the heartbeats succeed until that node gives up the connection. At most 6
    streams per person bound these, and a phone's new stream ends its oldest one (`event: replaced`).
 
+### The outbox
+
+A send that got no answer within its budget (rule 2: the request may or may not have reached the service) stays in
+the chat as "Not sent" with Retry and Edit, and goes out again by itself once the connection is back; a refusal of the
+service (its own error answer) is not kept, its text goes back into the reply box as before. One rule for every app,
+`web/outbox.ts` with the cases of `web/outbox.cases.json` (iPhone `OutboxRules` in `ios/Dreamshift/Outbox.swift`,
+Android `OutboxRules.kt`; all three run every case):
+
+- **Kept on this device.** Each such message is kept with its whole request (method, path, body) and its
+  Idempotency-Key: the web in local storage (`outbox:v1`, `useOptimisticEvents` in `web/optimistic.ts`; several
+  windows each keep their own), the phones in a file of the app. A reload, a closed tab or an app restart brings it
+  back as "Not sent" in its chat.
+- **Never twice.** Before it goes out again, the task's chat is loaded after the connection came back, and a copy
+  settles it: a message of mine (the same `person` in a team task) with the same text, newer than the newest event the
+  chat had when it was sent (`after`, the service's clock); each copy settles one message, oldest first. The request
+  goes with its own key, so within the service's 15 minutes (rule 3) a send that did arrive is answered from the
+  service's memory and not run again; after that the copy in the chat is what keeps it from running twice.
+- **Once per connection.** It goes by itself when it is "Not sent", the connection is open, the chat was loaded since
+  and no try of it ran on this connection (it failed on it, or an automatic try ran): it waits for the next reconnect,
+  so it never loops. A message older than a day (`AUTO_RESEND_MS`) waits for the person's Retry. While it waits the
+  chat says "Sends when you are back online" under it.
+- **Voice messages** keep their own outbox on the phones (the recording first, then the message), which goes out again
+  by the same rule.
+
 What only a real phone shows: Wi-Fi to mobile data and back while a chat starts, a return after minutes in the
 background, a send right before leaving the app, airplane mode for 10 s then a send.
 
@@ -168,6 +207,7 @@ it names, behind the same login as Dreamshift itself, never public.
   it with `ui` open_local_browser; every app opens it in its local browser.
 - **Dev servers** (`server/devservers.ts`): on a server with the Dreamshift network the start call shares the server's
   port by itself and answers with the share link (the same link across restarts; it ends when the chat is archived).
+  The proxy reaches a shared port on `127.0.0.1` and, when that refuses, on `::1` (servers such as Vite listen only there).
 - **The desktop app** opens it at the share's own origin on its proxy, `http://<id>.share.localhost:<port>` (the
   local browser's webview gets the secret for those origins only, `withShareSecret` in `electron/mesh.cjs`). The proxy sends
   such a request to the server's own name with `X-Taskdesk-Share: <id>` (the server's node answers only its own names,
@@ -251,6 +291,7 @@ The admins (everyone on a one-person server, `admin` in people.json on a team se
 - A join key is one device, 30 minutes, made only by the person's own click or by root. The key is never logged or put into a chat event.
 - Devices see only the server. Another person's device cannot reach yours.
 - On the device, the proxy listens on loopback only and requires the per-start secret on every request.
+- The saved network map (`cache-network-maps`) lies in the node's own state folder next to its keys (the app's private storage on the phones, `<user data>/mesh/<control host>/` on a computer): the server's and the device's own addresses and keys on the network, nothing a person wrote. A device removed from the network still starts from it, but the proxy answers "removed" as soon as Headscale says so (`TestRemovedNode`).
 - Whom you trust: this server's Headscale, no outside coordination server. Whoever is root on the server can add nodes; they can already read everything Dreamshift has.
 
-Tests: `server/mesh.test.ts` (invite links, devices, logins), `mesh/meshclient/e2e_test.go` (a real Headscale, a server node, a client: identity, the secret, Host, forged headers, the access rule; CI job "Dreamshift network (Go)").
+Tests: `server/mesh.test.ts` (invite links, devices, logins), `mesh/meshclient/e2e_test.go` (a real Headscale with the rule of `deploy/headscale-policy.hujson`, a server node, a client: identity, the secret, Host, forged headers, the access rule), `mesh/meshclient/fastrestart_test.go` (a restart starts from the saved map; CI job "Dreamshift network (Go)"), `scripts/mesh-auto.test.mjs` (an update keeps the rule current).

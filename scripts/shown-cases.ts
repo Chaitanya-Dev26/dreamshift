@@ -1,6 +1,6 @@
-// Writes server/shown.cases.json: signed change texts with the lines they show, and vault slugs. The iPhone's tests
-// (ios/DreamshiftTests/ShownTests.swift) draw the same lines and slugs in Swift; server/itemlogins.test.ts checks the
-// file is current. Run: node scripts/shown-cases.ts server/shown.cases.json
+// Writes server/shown.cases.json: signed change texts with the lines they show, and vault slugs. Both phones' tests
+// (ios/DreamshiftTests/ShownTests.swift, android/.../ShownTest.kt) draw the same lines and slugs; server/itemlogins.test.ts
+// checks the file is current. Run: node scripts/shown-cases.ts server/shown.cases.json
 import fs from 'node:fs';
 import * as il from '../server/itemlogins.ts';
 import { slugOf } from '../server/onepass.ts';

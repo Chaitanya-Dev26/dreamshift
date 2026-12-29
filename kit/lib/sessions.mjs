@@ -22,8 +22,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import readline from 'node:readline'
+import { jsonLines } from './jsonlines.mjs'
 import zlib from 'node:zlib'
+import { clipDots } from './clip.mjs'
 
 export const ENGINES = ['claude', 'codex', 'antigravity']
 const MAX_LIST = 300
@@ -49,11 +50,22 @@ function codexContext(text) {
   return payload?.page_id === null && Object.values(payload).every(value => value === null)
 }
 
-/** A Claude Code user line that is not the person's own words (command output, reminders, interrupt notes). */
-const CLAUDE_NOISE = /^\s*(<command-name>|<command-message>|<local-command-stdout>|<local-command-caveat>|<system-reminder>|\[Request interrupted)/
+/** A user message without what the tools put before the person's words: Claude Code's and its desktop app's reminders,
+ *  the VS Code extension's notes on the open file or selected lines (Claude Code), and the list of open files before
+ *  `## My request for Codex:` (the Codex extension; Codex itself shows only what follows it, `strip_user_message_prefix`). */
+const typedWords = (text) =>
+  text
+    .replace(/^(?:\s*<(system-reminder|ide_opened_file|ide_selection)>[\s\S]*?<\/\1>)+/, '')
+    .replace(/^\s*# Context from my IDE setup:[\s\S]*?## My request for Codex:/, '')
+    .trim()
 
-const clip = (s, n = MAX_TEXT) => (s.length > n ? `${s.slice(0, n)}…` : s)
-const oneLine = (s, n = 120) => clip(s.replace(/\s+/g, ' ').trim(), n)
+/** A Claude Code user line that is not the person's own words (command output, notes on background tasks, side
+ *  sessions and CI runs, reminders, interrupt notes). */
+const CLAUDE_NOISE = /^\s*(<command-name>|<command-message>|<local-command-stdout>|<local-command-stderr>|<local-command-caveat>|<bash-input>|<bash-stdout>|<bash-stderr>|<task-notification>|<side-sessions-event>|<ci-monitor-event>|<system-reminder>|\[Request interrupted)/
+
+/** `s` cut to MAX_TEXT (one more for the "…" it ends with when cut). */
+const cut = (s, n = MAX_TEXT) => clipDots(s, n + 1)
+const oneLine = (s, n = 120) => cut(s.replace(/\s+/g, ' ').trim(), n)
 
 /** How far the list reads into a session for the person's first words. */
 const MAX_HEAD = 32 * 1024 * 1024
@@ -61,7 +73,7 @@ const MAX_HEAD = 32 * 1024 * 1024
 /** Whether an entry holds words the person wrote. */
 const hasWords = (e) => {
   const m = e?.type === 'user' && !e.isSidechain && !e.isMeta && !e.isCompactSummary ? e.message : e?.payload?.role === 'user' ? e.payload : null
-  const text = textOf(m?.content).trim()
+  const text = typedWords(textOf(m?.content))
   return !!text && !CLAUDE_NOISE.test(text) && !codexContext(text)
 }
 
@@ -145,7 +157,8 @@ export function readClaude(lines, id) {
     if (!cwd && typeof e.cwd === 'string') cwd = e.cwd
     const at = Date.parse(e.timestamp ?? '') || 0
     if (at > last) last = at
-    const text = textOf(e.message?.content).trim()
+    const said = textOf(e.message?.content).trim()
+    const text = e.type === 'user' ? typedWords(said) : said
     if (!text) continue
     if (e.type === 'user' && CLAUDE_NOISE.test(text)) continue
     const role = e.type === 'user' ? 'user' : 'assistant'
@@ -226,7 +239,8 @@ export function readCodex(lines) {
     const p = e.payload
     if (e.type !== 'response_item' || p?.type !== 'message') continue
     if (p.role !== 'user' && p.role !== 'assistant') continue
-    const text = textOf(p.content).trim()
+    const said = textOf(p.content).trim()
+    const text = p.role === 'user' ? typedWords(said) : said
     if (!text || (p.role === 'user' && codexContext(text))) continue
     const prev = messages[messages.length - 1]
     if (p.role === 'assistant' && prev?.role === 'assistant') prev.text += `\n\n${text}`
@@ -369,7 +383,7 @@ async function codexEntries(file) {
   const out = []
   let last = null
   try {
-    for await (const line of readline.createInterface({ input: stream, crlfDelay: Infinity })) {
+    for await (const line of jsonLines(stream)) {
       const e = parse(line)
       if (!e) continue
       if (typeof e.timestamp === 'string') last = e.timestamp
@@ -542,11 +556,14 @@ export async function showSession(engine, id, { home = os.homedir() } = {}) {
   if (!/^[\w-]{8,80}$/.test(id ?? '')) return null
   let r = null
   if (engine === 'claude') {
-    // The newest copy, when the desktop app copied the session into several folders.
-    const f = claudeFiles(home)
+    // A newer copy may be incomplete while an older copy still has a readable transcript.
+    const copies = claudeFiles(home)
       .filter((x) => path.basename(x, '.jsonl') === id)
-      .sort((a, b) => mtime(b) - mtime(a))[0]
-    r = f ? readClaude(readLines(f), id) : null
+      .sort((a, b) => mtime(b) - mtime(a))
+    for (const file of copies) {
+      r = readClaude(readLines(file), id)
+      if (r) break
+    }
   } else if (engine === 'codex') {
     const { byThread, byRollout } = codexThreads(home)
     const f = byThread.get(id) ?? [...byThread.values()].find((x) => rolloutStem(x).endsWith(id))
@@ -564,7 +581,7 @@ export async function showSession(engine, id, { home = os.homedir() } = {}) {
   }
   if (!r) return null
   const picked = selectMessages(r.messages, MAX_MESSAGES)
-  const messages = picked.messages.map((m) => ({ ...m, text: clip(m.text) }))
+  const messages = picked.messages.map((m) => ({ ...m, text: cut(m.text) }))
   return { ...r.meta, home, messages, cut: picked.cut, ...(picked.keptFirst ? { keptFirst: true } : {}) }
 }
 

@@ -318,7 +318,7 @@ export function makeRemap(env: Env): Remap {
   };
 
   const onKey = (e: KeyboardEvent) => {
-    if ((e as KeyboardEvent & { __keymap?: boolean }).__keymap || e.isComposing) return;
+    if ((e as KeyboardEvent & { __keymap?: boolean }).__keymap) return;
     if (rec) {
       e.preventDefault();
       e.stopImmediatePropagation();

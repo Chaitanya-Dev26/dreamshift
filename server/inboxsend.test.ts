@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { until } from './testuntil.ts';
+import { MAX_MESSAGES } from '../web/inbox-rules.ts';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-inboxsend-'));
 fs.mkdirSync(path.join(dir, 'data', 'events'), { recursive: true });
@@ -23,6 +24,7 @@ fs.writeFileSync(path.join(dir, 'kit', 'google', 'me@example.com.json'), JSON.st
 
 const enc = (t: string) => Buffer.from(t).toString('base64').replace(/\+/g, '-').replace(/\//g, '_');
 const sent: { raw: string; threadId?: string }[] = [];
+const gmailThreads = new Map<string, { id: string; from: string }[]>();
 let n = 0;
 let hang: (() => void) | null = null;
 let hangThread = '';
@@ -44,7 +46,9 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   if (u.pathname.endsWith('/modify')) return ok({});
   const th = u.pathname.match(/\/threads\/([^/]+)$/)?.[1];
   if (th) {
-    const head = (from: string, subject: string) => [{ name: 'From', value: from }, { name: 'To', value: 'me@example.com' }, { name: 'Subject', value: subject }, { name: 'Message-ID', value: `<${th}@example.com>` }];
+    const head = (from: string, subject: string, id = th) => [{ name: 'From', value: from }, { name: 'To', value: 'me@example.com' }, { name: 'Subject', value: subject }, { name: 'Message-ID', value: `<${id}@example.com>` }];
+    const messages = gmailThreads.get(th);
+    if (messages) return ok({ id: th, messages: messages.map(({ id, from }) => ({ id, threadId: th, payload: { headers: head(from, 'Pricing', id) } })) });
     return ok({ id: th, messages: [{ id: `${th}-a`, threadId: th, labelIds: th.startsWith('t-new') ? ['SENT'] : ['INBOX'], internalDate: '1000', payload: { mimeType: 'text/plain', headers: th.startsWith('t-new') ? [{ name: 'From', value: 'Me <me@example.com>' }, { name: 'To', value: 'jane@example.com' }, { name: 'Subject', value: 'Lunch' }] : head('Ann <ann@example.com>', 'Pricing'), body: { data: enc('hello') } } }] });
   }
   return new Response('{}', { status: 404 });
@@ -248,6 +252,20 @@ test('remind me if no reply: due after the time, back on top unread; the sync ke
   assert.equal(out.readOut(null).followups.some((x) => x.thread === id8), false, 'the reply ended it');
 });
 
+test('a sync during the first mailbox update keeps both due no-reply reminders', async (t) => {
+  t.mock.method(Date, 'now', () => now);
+  const ids = [await thread('due-a'), await thread('due-b')];
+  for (const id of ids) {
+    await out.createSend(null, { key: `remind-${id}`, kind: 'reply', thread: id, remind: { after: 3600_000 }, body: { text: 'Any news?' } });
+  }
+  now += 10_000;
+  await out.tickOut(null, now);
+  now += 3600_000;
+  // The clock and the sync both settle reminders, even while the first awaits Gmail.
+  await Promise.all([out.settleFollowUps(null), out.settleFollowUps(null)]);
+  assert.deepEqual(ids.map((id) => out.isNudged(null, id)), [true, true], 'both unanswered conversations stay marked');
+});
+
 test('new mail with the undo window goes out as a new thread; the same key never sends twice', async () => {
   const before = sent.length;
   const body = { to: 'jane@example.com', subject: 'Lunch', text: 'Friday?' };
@@ -341,6 +359,70 @@ test('a send that fails keeps the draft written while it waited', async () => {
   assert.equal(t.state, 'needs');
 });
 
+test('a forward reports its own delivery even when the reply draft failed', async () => {
+  const id = await thread('tforward');
+  const send = async (key: string, body: Record<string, unknown>, sendAt?: number) => {
+    const r = await api('POST', '/api/inbox/outbox', { key, kind: 'reply', thread: id, body, sendAt });
+    assert.equal(r.status, 200);
+    now = r.body.item.sendAt;
+    await out.tickOut(null, now);
+    return out.readOut(null).items.find((i) => i.id === key)!;
+  };
+  const forward = { mode: 'forward', msg: 'tforward-a', to: 'team@example.com', text: 'For review' };
+  const before = sent.length;
+  failThread = 'tforward';
+  try {
+    assert.equal((await send('reply-refused', { mode: 'reply', text: 'My reply' })).state, 'failed');
+    assert.equal((await send('forward-refused', forward)).state, 'failed');
+  } finally {
+    failThread = '';
+  }
+  const draft = structuredClone(inbox.findThread(null, id)!.draft);
+  assert.equal(draft?.state, 'failed');
+  assert.equal(draft.text, 'My reply');
+  const item = await send('forward-accepted', forward, now + 60_000);
+  assert.equal(sent.length, before + 1);
+  assert.match(Buffer.from(sent.at(-1)!.raw, 'base64url').toString(), /^To: team@example\.com\r?$/m);
+  assert.equal(item.state, 'sent');
+  assert.equal(item.result?.messageId, inbox.findThread(null, id)!.messages.at(-1)!.id);
+  assert.deepEqual(inbox.findThread(null, id)!.draft, draft);
+});
+
+test('Send later never forwards a different mail when the chosen message is gone', async () => {
+  const id = await thread('tmissing');
+  const before = sent.length;
+  // The selected mail has fallen out of the local history. Gmail also has only tmissing-a left.
+  const body = { mode: 'forward', msg: 'tmissing-old', to: 'team@example.com', text: 'For review' };
+  const { item } = await out.createSend(null, { key: 'forward-missing', kind: 'reply', thread: id, body, sendAt: now + 60_000 });
+  now = item.sendAt;
+  await out.tickOut(null, now);
+  assert.equal(sent.length, before);
+  const result = out.readOut(null).items.find((i) => i.id === item.id)!;
+  assert.equal(result.state, 'failed');
+  assert.match(result.error!, /message.*forward/i);
+  assert.equal(inbox.findThread(null, id)!.messages.length, 1);
+});
+
+test('a scheduled Gmail reply keeps the selected mail after it leaves the local history', async (t) => {
+  const ext = 'scheduled-reply-target';
+  const selected = `${ext}-a`;
+  const id = await thread(ext);
+  gmailThreads.set(ext, [{ id: selected, from: 'Ann <ann@example.com>' }, { id: `${ext}-${MAX_MESSAGES - 1}`, from: 'Bea <bea@example.com>' }]);
+  t.after(() => gmailThreads.delete(ext));
+  const { item } = await out.createSend(null, {
+    key: 'reply-original', kind: 'reply', thread: id, body: { mode: 'reply', msg: selected, text: 'Here is the quote.' }, sendAt: now + 60_000,
+  });
+  const arrivals = Array.from({ length: MAX_MESSAGES }, (_, i) => ({ id: `${ext}-${i}`, from: 'Bea', at: now + i, text: 'New update' }));
+  inbox.upsertThread(null, { source: src.id, ext, messages: arrivals });
+  assert.equal(inbox.findThread(null, id)!.messages.some((m) => m.id === selected), false);
+
+  now = item.sendAt;
+  assert.equal((await out.fire(null, item.id))?.state, 'sent');
+  const mime = Buffer.from(sent.at(-1)!.raw, 'base64url').toString();
+  assert.match(mime, /^To: Ann <ann@example\.com>\r?$/m);
+  assert.match(mime, new RegExp(`^In-Reply-To: <${selected}@example\\.com>\\r?$`, 'm'));
+});
+
 test('after a restart, two due replies to one thread go out in order on successive ticks', async () => {
   const id = await thread('catchup');
   const other = await thread('unrelated');
@@ -389,17 +471,30 @@ test('a send that hangs: unsure after the timeout, never sent again, and the oth
   release?.();
 });
 
+/**
+ * Blocks the outbox's whole-file write without changing permissions (also works when running as root): a folder where
+ * the file is, so the rename over it fails. The outbox is read from the cache meanwhile. Returns the undo.
+ */
+function blockOutbox() {
+  const file = path.join(dir, 'data', 'inbox-out.json');
+  const kept = fs.existsSync(file) ? `${file}.kept` : null;
+  if (kept) fs.renameSync(file, kept);
+  fs.mkdirSync(path.join(file, 'in-the-way'), { recursive: true });
+  return () => {
+    fs.rmSync(file, { recursive: true });
+    if (kept) fs.renameSync(kept, file);
+  };
+}
+
 test('a rejected send cannot go out when the outbox becomes writable again', async () => {
   const key = 'write-failure';
   const input = { key, kind: 'reply', thread: await thread('write-failure'), body: { text: 'Wait for my retry.' }, sendAt: now + 60_000 };
   const before = sent.length;
-  // Block the atomic write without changing permissions (also works when running as root).
-  const tmp = path.join(dir, 'data', `inbox-out.json.${process.pid}.tmp`);
-  fs.mkdirSync(tmp);
+  const unblock = blockOutbox();
   try {
     assert.equal((await api('POST', '/api/inbox/outbox', input)).status, 400);
   } finally {
-    fs.rmdirSync(tmp);
+    unblock();
   }
   // Another successful write must not persist the rejected send either.
   out.setUndoSeconds(null, 10);
@@ -419,12 +514,11 @@ test('a failed restore leaves a cancelled send cancelled', async () => {
   const key = 'restore-failure';
   await out.createSend(null, { key, kind: 'reply', thread: await thread('restore-failure'), body: { text: 'Stay cancelled.' }, sendAt: now + 60_000 });
   await out.cancelSend(null, key);
-  const tmp = path.join(dir, 'data', `inbox-out.json.${process.pid}.tmp`);
-  fs.mkdirSync(tmp);
+  const unblock = blockOutbox();
   try {
     await assert.rejects(out.restoreSend(null, key), { code: 'EISDIR' });
   } finally {
-    fs.rmdirSync(tmp);
+    unblock();
   }
   const before = sent.length;
   now += 60_000;
@@ -437,14 +531,44 @@ test('a failed cancel leaves the send waiting, so the retry saves the cancellati
   const key = 'cancel-retry-failure';
   const id = await thread('cancel-retry');
   await out.createSend(null, { key, kind: 'reply', thread: id, body: { text: 'Cancel me on retry.' }, sendAt: now + 60_000 });
-  const tmp = path.join(dir, 'data', `inbox-out.json.${process.pid}.tmp`);
-  fs.mkdirSync(tmp); // the save cannot write
+  const unblock = blockOutbox(); // the save cannot write
   try {
     assert.equal((await api('POST', `/api/inbox/outbox/${key}/cancel`)).status, 400);
   } finally {
-    fs.rmdirSync(tmp);
+    unblock();
   }
   assert.equal((await api('POST', `/api/inbox/outbox/${key}/cancel`)).status, 200);
   out.resetOutboxCache();
   assert.equal(out.readOut(null).items.find((i) => i.id === key)?.state, 'cancelled');
+});
+
+test('a send later and its reminder keep their conversation when 800 newer archived ones come in', async () => {
+  // Newer than the held conversation's last change, which is stamped with the real clock.
+  const fill = (tag: string) => { for (let i = 0; i < 800; i++) inbox.upsertThread(null, { source: src.id, ext: `${tag}-${i}`, subject: 'News', state: 'done', messages: [{ id: `${tag}-${i}-a`, from: 'Bob', at: Date.now() + 86_400_000 + i, text: 'hi' }] }); };
+  const id = await thread('kept-1');
+  const at = now + 5 * 86_400_000;
+  const r = await api('POST', '/api/inbox/outbox', { key: 'kept-0001', kind: 'reply', thread: id, sendAt: at, remind: { after: 7 * 86_400_000 }, body: { text: 'Here is the offer.' } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  fill('k1');
+  now = at;
+  await out.tickOut(null, now);
+  assert.equal(out.readOut(null).items.find((i) => i.id === 'kept-0001')!.state, 'sent');
+  fill('k2');
+  now += 7 * 86_400_000 + 1000;
+  await out.tickOut(null, now);
+  assert.equal(out.readOut(null).followups.find((f) => f.thread === id)?.state, 'due');
+});
+
+test('a reply\'s typed recipients: one the send would refuse is refused at Send; a Cc of 60 goes out whole', async () => {
+  const id = await thread('t-rcpt');
+  const typo = await api('POST', '/api/inbox/outbox', { key: 'typo-cc-01', kind: 'reply', thread: id, body: { text: 'Numbers attached', mode: 'all', to: 'ann@example.com', cc: 'bob@example.com, carol.example.com' } });
+  assert.deepEqual([typo.status, typo.body.error], [400, 'Not a mail address: carol.example.com']);
+  const cc = Array.from({ length: 60 }, (_, i) => `Person Number ${i} <person.number.${i}@example.org>`).join(', ');
+  assert.ok(cc.length > 2000, 'longer than the old cut');
+  const before = sent.length;
+  await api('POST', '/api/inbox/outbox', { key: 'many-cc-01', kind: 'reply', thread: id, body: { text: 'To all of you', mode: 'all', to: 'ann@example.com', cc } });
+  now += 10_000;
+  await out.tickOut(null, now);
+  assert.equal(sent.length, before + 1);
+  assert.equal(Buffer.from(sent.at(-1)!.raw, 'base64url').toString('utf8').match(/person\.number\.\d+@example\.org/g)?.length, 60);
 });

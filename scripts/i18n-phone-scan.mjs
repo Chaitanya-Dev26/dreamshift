@@ -11,6 +11,8 @@ import { createRequire } from 'node:module';
 
 export const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
+// A pull request that changes a file of the phone apps runs the tests that scan them (scripts/affected-tests.mjs).
+// scans: ios/** android/**
 export const APPS = {
   ios: { dirs: ['ios/Dreamshift', 'ios/DreamshiftShare', 'ios/DreamshiftAutoFill', 'ios/DreamshiftNotify'], ext: '.swift', dict: 'ios/Dreamshift/i18n', prefix: 'i18n-de-' },
   android: { dirs: ['android/app/src/main/java'], ext: '.kt', dict: 'android/app/src/main/assets/i18n', prefix: 'de-' },
@@ -162,6 +164,14 @@ export function keysUsed(app, files) {
     while ((m = re.exec(src))) {
       if (/\\\(|\$\{|\$[a-zA-Z]/.test(m[1])) { out.push({ file, key: m[1], interpolated: true }); continue; }
       out.push({ file, key: m[1].replace(/\\(["n\\])/g, (_, c) => (c === 'n' ? '\n' : c)) });
+    }
+    // plural("1 login", "{n} logins", n): both keys go through tr() (I18n.swift, I18n.kt).
+    const pl = /\bplural\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"/g;
+    while ((m = pl.exec(src))) {
+      for (const k of [m[1], m[2]]) {
+        if (/\\\(|\$\{|\$[a-zA-Z]/.test(k)) { out.push({ file, key: k, interpolated: true }); continue; }
+        out.push({ file, key: k.replace(/\\(["n\\])/g, (_, c) => (c === 'n' ? '\n' : c)) });
+      }
     }
   }
   return out;

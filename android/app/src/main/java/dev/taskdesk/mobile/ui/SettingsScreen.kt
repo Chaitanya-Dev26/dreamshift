@@ -1,5 +1,6 @@
 package dev.taskdesk.mobile.ui
 
+import dev.taskdesk.mobile.plural
 import dev.taskdesk.mobile.tr
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -217,6 +218,7 @@ fun SettingsScreen(
             "webhooks" -> actions.call?.let { WebhooksPage(it, offline, close) } ?: close()
             "connector-github" -> actions.call?.let { GithubPage(it, offline, actions.openUrl, close) } ?: close()
             "browser" -> actions.call?.let { AgentBrowserPage(it, admin, offline, actions.openBrowser?.let { o -> { close(); o() } }, openUrl = actions.openUrl, server = isServer, computer = actions.computer != null, onBack = close) } ?: close()
+            // COMPAT-UNTIL 2027-07-01: the old Home IP and Network exit ids (as web/route.ts)
             // Residential IP; "home-ip" and "browser-sites" are its old ids (until 2026-12 two pages), still sent by older cards and agents.
             "residential-ip", "home-ip", "browser-sites" -> actions.call?.let { ResidentialIpPage(it, admin, offline, actions.openUrl, onBack = close) } ?: close()
             "people" -> actions.call?.let { PeoplePage(it, offline, close) } ?: close()
@@ -243,7 +245,7 @@ fun SettingsScreen(
         // Keys on a keyboard: only while one is connected (PhoneKeys.kt).
         "keybindings" -> if (dev.taskdesk.mobile.PhoneKeys.connected(ctx)) null to { SettingsNav.page = "keybindings" } else null
         "accounts" -> null to { SettingsNav.page = "accounts" }
-        "connectors" -> actions.connectors?.let { c -> actions.brokenLogins.takeIf { it > 0 }?.let { if (it == 1) tr("1 needs you") else tr("{n} need you", "n" to it) } to c }
+        "connectors" -> actions.connectors?.let { c -> actions.brokenLogins.takeIf { it > 0 }?.let { plural("1 needs you", "{n} need you", it) } to c }
         "passwords" -> actions.passwords?.let { null to it }
         "mac" -> actions.computer?.let { c -> computerOnline?.let { if (it) tr("Connected") else tr("Offline") } to c }
         "places" -> actions.devices?.let { null to it }

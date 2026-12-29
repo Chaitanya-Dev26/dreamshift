@@ -3,6 +3,7 @@
 // (and the + key) opens the launcher with every tool and its key; a panel open without a tab shows the same list in
 // its middle. The tools' bodies are App's children here: they stay mounted while another tab shows (the preview's page,
 // the browser's connection and the terminal's session live on). The rules are in paneltabs.ts.
+import { escUsed } from "./typing.ts";
 import { isValidElement, memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { useStableHandlers } from "./stable.ts";
 import { api } from "./api.ts";
@@ -35,9 +36,6 @@ const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(pre
 /** A tool in the launcher. `extra`: what it has now (Changes: +N −M, Background jobs: how many run). */
 export type LauncherItem = { id: Tool; label: string; icon: ReactNode; keys?: string; extra?: ReactNode; run: () => void };
 export type PanelTab = { id: TabId; label: string; icon: ReactNode; title?: string };
-
-/** The + key opens the launcher through this event (App.tsx). */
-export const OPEN_LAUNCHER = "taskdesk:panel-launcher";
 
 type Props = {
   /** Nothing to show: the panel takes no column (display: contents), but its children stay mounted. */
@@ -260,8 +258,7 @@ const PanelStrip = memo(function PanelStrip({ off, full, tabs, active, items, la
     const onCancel = (ev: globalThis.PointerEvent) => ev.pointerId === pointer && dragHandlers.current.end(false);
     const onEsc = (ev: globalThis.KeyboardEvent) => {
       if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
+        escUsed(ev);
         dragHandlers.current.end(false);
       }
     };

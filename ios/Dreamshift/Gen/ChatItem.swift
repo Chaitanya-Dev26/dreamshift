@@ -6,8 +6,10 @@
 import Foundation
 
 /// One row of the chat (the event's `item`). An item of a type this app does not know, or one that does not read,
-/// is `.unknown`: skip it.
-enum ChatItem: Codable, Equatable {
+/// is `.unknown`: skip it. `indirect`: every case is boxed, so `ChatItem?` is one pointer in each `ChatEvent`.
+/// Inline it took the size of the largest item, and every copy of an event in `ChatModel.compute` took that much of
+/// a worker thread's 512 KB stack (ChatStackTests).
+indirect enum ChatItem: Codable, Equatable {
     case userMessage(UserMessageItem)
     case assistantMessage(AssistantMessageItem)
     case reasoning(ReasoningItem)
@@ -317,6 +319,41 @@ extension ChatItem {
         }
     }
 
+    /// A sub-step's own label on an argument line (a step list's step): its key and vars, `sub` filling `{sub}`.
+    struct StepArgLabel: Codable, Equatable {
+        var key: String = ""
+        var vars: [String: String]?
+        var sub: Part?
+
+        enum CodingKeys: String, CodingKey { case key, vars, sub }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            key = (try? c.decodeIfPresent(String.self, forKey: .key)) ?? ""
+            vars = (try? c.decodeIfPresent([String: String].self, forKey: .vars)) ?? nil
+            sub = (try? c.decodeIfPresent(Part.self, forKey: .sub)) ?? nil
+        }
+    }
+
+    /// One line of an opened step's arguments (shared/items/toolitem.ts ArgRow): name, value (cut), depth of a nested
+    /// value.
+    struct StepArg: Codable, Equatable {
+        var k: String = ""
+        var v: String = ""
+        var d: Int?
+        var label: StepArgLabel?
+
+        enum CodingKeys: String, CodingKey { case k, v, d, label }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            k = (try? c.decodeIfPresent(String.self, forKey: .k)) ?? ""
+            v = (try? c.decodeIfPresent(String.self, forKey: .v)) ?? ""
+            d = (try? c.decodeIfPresent(Int.self, forKey: .d)) ?? nil
+            label = (try? c.decodeIfPresent(StepArgLabel.self, forKey: .label)) ?? nil
+        }
+    }
+
     struct UserMessageItem: Codable, Equatable {
         var type: String = "user_message"
         /// The event's id: stable, also across updates of the row.
@@ -340,16 +377,24 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
         /// First line of the prompt when the displayed system note uses a shorter label.
         var detail: String?
         /// Optional short translation key for the collapsed row.
         var summaryKey: String?
+        /// On the phones' chat page it goes once: without `?item=1` only on the event (left out here when the same),
+        /// with `?item=1` only here (server/mobile.ts slimEvents, server/phoneitems.ts).
         var text: String = ""
         var origin: Origin?
         /// Sent while the agent works and not read yet.
         var queued: Bool?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, detail, summaryKey, text, origin, queued }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, detail, summaryKey, text, origin, queued }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -367,6 +412,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             detail = (try? c.decodeIfPresent(String.self, forKey: .detail)) ?? nil
             summaryKey = (try? c.decodeIfPresent(String.self, forKey: .summaryKey)) ?? nil
             text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
@@ -398,10 +445,18 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
+        /// On the phones' chat page it goes once: without `?item=1` only on the event (left out here when the same),
+        /// with `?item=1` only here (server/mobile.ts slimEvents, server/phoneitems.ts).
         var text: String = ""
         var phase: Phase?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, text, phase }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, text, phase }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -419,6 +474,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
             phase = (try? c.decodeIfPresent(Phase.self, forKey: .phase)).flatMap { $0 == .unknown ? nil : $0 }
         }
@@ -447,11 +504,17 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
         /// The thought as written; only for the opened view.
         var text: String?
         var durationMs: Double?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, text, durationMs }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, text, durationMs }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -469,6 +532,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? nil
             durationMs = (try? c.decodeIfPresent(Double.self, forKey: .durationMs)) ?? nil
         }
@@ -497,6 +562,12 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
         var command: String = ""
         var ranBy: RanBy = .unknown
         /// null or missing: not known (still running, or the engine does not say).
@@ -509,7 +580,7 @@ extension ChatItem {
         /// ranBy mac/person: who approved or ran it.
         var person: String?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, command, ranBy, exitCode, output, outputCut, secret, person }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, command, ranBy, exitCode, output, outputCut, secret, person }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -527,6 +598,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             command = (try? c.decodeIfPresent(String.self, forKey: .command)) ?? ""
             ranBy = (try? c.decodeIfPresent(RanBy.self, forKey: .ranBy)) ?? .unknown
             exitCode = (try? c.decodeIfPresent(Int.self, forKey: .exitCode)) ?? nil
@@ -560,6 +633,14 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
+        /// The start of the step's output (the phones' item-only chat page; the web reads the event's).
+        var output: String?
         var path: String = ""
         var change: FileChangeKind?
         var added: Int?
@@ -569,7 +650,7 @@ extension ChatItem {
         /// The new text of an edit or a created file (cut at a few KB).
         var newText: String?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, path, change, added, removed, oldText, newText }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, output, path, change, added, removed, oldText, newText }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -587,6 +668,9 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
+            output = (try? c.decodeIfPresent(String.self, forKey: .output)) ?? nil
             path = (try? c.decodeIfPresent(String.self, forKey: .path)) ?? ""
             change = (try? c.decodeIfPresent(FileChangeKind.self, forKey: .change)).flatMap { $0 == .unknown ? nil : $0 }
             added = (try? c.decodeIfPresent(Int.self, forKey: .added)) ?? nil
@@ -619,11 +703,19 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
+        /// The start of the step's output (the phones' item-only chat page; the web reads the event's).
+        var output: String?
         var tool: String?
         var query: String?
         var path: String?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, tool, query, path }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, output, tool, query, path }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -641,6 +733,9 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
+            output = (try? c.decodeIfPresent(String.self, forKey: .output)) ?? nil
             tool = (try? c.decodeIfPresent(String.self, forKey: .tool)) ?? nil
             query = (try? c.decodeIfPresent(String.self, forKey: .query)) ?? nil
             path = (try? c.decodeIfPresent(String.self, forKey: .path)) ?? nil
@@ -670,11 +765,19 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
+        /// The start of the step's output (the phones' item-only chat page; the web reads the event's).
+        var output: String?
         var tool: String?
         var url: String?
         var query: String?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, tool, url, query }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, output, tool, url, query }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -692,6 +795,9 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
+            output = (try? c.decodeIfPresent(String.self, forKey: .output)) ?? nil
             tool = (try? c.decodeIfPresent(String.self, forKey: .tool)) ?? nil
             url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? nil
             query = (try? c.decodeIfPresent(String.self, forKey: .query)) ?? nil
@@ -721,10 +827,18 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
+        /// The start of the step's output (the phones' item-only chat page; the web reads the event's).
+        var output: String?
         var tool: String = ""
         var url: String?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, tool, url }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, output, tool, url }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -742,6 +856,9 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
+            output = (try? c.decodeIfPresent(String.self, forKey: .output)) ?? nil
             tool = (try? c.decodeIfPresent(String.self, forKey: .tool)) ?? ""
             url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? nil
         }
@@ -770,10 +887,18 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
+        /// The start of the step's output (the phones' item-only chat page; the web reads the event's).
+        var output: String?
         var tool: String = ""
         var app: String?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, tool, app }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, output, tool, app }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -791,6 +916,9 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
+            output = (try? c.decodeIfPresent(String.self, forKey: .output)) ?? nil
             tool = (try? c.decodeIfPresent(String.self, forKey: .tool)) ?? ""
             app = (try? c.decodeIfPresent(String.self, forKey: .app)) ?? nil
         }
@@ -820,6 +948,12 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
         var tool: String = ""
         /// The integration's id (the MCP server), when it is one.
         var server: String?
@@ -828,7 +962,7 @@ extension ChatItem {
         var output: String?
         var outputCut: Bool?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, tool, server, path, output, outputCut }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, tool, server, path, output, outputCut }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -846,6 +980,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             tool = (try? c.decodeIfPresent(String.self, forKey: .tool)) ?? ""
             server = (try? c.decodeIfPresent(String.self, forKey: .server)) ?? nil
             path = (try? c.decodeIfPresent(String.self, forKey: .path)) ?? nil
@@ -877,12 +1013,20 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
+        /// The start of the step's output (the phones' item-only chat page; the web reads the event's).
+        var output: String?
         var description: String?
         var toolUses: Int?
         var tokens: Int?
         var result: String?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, description, toolUses, tokens, result }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, output, description, toolUses, tokens, result }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -900,6 +1044,9 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
+            output = (try? c.decodeIfPresent(String.self, forKey: .output)) ?? nil
             description = (try? c.decodeIfPresent(String.self, forKey: .description)) ?? nil
             toolUses = (try? c.decodeIfPresent(Int.self, forKey: .toolUses)) ?? nil
             tokens = (try? c.decodeIfPresent(Int.self, forKey: .tokens)) ?? nil
@@ -931,10 +1078,18 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
+        /// The start of the step's output (the phones' item-only chat page; the web reads the event's).
+        var output: String?
         var tool: String = ""
         var quiet: Bool?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, tool, quiet }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, output, tool, quiet }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -952,12 +1107,16 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
+            output = (try? c.decodeIfPresent(String.self, forKey: .output)) ?? nil
             tool = (try? c.decodeIfPresent(String.self, forKey: .tool)) ?? ""
             quiet = (try? c.decodeIfPresent(Bool.self, forKey: .quiet)) ?? nil
         }
     }
 
-    /// A card: its full content stays in the event's older fields for now.
+    /// A card: its content (options, links, commands, next steps, a stack's cards) stays in the event's older fields;
+    /// the item has its kind, state, title and why it closed.
     struct RequestItem: Codable, Equatable {
         var type: String = "request"
         /// The event's id: stable, also across updates of the row.
@@ -981,13 +1140,19 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
         var requestKind: RequestKind = .unknown
         var requestStatus: RequestStatus = .unknown
         /// The question, the done summary or the stack's title.
         var title: String = ""
         var closedReason: String?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, requestKind, requestStatus, title, closedReason }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, requestKind, requestStatus, title, closedReason }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1005,6 +1170,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             requestKind = (try? c.decodeIfPresent(RequestKind.self, forKey: .requestKind)) ?? .unknown
             requestStatus = (try? c.decodeIfPresent(RequestStatus.self, forKey: .requestStatus)) ?? .unknown
             title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
@@ -1036,16 +1203,24 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
         /// Optional short translation key for the collapsed row.
         var summaryKey: String?
         var tone: Tone = .unknown
-        /// The text as Taskdesk wrote it (English); the line to show is labelKey.
+        /// The text as Taskdesk wrote it (English); the line to show is labelKey. On the phones' chat page it goes
+        /// once: without `?item=1` only on the event (left out here when the same), with `?item=1` only here
+        /// (server/mobile.ts slimEvents, server/phoneitems.ts).
         var text: String = ""
         /// More for the opened view (an orchestrator's reason).
         var detail: String?
         var action: Action?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, summaryKey, tone, text, detail, action }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, summaryKey, tone, text, detail, action }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1063,6 +1238,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             summaryKey = (try? c.decodeIfPresent(String.self, forKey: .summaryKey)) ?? nil
             tone = (try? c.decodeIfPresent(Tone.self, forKey: .tone)) ?? .unknown
             text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
@@ -1094,15 +1271,23 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
         /// Optional short translation key for the collapsed row.
         var summaryKey: String?
+        /// On the phones' chat page it goes once: without `?item=1` only on the event (left out here when the same),
+        /// with `?item=1` only here (server/mobile.ts slimEvents, server/phoneitems.ts).
         var text: String = ""
         /// What failed, as a short code (limit, auth, network, …), when known.
         var failure: String?
         /// Taskdesk tries again by itself.
         var retry: Bool?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, summaryKey, text, failure, retry }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, summaryKey, text, failure, retry }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1120,6 +1305,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             summaryKey = (try? c.decodeIfPresent(String.self, forKey: .summaryKey)) ?? nil
             text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
             failure = (try? c.decodeIfPresent(String.self, forKey: .failure)) ?? nil
@@ -1150,14 +1337,22 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
         var trigger: CompactTrigger = .unknown
         var before: Int = 0
         var after: Int?
+        /// On the phones' chat page it goes once: without `?item=1` only on the event (left out here when the same),
+        /// with `?item=1` only here (server/mobile.ts slimEvents, server/phoneitems.ts).
         var summary: String?
         var sizeKey: String?
         var sizeVars: [String: String]?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, trigger, before, after, summary, sizeKey, sizeVars }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, trigger, before, after, summary, sizeKey, sizeVars }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1175,6 +1370,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             trigger = (try? c.decodeIfPresent(CompactTrigger.self, forKey: .trigger)) ?? .unknown
             before = (try? c.decodeIfPresent(Int.self, forKey: .before)) ?? 0
             after = (try? c.decodeIfPresent(Int.self, forKey: .after)) ?? nil
@@ -1208,8 +1405,16 @@ extension ChatItem {
         var endedAt: Double?
         /// Stays visible when its finished turn folds (set by the server).
         var keep: Bool?
+        /// A tool step's arguments as lines, for its opened view. Only on the phones' item-only chat page (`?item=1`,
+        /// server/phoneitems.ts).
+        var args: [StepArg]?
+        /// A tool step's command argument when the step is not a shell command (a command type has it in `command`).
+        /// Only on the phones' item-only chat page.
+        var cmd: String?
         /// Optional short translation key for the collapsed row.
         var summaryKey: String?
+        /// On the phones' chat page it goes once: without `?item=1` only on the event (left out here when the same),
+        /// with `?item=1` only here (server/mobile.ts slimEvents, server/phoneitems.ts).
         var text: String = ""
         var ref: TaskRef?
         var who: String?
@@ -1219,7 +1424,7 @@ extension ChatItem {
         var title: String?
         var `where`: String?
 
-        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, summaryKey, text, ref, who, whoKey, whoVars, url, title, `where` }
+        enum CodingKeys: String, CodingKey { case type, id, at, status, labelKey, vars, subs, label, icon, act, source, startedAt, endedAt, keep, args, cmd, summaryKey, text, ref, who, whoKey, whoVars, url, title, `where` }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1237,6 +1442,8 @@ extension ChatItem {
             startedAt = (try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil
             endedAt = (try? c.decodeIfPresent(Double.self, forKey: .endedAt)) ?? nil
             keep = (try? c.decodeIfPresent(Bool.self, forKey: .keep)) ?? nil
+            args = (try? c.decodeIfPresent([StepArg].self, forKey: .args)) ?? nil
+            cmd = (try? c.decodeIfPresent(String.self, forKey: .cmd)) ?? nil
             summaryKey = (try? c.decodeIfPresent(String.self, forKey: .summaryKey)) ?? nil
             text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
             ref = (try? c.decodeIfPresent(TaskRef.self, forKey: .ref)) ?? nil
@@ -1246,6 +1453,86 @@ extension ChatItem {
             url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? nil
             title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? nil
             `where` = (try? c.decodeIfPresent(String.self, forKey: .`where`)) ?? nil
+        }
+    }
+}
+
+/// The fields every item has (ItemBase), the same on every item type.
+protocol ItemBaseFields {
+    var id: String { get }
+    var at: Double { get }
+    var status: ChatItem.ItemStatus { get }
+    var labelKey: String? { get }
+    var vars: [String: String]? { get }
+    var subs: [String: ChatItem.Part]? { get }
+    var label: String? { get }
+    var icon: String? { get }
+    var act: String? { get }
+    var source: ChatItem.Source? { get }
+    var startedAt: Double? { get }
+    var endedAt: Double? { get }
+    var keep: Bool? { get }
+    var args: [ChatItem.StepArg]? { get }
+    var cmd: String? { get }
+}
+
+extension ChatItem.UserMessageItem: ItemBaseFields {}
+extension ChatItem.AssistantMessageItem: ItemBaseFields {}
+extension ChatItem.ReasoningItem: ItemBaseFields {}
+extension ChatItem.CommandItem: ItemBaseFields {}
+extension ChatItem.FileChangeItem: ItemBaseFields {}
+extension ChatItem.SearchItem: ItemBaseFields {}
+extension ChatItem.WebItem: ItemBaseFields {}
+extension ChatItem.BrowserItem: ItemBaseFields {}
+extension ChatItem.ComputerItem: ItemBaseFields {}
+extension ChatItem.DynamicToolItem: ItemBaseFields {}
+extension ChatItem.SubagentItem: ItemBaseFields {}
+extension ChatItem.TodoListItem: ItemBaseFields {}
+extension ChatItem.RequestItem: ItemBaseFields {}
+extension ChatItem.NoticeItem: ItemBaseFields {}
+extension ChatItem.ErrorItem: ItemBaseFields {}
+extension ChatItem.CompactionItem: ItemBaseFields {}
+extension ChatItem.ActivityItem: ItemBaseFields {}
+
+extension ChatItem {
+    /// The fields every item has; nil for an item of a type this app does not know.
+    var base: ItemBaseFields? {
+        switch self {
+        case .userMessage(let x): return x
+        case .assistantMessage(let x): return x
+        case .reasoning(let x): return x
+        case .command(let x): return x
+        case .fileChange(let x): return x
+        case .search(let x): return x
+        case .web(let x): return x
+        case .browser(let x): return x
+        case .computer(let x): return x
+        case .dynamicTool(let x): return x
+        case .subagent(let x): return x
+        case .todoList(let x): return x
+        case .request(let x): return x
+        case .notice(let x): return x
+        case .error(let x): return x
+        case .compaction(let x): return x
+        case .activity(let x): return x
+        case .unknown: return nil
+        }
+    }
+
+    /// A tool step's output as the opened step shows it (the schema's `x-stepOutput`); nil for an item that is no tool step.
+    var stepOutput: String? {
+        switch self {
+        case .reasoning(let x): return x.text
+        case .command(let x): return x.output
+        case .fileChange(let x): return x.output
+        case .search(let x): return x.output
+        case .web(let x): return x.output
+        case .browser(let x): return x.output
+        case .computer(let x): return x.output
+        case .dynamicTool(let x): return x.output
+        case .subagent(let x): return x.output
+        case .todoList(let x): return x.output
+        default: return nil
         }
     }
 }

@@ -17,6 +17,7 @@ import { appVersion } from './bugreport.ts';
 import { hardSiteOf } from './hardsites.ts';
 import type { BlockExit, BlockHow } from './siteblock.ts';
 import { homeData } from './datahome.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 export const SITE_SCHEMA = 'taskdesk.site-report/1';
 export const DEFAULT_SITE_REPORT_URL = 'https://site-reports.taskdesk.dev/v1/report';
@@ -51,10 +52,7 @@ function load(env: NodeJS.ProcessEnv): State {
 }
 
 function save(s: State, env: NodeJS.ProcessEnv) {
-  const f = file(env);
-  fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(f + '.tmp', JSON.stringify(s), { mode: 0o600 });
-  fs.renameSync(f + '.tmp', f);
+  writeFileAtomic(file(env), JSON.stringify(s), { mode: 0o600, dirMode: 0o700 });
 }
 
 /** This install's id for one site: the same server reports the same site under the same id, other sites under others. */
@@ -67,6 +65,9 @@ export function buildSiteReport(key: string, r: { site: string; how: BlockHow; e
 
 type Fetcher = (url: string, init: RequestInit) => Promise<{ status: number }>;
 
+/** One queued report: the time it was ticked and this install's id for its site. */
+const queuedId = (q: Queued) => `${q.at}|${q.report.server}`;
+
 /** Sends what waits; keeps what the receiver did not take (a 4xx other than 429 is dropped: it would never pass). */
 export async function flushSiteReports(env: NodeJS.ProcessEnv = process.env, fetcher: Fetcher = fetch as Fetcher, now = Date.now()): Promise<number> {
   const url = siteReportUrl(env);
@@ -75,6 +76,7 @@ export async function flushSiteReports(env: NodeJS.ProcessEnv = process.env, fet
     if (s.queue.length) save({ ...s, queue: [] }, env);
     return 0;
   }
+  if (!s.queue.length) return 0;
   let sent = 0;
   const keep: Queued[] = [];
   for (const q of s.queue) {
@@ -92,11 +94,19 @@ export async function flushSiteReports(env: NodeJS.ProcessEnv = process.env, fet
       keep.push({ ...q, tries: q.tries + 1 });
     }
   }
-  save({ ...load(env), queue: keep }, env);
+  // A report ticked while this flush waited on the receiver was saved (queueSiteReport) after the queue was read here:
+  // it stays for the next flush instead of being written over.
+  const read = new Set(s.queue.map(queuedId));
+  const now2 = load(env);
+  save({ ...now2, queue: [...keep, ...now2.queue.filter((q) => !read.has(queuedId(q)))] }, env);
   return sent;
 }
 
-let timer: NodeJS.Timeout | null = null;
+/** Sends what waits: once at start (a report kept before a restart) and every hour. */
+export function startSiteReports(env: NodeJS.ProcessEnv = process.env) {
+  void flushSiteReports(env).catch(() => {});
+  setInterval(() => void flushSiteReports(env).catch(() => {}), RETRY_MS).unref();
+}
 
 /** A ticked blocked-site card: the report goes out now (or later, when the receiver does not answer). */
 export function queueSiteReport(r: { site: string; how: BlockHow; exit: BlockExit }, env: NodeJS.ProcessEnv = process.env, now = Date.now()): boolean {
@@ -110,7 +120,5 @@ export function queueSiteReport(r: { site: string; how: BlockHow; exit: BlockExi
   const report = buildSiteReport(s.key, r);
   save({ key: s.key, queue: [...s.queue, { report, at: now, tries: 0 }], days: { [day]: [...today, what] } }, env);
   void flushSiteReports(env).catch(() => {});
-  timer ??= setInterval(() => void flushSiteReports().catch(() => {}), RETRY_MS);
-  timer.unref?.();
   return true;
 }

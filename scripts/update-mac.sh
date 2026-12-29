@@ -47,6 +47,7 @@ progress() {  # progress <phase> [percent] [message]
   local msg="${3:-}"
   msg="${msg//\\/}"
   msg="${msg//\"/}"
+  # Its own temp file and rename, not lib.sh's write_whole: this runs alone on a Mac, without scripts/server.
   printf '{"phase":"%s","percent":%s,"message":"%s","at":%s}\n' "$1" "${2:-null}" "$msg" "$(date +%s)" >"$TASKDESK_PROGRESS_FILE.tmp" 2>/dev/null \
     && mv -f "$TASKDESK_PROGRESS_FILE.tmp" "$TASKDESK_PROGRESS_FILE" 2>/dev/null || true
 }
@@ -131,7 +132,7 @@ fi
 g() { git -C "$APP_DIR" "$@"; }
 # The repository moved from github.com/linedesk/taskdesk (before that linedesk/taskdesk-oss) to github.com/taskdeskdev/taskdesk (07.12.2026),
 # then to github.com/dreamshiftdev/dreamshift (18.12.2026, the rename to Dreamshift). GitHub forwards
-# the old address; this points the copy at the new one. Remove after 2027-06-30.
+# the old address; this points the copy at the new one. COMPAT-UNTIL 2027-07-01: copies cloned from the old repository addresses
 case "$(g remote get-url origin 2>/dev/null)" in
   https://github.com/linedesk/taskdesk | https://github.com/linedesk/taskdesk.git | https://github.com/linedesk/taskdesk-oss | https://github.com/linedesk/taskdesk-oss.git | https://github.com/taskdeskdev/taskdesk | https://github.com/taskdeskdev/taskdesk.git) g remote set-url origin https://github.com/dreamshiftdev/dreamshift.git ;;
   git@github.com:linedesk/taskdesk.git | git@github.com:linedesk/taskdesk-oss.git | git@github.com:taskdeskdev/taskdesk.git) g remote set-url origin git@github.com:dreamshiftdev/dreamshift.git ;;
@@ -189,14 +190,16 @@ grep -qF "<string>$APP_DIR/server/index.ts</string>" "$PLIST" 2>/dev/null && SER
 # leaves nothing pending clears it: a stale timestamp would make the next update's wait read as already over.
 WAIT_FILE="$HOME/.taskdesk/update-waiting"
 # An install that stopped halfway leaves the copy on the new commit while the old one still runs. This file is there
-# from before an install until it is done and holds the commit that was live: a run by hand installs again at once, the
-# job at most once an hour (like update-server.sh).
+# from before an install until it is done and holds the commit that was live; when it is tried again:
+# td_update_retry_due (update-channel.sh, the same rule as update-server.sh).
 UNFINISHED_FILE="$HOME/.taskdesk/update-unfinished"
 LIVE="$BEFORE"
 RETRY=0
 if [ -f "$UNFINISHED_FILE" ]; then
   LIVE="$(cat "$UNFINISHED_FILE")"
-  if [ "$AUTO" = 0 ] || [ -n "$(find "$UNFINISHED_FILE" -mmin +60)" ]; then RETRY=1; fi
+  BY_HAND=0
+  if [ "$AUTO" = 0 ]; then BY_HAND=1; fi
+  if td_update_retry_due "$UNFINISHED_FILE" "$BY_HAND"; then RETRY=1; fi
 fi
 
 if [ "$BEFORE" = "$NEW" ] && [ "$SERVES_HERE" = 1 ] && [ "$FIRST" = 0 ] && [ "${FORCE:-0}" != 1 ] && [ "$RETRY" = 0 ]; then

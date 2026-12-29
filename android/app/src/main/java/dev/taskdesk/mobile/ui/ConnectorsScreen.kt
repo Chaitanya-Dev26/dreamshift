@@ -68,6 +68,7 @@ import dev.taskdesk.mobile.api.githubLogin
 import dev.taskdesk.mobile.api.githubLoginState
 import dev.taskdesk.mobile.api.githubSignedIn
 import dev.taskdesk.mobile.api.kitRemove
+import dev.taskdesk.mobile.api.kitRename
 import dev.taskdesk.mobile.api.loginDevice
 import dev.taskdesk.mobile.api.setConnectorLevel
 import dev.taskdesk.mobile.api.loginDeviceState
@@ -125,6 +126,9 @@ fun ConnectorsScreen(
     // A Microsoft account's sign-in with a code (POST /api/logins/device): whose, its id, and the code once it is there.
     // The connector whose Remove waits for its confirmation.
     var removing by remember { mutableStateOf<String?>(null) }
+    // The connector whose account name is being changed (Rename), and the name typed.
+    var renaming by remember { mutableStateOf<LoginConnector?>(null) }
+    var accountDraft by remember { mutableStateOf("") }
     // Connect a service: the whole catalog (ConnectorCatalog.kt) and the entry whose sheet is open.
     val catalog = remember { CatalogModel(api, scope) }
     var sheet by remember { mutableStateOf<CatalogSheet?>(null) }
@@ -270,7 +274,7 @@ fun ConnectorsScreen(
     // and `failed` finish a connector that was added but did not sign in. The server's error comes back to show.
     suspend fun doItForMe(e: CatalogItem, name: String? = null, failed: String? = null): String? =
         runCatching { api.newTask(api.connectPrompt(e.id, name, failed), "~", null) }
-            .fold({ sheet = null; finish = null; onOpenTask(it.id); null }, { it.message ?: tr("It did not start.") })
+            .fold({ sheet = null; finish = null; onOpenTask(it.id); dev.taskdesk.mobile.NewChatUndo.made(tr("Started a chat to connect {name}", "name" to e.title), it.id); null }, { it.message ?: tr("It did not start.") })
 
     // Remove a connector from the server (after the confirmation).
     fun remove(name: String) = scope.launch {
@@ -323,12 +327,24 @@ fun ConnectorsScreen(
         busy = null
     }
 
+    // Rename: its account name (linear → linear-work); its sign-in, keys and level stay.
+    fun rename(c: LoginConnector, draft: String) = scope.launch {
+        val account = CatalogRules.accountName(draft)
+        if (account == (c.account ?: "")) return@launch
+        busy = c.name
+        runCatching { api.kitRename(c.name, account) }
+            .onSuccess { to -> load(); note = Note(true, tr("{name} is now {to}.", "name" to c.name, "to" to to)) }
+            .onFailure { note = Note(false, "${c.name}: ${it.message}") }
+        busy = null
+    }
+
     fun run(a: Action) = when (a) {
         is Action.SignIn -> { signIn(a.name); Unit }
         is Action.CodeSignIn -> { codeLogin(a.name); Unit }
         is Action.Check -> { check(a.name); Unit }
         is Action.Level -> leveling = page?.connectors?.firstOrNull { it.name == a.name }
         is Action.Key -> replacing = a.secret to a.add
+        is Action.Rename -> page?.connectors?.firstOrNull { it.name == a.name }?.let { accountDraft = it.account.orEmpty(); renaming = it }
         is Action.Remove -> removing = a.name
         Action.GithubSignIn -> { githubSignIn(); Unit }
     }
@@ -497,6 +513,29 @@ fun ConnectorsScreen(
         )
     }
 
+    // Rename: the account name, with the name it becomes.
+    renaming?.let { c ->
+        val close = { renaming = null }
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text(tr("Rename…")) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = accountDraft,
+                        onValueChange = { accountDraft = it.take(40) },
+                        singleLine = true,
+                        placeholder = { Text(tr("Account name, like work")) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(tr("Becomes {name}", "name" to ConnectorRules.renamed(c, accountDraft)), style = MaterialTheme.typography.bodySmall, color = p.inkMuted, modifier = Modifier.padding(top = 8.dp))
+                }
+            },
+            confirmButton = { TextButton(onClick = { close(); rename(c, accountDraft) }) { Text(tr("Rename"), fontWeight = FontWeight.SemiBold) } },
+            dismissButton = { TextButton(onClick = close) { Text(tr("Cancel")) } },
+        )
+    }
+
     // Level: the levels it can have, the current one ticked (the web's level form).
     leveling?.let { c ->
         val close = { leveling = null }
@@ -602,7 +641,7 @@ private fun toneOf(t: String?): CellTone = when (t) { "bad" -> CellTone.BAD; "ok
 
 /** "17 Dec" in the app's language (an account's sign-in ends on that day). */
 private fun dayOf(iso: String): String = runCatching {
-    java.time.format.DateTimeFormatter.ofPattern(if (dev.taskdesk.mobile.I18n.lang == dev.taskdesk.mobile.Lang.DE) "d. MMM" else "d MMM", dev.taskdesk.mobile.I18n.locale).format(java.time.OffsetDateTime.parse(iso))
+    dev.taskdesk.mobile.DateText.day(java.time.OffsetDateTime.parse(iso))
 }.getOrElse { iso.take(10) }
 
 /** A Microsoft account's sign-in: the code from the server (a copy line) and Microsoft's page, until it ends. */

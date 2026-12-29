@@ -22,7 +22,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { siteHost } from './browserproxy.ts';
+import { localPacFunction } from '../kit/lib/localaddr.mjs';
 import { homeData } from './datahome.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 // A proxy may carry a login (`user:pass@`): the residential IP set up in the app (homeip.ts). Only the local proxy
 // (browserproxy.ts) can use one; a PAC script cannot, so those routes stay out of it.
@@ -32,7 +34,7 @@ const ZONE = /^[A-Za-z_]+(\/[A-Za-z0-9_+-]+){1,2}$|^UTC$/;
 const LANG = /^[a-z]{2,3}(-[A-Z]{2})?$/;
 
 /** Loopback, the Dreamshift network and .local never take an exit (Chrome connects to them itself). */
-const BYPASS = '--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1];100.64.0.0/10;*.local';
+const BYPASS = '--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1];100.64.0.0/10;*.localhost;*.local';
 
 let localPort: number | null = null;
 /** The local proxy's port (browserproxy.ts, in the browser host or this service); null: none runs. */
@@ -106,8 +108,7 @@ export function proxySites(env: NodeJS.ProcessEnv = process.env): string[] {
 
 /** A PAC script: the listed sites and their subdomains go through the proxy, everything else direct. */
 export function proxyPac(proxy: string, sites: string[]): string {
-  const m = /^(\w+):\/\/(.+)$/.exec(proxy);
-  const target = m && m[1].startsWith('socks') ? `SOCKS5 ${m[2]}` : `PROXY ${m?.[2] ?? ''}`;
+  const target = pacTarget(proxy);
   return [
     'function FindProxyForURL(url, host) {',
     `  var sites = ${JSON.stringify(sites)};`,
@@ -159,7 +160,7 @@ export function browserExits(env: NodeJS.ProcessEnv = process.env): Record<strin
  * (`off`) and which version of the recommended list was put on it (`seeded`). Read only for the service's own
  * environment or one that names its data folder (tests), never a home folder's by accident.
  */
-export type HomeIpFile = { upstream?: string; always?: boolean; off?: string[]; seeded?: number; setAt?: string; setBy?: string; /** sites tried through the residential IP from a blocked-site card, until when (siteblock.ts) */ trials?: Record<string, number>; /** the exit a trial's site had before it (a named exit such as a VPN), which it goes back to when the trial ends */ trialFrom?: Record<string, string> };
+export type HomeIpFile = { upstream?: string; always?: boolean; off?: string[]; seeded?: number; setAt?: string; setBy?: string; /** sites tried through the residential IP from a blocked-site card, until when (siteblock.ts) */ trials?: Record<string, number>; /** the exit a trial's site had before it (a named exit such as a VPN), which it goes back to when the trial ends */ trialFrom?: Record<string, string>; /** HARD_HELPERS a trial put on the residential IP, and the exit each had before it (null: default), to go back to when no trial runs */ trialHelpers?: Record<string, string | null> };
 
 export function homeIpFile(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(env.TASKDESK_DATA ?? homeData(), 'browser', 'home-ip.json');
@@ -183,6 +184,7 @@ export function loadHomeIp(env: NodeJS.ProcessEnv = process.env): HomeIpFile {
       setBy: typeof raw.setBy === 'string' ? raw.setBy : undefined,
       trials: raw.trials && typeof raw.trials === 'object' ? Object.fromEntries(Object.entries(raw.trials as Record<string, unknown>).filter(([k, v]) => normalSite(k) === k && typeof v === 'number')) as Record<string, number> : {},
       trialFrom: raw.trialFrom && typeof raw.trialFrom === 'object' ? Object.fromEntries(Object.entries(raw.trialFrom as Record<string, unknown>).filter(([k, v]) => normalSite(k) === k && typeof v === 'string' && /^[a-z][a-z0-9-]{0,30}$/.test(v))) as Record<string, string> : {},
+      trialHelpers: raw.trialHelpers && typeof raw.trialHelpers === 'object' ? Object.fromEntries(Object.entries(raw.trialHelpers as Record<string, unknown>).filter(([k, v]) => normalSite(k) === k && (v === null || (typeof v === 'string' && /^[a-z][a-z0-9-]{0,30}$/.test(v))))) as Record<string, string | null> : {},
     };
     homeIpCache = { file, mtime, value };
     return value;
@@ -193,10 +195,8 @@ export function loadHomeIp(env: NodeJS.ProcessEnv = process.env): HomeIpFile {
 
 export function saveHomeIp(value: HomeIpFile, env: NodeJS.ProcessEnv = process.env) {
   const file = homeIpFile(env);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const clean = Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined));
-  fs.writeFileSync(file + '.tmp', JSON.stringify(clean, null, 2), { mode: 0o600 });
-  fs.renameSync(file + '.tmp', file);
+  writeFileAtomic(file, JSON.stringify(clean, null, 2), { mode: 0o600, dirMode: 0o700 });
   homeIpCache = null;
 }
 
@@ -232,9 +232,7 @@ export function saveSiteRoute(site: string, exit: string | null, env: NodeJS.Pro
   if (exit === null) delete routes[s];
   else routes[s] = exit;
   const file = siteRoutesFile(env);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file + '.tmp', JSON.stringify(routes, null, 2), { mode: 0o600 });
-  fs.renameSync(file + '.tmp', file);
+  writeFileAtomic(file, JSON.stringify(routes, null, 2), { mode: 0o600, dirMode: 0o700 });
   return routes;
 }
 
@@ -292,16 +290,19 @@ export function siteOfUrl(url: string, sites: string[]): string | null {
 /** The PAC target for a proxy URL. */
 function pacTarget(proxy: string): string {
   const m = /^(\w+):\/\/(.+)$/.exec(proxy);
-  return m && m[1].startsWith('socks') ? `SOCKS5 ${m[2]}` : `PROXY ${m?.[2] ?? ''}`;
+  if (!m) return 'PROXY ';
+  if (m[1].startsWith('socks')) return `SOCKS5 ${m[2]}`;
+  return `${m[1] === 'https' ? 'HTTPS' : 'PROXY'} ${m[2]}`;
 }
 
 /** A PAC script with exceptions: the listed sites use their proxy, local addresses stay direct, the rest the default. */
 export function routedPac(fallback: string | null, routes: ProxyRoute[]): string {
   const table = routes.map((r) => ({ t: pacTarget(r.proxy), s: r.sites }));
   return [
+    localPacFunction(),
     'function FindProxyForURL(url, host) {',
     '  host = host.toLowerCase();',
-    '  if (host === "localhost" || dnsDomainIs(host, ".local") || /^(127(?:\\.\\d{1,3}){3}|10(?:\\.\\d{1,3}){3}|172\\.(?:1[6-9]|2\\d|3[01])(?:\\.\\d{1,3}){2}|192\\.168(?:\\.\\d{1,3}){2}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])(?:\\.\\d{1,3}){2})$/.test(host) || host === "[::1]") return "DIRECT";',
+    '  if (isLocal(host)) return "DIRECT";',
     `  var routes = ${JSON.stringify(table)};`,
     '  for (var r = 0; r < routes.length; r++) {',
     '    for (var i = 0; i < routes[r].s.length; i++) {',

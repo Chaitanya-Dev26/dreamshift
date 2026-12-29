@@ -22,12 +22,12 @@ const [user, ...args] = process.argv.slice(2);
 const file = process.env.KIT_DIR + '/' + user + '.json';
 const st = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { connectors: { notion: { kind: 'login', state: 'registered' }, slack: { kind: 'local', state: 'registered' } }, secrets: ['TASKDESK_KIT_GATEWAY_TOKEN'], logins: {} };
 const save = () => fs.writeFileSync(file, JSON.stringify(st));
-const pos = args.filter((a, i) => !a.startsWith('--') && !['--name', '--redirect', '--finish', '--service', '--client-id'].includes(args[i - 1]));
+const pos = args.filter((a, i) => !a.startsWith('--') && !['--name', '--redirect', '--finish', '--service', '--client-id', '--account'].includes(args[i - 1]));
 const opt = (f) => (args.includes(f) ? args[args.indexOf(f) + 1] : undefined);
 const [cmd, sub, name] = pos;
 const out = (o) => process.stdout.write(JSON.stringify(o));
 if (cmd === 'list') out({ connectors: Object.entries(st.connectors).map(([n, c]) => ({ name: n, type: 'http', kind: c.kind, state: c.state, waitsFor: c.waitsFor ?? [], describe: n + ' thing' })) });
-else if (cmd === 'gateway' && sub === 'status') out({ person: user.slice(3), port: 7391, connectors: Object.entries(st.connectors).map(([n, c]) => ({ name: n, kind: c.kind, ...(c.kind === 'login' ? { signedIn: !!st.logins[n], renews: true } : {}), ...(c.level ? { level: c.level } : {}), ...(c.clear !== undefined ? { clear: c.clear } : {}), ...(c.sealed !== undefined ? { sealed: c.sealed } : {}) })) });
+else if (cmd === 'gateway' && sub === 'status') out({ person: user.slice(3), port: 7391, connectors: Object.entries(st.connectors).map(([n, c]) => ({ name: n, kind: c.kind, ...(c.kind === 'login' ? { signedIn: !!st.logins[n], renews: true } : {}), ...(c.level ? { level: c.level } : {}), ...(c.clear !== undefined ? { clear: c.clear } : {}), ...(c.sealed !== undefined ? { sealed: c.sealed } : {}), ...(c.codeLogin ? { codeLogin: true, signedIn: false } : {}) })) });
 else if (cmd === 'gateway' && sub === 'login' && args.includes('--start')) { st.lastClientId = opt('--client-id') ?? null; save(); out({ connector: name, url: 'https://auth.example.com/authorize?redirect_uri=' + encodeURIComponent(opt('--redirect')) + (opt('--redirect').startsWith('http://127.0.0.1:') || opt('--redirect').startsWith('https://signin.example.com:8444/') ? '&state=s1' : ''), state: 's1', expiresAt: '2030-01-01T00:00:00Z' }); }
 else if (cmd === 'gateway' && sub === 'login' && opt('--finish')) {
   const u = new URL(opt('--finish'));
@@ -44,6 +44,7 @@ else if (cmd === 'apply') { for (const c of Object.values(st.connectors)) if (c.
 else if (cmd === 'search') console.log(['linear                             dreamshift key    Linear · Issues and projects', 'com.notion/mcp                     registry   login  Notion', '… 3 more'].join('\\n'));
 else if (cmd === 'add') { if (sub === 'nope') { console.error('Error: No connector "nope" (or more than one).'); process.exit(1); } st.connectors[opt('--name') ?? sub] = { kind: 'key', state: 'waiting', waitsFor: ['LINEAR_API_KEY'] }; save(); console.log('+ ' + sub); }
 else if (cmd === 'remove') { delete st.connectors[sub]; save(); console.log('- ' + sub); }
+else if (cmd === 'rename') { const acc = opt('--account'); const base = sub.replace(/-[a-z0-9-]+$/, (m) => (st.connectors[sub]?.account ? '' : m)); const to = acc ? base + '-' + acc.toLowerCase().replace(/[^a-z0-9]+/g, '-') : base; st.connectors[to] = { ...st.connectors[sub], ...(acc ? { account: acc } : {}) }; if (!acc) delete st.connectors[to].account; if (to !== sub) delete st.connectors[sub]; save(); console.log(sub + ' → ' + to + ' (login kept)'); }
 else if (cmd === 'hang') setTimeout(() => {}, 60000);
 else if (cmd === 'garbage') console.log('not json');
 else { console.error('taskdesk: unknown command'); process.exit(1); }
@@ -90,7 +91,7 @@ KIT_DIR='${dir}' exec '${process.execPath}' '${dir}/kit.cjs' "$user" "$@" "fake-
     accountOrder: [],
     allowAgentWake: 'no',
   });
-  fs.writeFileSync(path.join(data, 'people.json'), JSON.stringify({ people: [person('alice', 7391), person('bob', 7392)] }));
+  fs.writeFileSync(path.join(data, 'people.json'), JSON.stringify({ people: [person('alice', 7391), person('bob', 7392), person('carol', 7393)] }));
   kit = await import('./kit.ts');
   mcp = await import('./mcp.ts');
   const { Router } = await import('./routes/router.ts');
@@ -211,8 +212,11 @@ test('routes: list, add, keys, remove for the signed-in person only', async () =
   assert.equal(state('td-bob').values.LINEAR_API_KEY, 'bob-secret');
   const del = await call('bob', 'DELETE', '/api/connectors/keys/LINEAR_API_KEY');
   assert.ok(!(del.json.names as string[]).includes('LINEAR_API_KEY'));
+  const { noteSignin, signinFailedOf } = await import('./logins.ts');
+  noteSignin('bob', 'linear', 'Google said no');
   const removed = await call('bob', 'POST', '/api/connectors/remove', { name: 'linear' });
   assert.ok(!(removed.json.connectors as { name: string }[]).some((c) => c.name === 'linear'));
+  assert.equal(signinFailedOf('bob', 'linear'), null);
   assert.ok(!argvLog().split('\n').some((l) => l.startsWith('td-alice') && /linear --name|add linear|bob/.test(l)));
 });
 
@@ -336,6 +340,45 @@ test('both /api/connectors/login and /api/logins/login pass the hosted CIMD clie
   } finally {
     S.setSigninReturn(null);
   }
+});
+
+test('rename: the account name, the same for every connector; folder rules and a failed sign-in go along', async () => {
+  await call('carol', 'POST', '/api/connectors', { rules: [{ folder: '~/Source/site', servers: ['notion', 'slack'] }], default: ['notion'] });
+  const { noteSignin, signinFailedOf } = await import('./logins.ts');
+  noteSignin('carol', 'notion', 'Google said no');
+  assert.equal((await call(null, 'POST', '/api/connectors/rename', { name: 'notion', account: 'work' })).status, 403);
+  const r = await call('carol', 'POST', '/api/connectors/rename', { name: 'notion', account: 'Work' });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.name, 'notion-work');
+  assert.deepEqual((r.json.connectors as { name: string }[]).map((c) => c.name).sort(), ['notion-work', 'slack']);
+  assert.ok(argvLog().split('\n').some((l) => l.startsWith('td-carol') && l.includes('rename notion --account Work')));
+  const rules = (await call('carol', 'GET', '/api/connectors')).json;
+  assert.deepEqual(rules.rules, [{ folder: '~/Source/site', servers: ['notion-work', 'slack'] }]);
+  assert.deepEqual(rules.default, ['notion-work']);
+  assert.equal(signinFailedOf('carol', 'notion'), null);
+  assert.equal(signinFailedOf('carol', 'notion-work')?.error, 'Google said no');
+  // Back to the plain service name.
+  assert.equal((await call('carol', 'POST', '/api/connectors/rename', { name: 'notion-work', account: '' })).json.name, 'notion');
+  assert.equal((await call('carol', 'POST', '/api/connectors/rename', { name: 'nope', account: 'x' })).status, 404);
+  assert.equal((await call('carol', 'POST', '/api/connectors/rename', { name: 'notion', account: 'a\nb' })).status, 400);
+});
+
+test('rename: a scheduled chat whose runs name the connector keeps it', async () => {
+  const { createTask, getTask, updateTask } = await import('./store.ts');
+  const { id } = createTask({ prompt: 'New Notion pages', cwd: os.tmpdir(), model: 'sonnet' });
+  updateTask(id, { owner: 'carol', workflow: { jobs: [{ id: 'j1', cron: '0 9 * * *', prompt: 'New Notion pages', nextRunAt: Date.now() + 3_600_000, fresh: true, connectors: ['notion', 'browser'] }] } });
+  assert.equal((await call('carol', 'POST', '/api/connectors/rename', { name: 'notion', account: 'acme' })).json.name, 'notion-acme');
+  assert.deepEqual(getTask(id)?.workflow?.jobs[0].connectors, ['notion-acme', 'browser']);
+});
+
+test('rename: an Inbox channel read through the connector keeps it', async () => {
+  const { addSource, readInbox } = await import('./inbox.ts');
+  const { connectors } = (await call('carol', 'GET', '/api/connectors/list')).json as { connectors: { name: string }[] };
+  const name = connectors.find((c) => c.name.startsWith('notion'))!.name;
+  addSource('carol', { channel: 'email', account: 'carol@example.com', connector: name });
+  const to = (await call('carol', 'POST', '/api/connectors/rename', { name, account: 'mail' })).json.name;
+  assert.equal(to, 'notion-mail');
+  assert.equal(readInbox('carol').sources[0].connector, to);
 });
 
 test('folder rules are per person; a session gets its own gateway only under a limit', async () => {
@@ -473,4 +516,19 @@ test('gateway sign-in on the own address: the kit gets the client metadata docum
   } finally {
     S.setSigninReturn(null);
   }
+});
+
+test('a key value is checked once for every way a key is stored', () => {
+  assert.equal(kit.keyValueProblem('  sk-live-1 \n'), null);
+  assert.equal(kit.keyValueProblem(' \t '), 'empty');
+  assert.equal(kit.keyValueProblem(undefined), 'empty');
+  assert.equal(kit.keyValueProblem('a\0b'), 'not-a-key');
+  assert.equal(kit.keyValueProblem('x'.repeat(64 * 1024 + 1)), 'not-a-key');
+});
+
+test('a Microsoft 365 account that is not signed in needs you', async () => {
+  const { summarize } = await import('./logins.ts');
+  fs.writeFileSync(path.join(dir, 'td-ms.json'), JSON.stringify({ connectors: { 'ms365-work': { kind: 'local', state: 'registered', codeLogin: true } }, secrets: [], logins: {} }));
+  const page = summarize(await kit.gatewayStatus({ id: 'ms', linuxUser: 'td-ms' }), []);
+  assert.deepEqual(page.broken.map((b) => b.name), ['ms365-work']);
 });

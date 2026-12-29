@@ -49,6 +49,7 @@ import dev.taskdesk.mobile.api.MeshPage
 import dev.taskdesk.mobile.api.Place
 import dev.taskdesk.mobile.EnvMap
 import dev.taskdesk.mobile.Pairing
+import dev.taskdesk.mobile.plural
 import dev.taskdesk.mobile.tr
 import kotlinx.coroutines.launch
 
@@ -71,6 +72,8 @@ fun DevicesScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var addingPlace by remember { mutableStateOf(false) }
+    // A failed add shows in the dialog: the page's error line is behind it.
+    var placeError by remember { mutableStateOf<String?>(null) }
     var placeName by remember { mutableStateOf("") }
     var placeSsh by remember { mutableStateOf("") }
     var removingPlace by remember { mutableStateOf<Place?>(null) }
@@ -158,7 +161,7 @@ fun DevicesScreen(
                 if (servers != null) DropdownMenuItem(text = { Text(tr("Add server")) },
                     onClick = { addMenu = false; servers.onAdd() })
                 if (admin) DropdownMenuItem(text = { Text(tr("Add SSH environment")) }, onClick = {
-                    addMenu = false; placeName = ""; placeSsh = ""; addingPlace = true
+                    addMenu = false; placeName = ""; placeSsh = ""; placeError = null; addingPlace = true
                 })
             }
         }
@@ -228,15 +231,17 @@ fun DevicesScreen(
                 OutlinedTextField(placeName, { placeName = it }, label = { Text(tr("Name")) }, placeholder = { Text(tr("Build server")) }, singleLine = true)
                 OutlinedTextField(placeSsh, { placeSsh = it }, label = { Text(tr("SSH host")) }, placeholder = { Text(tr("my-server or user@host")) }, singleLine = true)
                 Text(tr("A machine the server reaches with SSH (key login, an alias from its ~/.ssh/config or user@host), with an AI CLI installed and signed in. Dreamshift checks it right away."), style = MaterialTheme.typography.bodySmall, color = p.inkFaint)
+                placeError?.let { Text(it, color = p.danger, style = MaterialTheme.typography.bodyMedium) }
             }
         },
         confirmButton = {
             TextButton(enabled = !busy && placeName.isNotBlank() && placeSsh.isNotBlank(), onClick = {
                 scope.launch {
                     busy = true
+                    placeError = null
                     runCatching { api.addPlace(placeName.trim(), placeSsh.trim()) }
                         .onSuccess { pl -> addingPlace = false; error = if (pl.status?.ok == false) "${pl.name}: ${pl.status.error ?: tr("not reachable")}" else null }
-                        .onFailure { error = it.message }
+                        .onFailure { placeError = it.message }
                     busy = false
                     loadPlaces()
                 }
@@ -311,7 +316,7 @@ private fun EnvDeviceRows(
         else -> device.ssh ?: device.host
     }
     val stateTip = when (device.state) {
-        "working" -> if (device.tasks == 1) tr("Working · 1 chat") else tr("Working · {n} chats", "n" to device.tasks)
+        "working" -> plural("Working · 1 chat", "Working · {n} chats", device.tasks)
         "online" -> tr("Online")
         "offline" -> tr("Offline")
         else -> null
@@ -336,7 +341,7 @@ private fun EnvDeviceRows(
                 mem?.let { tr("{n} GB free", "n" to String.format(java.util.Locale.US, "%.1f", it / 1024)) }, LineIcons.Memory)
             val chats = device.place != null && device.error == null
             NumCell(if (chats) device.tasks.toString() else null,
-                if (device.tasks == 1) tr("1 chat") else tr("{n} chats", "n" to device.tasks), LineIcons.Message)
+                plural("1 chat", "{n} chats", device.tasks), LineIcons.Message)
             if (!detail && actions.isNotEmpty()) Box {
                 IconButton(onClick = { menu = true }, Modifier.size(Cell.SIZE)) { Icon(Icons.Filled.MoreVert, tr("Actions"), Modifier.size(18.dp)) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {

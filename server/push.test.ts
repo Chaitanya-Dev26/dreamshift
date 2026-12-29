@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { generateKeyPairSync, verify } from 'node:crypto';
+import { createECDH, generateKeyPairSync, randomBytes, verify } from 'node:crypto';
 
 process.env.TASKDESK_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'td-push-'));
-const { apnsConfig, approvalBody, cardOf, categoryOf, devicesFor, forDevice, groupId, kindOf, message, providerToken, registerDevice, removeDevice, shouldNotify, shouldRetract, sid8, sidOf, taskAps, viewOf, wants, webActions, withSid } = await import('./push.ts');
+const { apnsConfig, approvalBody, cardOf, categoryOf, devicesFor, forDevice, groupId, kindOf, message, notifyPersonTask, providerToken, registerDevice, removeDevice, shouldNotify, shouldPushTask, shouldRetract, sid8, sidOf, taskAps, viewOf, wants, webActions, withSid } = await import('./push.ts');
 const { saveSettings } = await import('./settings.ts');
 const { fcmData } = await import('./fcm.ts');
 
@@ -60,6 +60,12 @@ test('message: names, numbers and arrows keep their _, # and >; only Markdown ma
   assert.equal(ask.body, 'Rename user_id in MAX_RETRIES, as #4512 says (a > b)?');
   const done = message({ ...task, pending: 'done' } as never, [{ id: 'd', at: 1, kind: 'done', summary: '## _Shipped_ the `parse_date` fix\n> **Sign in** again' }] as never);
   assert.equal(done.body, 'Done: Shipped the parse_date fix Sign in again');
+});
+
+test('message: the done summary is the done report, not a card the orchestrator still decides on', () => {
+  const task = { ...base, id: 't', title: 'Fix login', owner: undefined, pending: 'done' };
+  const events = [{ id: 'a', at: 1, kind: 'done', summary: 'Shipped it', links: [] }, { id: 'b', at: 2, kind: 'done', summary: 'Maybe', links: [], deciding: true }];
+  assert.equal(message(task as never, events as never).body, 'Done: Shipped it');
 });
 
 test('devices: one entry per token, each person gets only theirs', () => {
@@ -119,6 +125,8 @@ test('cardOf: the open question and its first real option answer from the notifi
   assert.deepEqual(cardOf({ pending: 'ask' } as never, [ask({ options: opts, more: [{ question: 'When?', options: [{ label: 'Now' }] }] })] as never), { kind: 'ask', askId: 'a1' });
   // A merge, split or Mac proposal is Dreamshift's own question: never answered blind from the lock screen.
   assert.deepEqual(cardOf({ pending: 'ask', asking: true } as never, [ask({ options: [{ label: 'Split' }], proposal: { kind: 'split' } })] as never), { kind: 'ask', askId: 'a1' });
+  // An agent's GitHub draft posts in public: the person reads its text on the card first.
+  assert.deepEqual(cardOf({ pending: 'ask' } as never, [ask({ options: [{ label: 'Report it (via GitHub)', reply: 'report-send' }, { label: 'Not now', reply: 'report-no' }], report: 'r1' })] as never), { kind: 'ask', askId: 'a1' });
   // Answered or closed cards do not count; a done card does.
   assert.equal(cardOf({ pending: 'ask' } as never, [ask({ options: opts, answered: true })] as never), null);
   assert.deepEqual(cardOf({ pending: 'done' } as never, []), { kind: 'done' });
@@ -333,4 +341,48 @@ test('the badge counts what the lists show: not the assistant’s chat between i
   assert.equal(badgeFor(null), before, 'a reply read in the messenger has no row');
   updateTask(assistant.id, { pending: 'ask', asking: true });
   assert.equal(badgeFor(null), before + 1, 'an open card does');
+});
+
+test('notifyPersonTask: a handover offer follows the account switch, not question', async (ctx) => {
+  const { addWebSub } = await import('./webpush.ts');
+  const ecdh = createECDH('prime256v1'); ecdh.generateKeys();
+  const keys = { p256dh: ecdh.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') };
+  addWebSub({ endpoint: 'https://fcm.googleapis.com/fcm/send/account-off', keys, off: ['account'] }, 'bob');
+  addWebSub({ endpoint: 'https://fcm.googleapis.com/fcm/send/question-off', keys, off: ['question'] }, 'bob');
+  const pushed: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => (pushed.push(url), new Response(null, { status: 201 })));
+  await notifyPersonTask('bob', 't1', 'Take over Deploy bot?', 'Ann hands this Bot over to you.');
+  assert.deepEqual(pushed, ['https://fcm.googleapis.com/fcm/send/question-off']);
+});
+
+test('notifyPersonTask: with kind question, follows the question switch instead of account (#8163)', async (ctx) => {
+  const { addWebSub } = await import('./webpush.ts');
+  const ecdh = createECDH('prime256v1'); ecdh.generateKeys();
+  const keys = { p256dh: ecdh.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') };
+  addWebSub({ endpoint: 'https://fcm.googleapis.com/fcm/send/account-off-q', keys, off: ['account'] }, 'ann');
+  addWebSub({ endpoint: 'https://fcm.googleapis.com/fcm/send/question-off-q', keys, off: ['question'] }, 'ann');
+  const pushed: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => (pushed.push(url), new Response(null, { status: 201 })));
+  await notifyPersonTask('ann', 't2', 'Bob wrote in your chat', 'Their message waits for your OK.', 'question');
+  assert.deepEqual(pushed, ['https://fcm.googleapis.com/fcm/send/account-off-q']);
+});
+
+test('shouldPushTask: after /new, an old assistant chat notifies only when fixedBotShown lists it', async () => {
+  const { createTask } = await import('./store.ts');
+  const { newChat, registerChannel } = await import('./channels.ts');
+  const dir = process.env.TASKDESK_DATA!;
+  registerChannel({ id: 'telegram', label: 'Telegram', available: () => true, live: (p) => p === 'maya', linked: (p) => p === 'maya', format: (m) => m, maxLen: 4000, send: async () => {} });
+  const oldChat = createTask({ prompt: 'hi', cwd: dir, model: 'm', owner: 'maya', channel: 'whatsapp', title: 'Personal Assistant' });
+  const statePath = path.join(dir, 'assistant', 'maya.json');
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  fs.writeFileSync(statePath, JSON.stringify({ taskId: oldChat.id, via: 'telegram' }));
+  const asking = { ...oldChat, status: 'input' as const, busy: false, pending: 'ask' as const, asking: true };
+  assert.equal(shouldPushTask(asking), false, 'current chat already reached the messenger');
+  newChat('maya');
+  assert.equal(shouldPushTask(asking), true, 'old chat with an open question notifies via fixedBotShown');
+  assert.equal(shouldPushTask({ ...oldChat, status: 'input' as const, busy: false, pending: 'reply' as const, asking: false }), false, 'old chat with only a reply stays quiet');
+  const fresh = createTask({ prompt: 'hi', cwd: dir, model: 'm', owner: 'maya', channel: 'whatsapp', title: 'Personal Assistant' });
+  fs.writeFileSync(statePath, JSON.stringify({ taskId: fresh.id, via: 'telegram' }));
+  assert.equal(shouldPushTask({ ...fresh, status: 'input' as const, busy: false, pending: 'ask' as const, asking: true }), false, 'new current chat stays quiet');
+  assert.equal(shouldPushTask(asking), true, 'old chat still notifies once a fresh chat exists');
 });

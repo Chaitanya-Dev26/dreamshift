@@ -15,10 +15,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DATA_DIR } from './store.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 export type CareReports = 'issue' | 'off';
-// Accept issue+pr from older clients through at least June 2027, as issue-only.
+// Accept issue+pr from older clients, as issue-only. COMPAT-UNTIL 2027-07-01: older clients that send issue+pr
 export const CARE_REPORTS = ['issue', 'issue+pr', 'off'] as const;
 /** The upstream report setting; anything unknown is the default, `issue`. */
 export const careReportsOf = (v: unknown): CareReports => (v === 'off' ? v : 'issue');
@@ -76,7 +77,6 @@ const sig = (f: Pick<Failure, 'task' | 'job' | 'kind' | 'text'>) => `${f.task}|$
 
 /** Adds a failure (pure): the same one within its window counts up; old rows go. Returns the row. */
 export function addFailure(file: CareFile, input: FailureInput, now = Date.now()): Failure {
-  // clip, not slice: a limit inside an emoji drops one character, never half a surrogate pair.
   const text = clip(input.text.trim(), 2000) || '(no text)';
   const s = sig({ ...input, text });
   const same = file.failures.find((f) => !f.fixedAt && sig(f) === s && now - f.last < DEDUPE_MS[input.kind]);
@@ -161,10 +161,7 @@ export function loadCare(person: string | null | undefined): CareFile {
 }
 
 export function saveCare(person: string | null | undefined, file: CareFile) {
-  fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
-  const p = fileOf(person);
-  fs.writeFileSync(`${p}.tmp`, JSON.stringify(file, null, 2), { mode: 0o600 });
-  fs.renameSync(`${p}.tmp`, p);
+  writeFileAtomic(fileOf(person), JSON.stringify(file, null, 2), { mode: 0o600, dirMode: 0o700 });
 }
 
 /** Changes one person's file in one step. */

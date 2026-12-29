@@ -30,6 +30,18 @@ export type OutState = "waiting" | "sending" | "sent" | "failed" | "cancelled";
 /** The person's own send: a reply in a thread ({text, mode, msg, to, cc, files, broadcast}) or a new mail
  *  ({to, cc, bcc, subject, text}). Exactly as the person sent it; Undo puts it back into the compose. */
 export type OutBody = { text?: string; mode?: "reply" | "all" | "forward"; msg?: string; to?: string; cc?: string; bcc?: string; subject?: string; files?: number[]; broadcast?: boolean };
+export type ReplyCompose = { mode: "reply" | "all" | "forward"; msg?: string; to?: string; cc?: string; edited?: boolean; /** Forwarded attachment indexes. Undefined keeps all; an empty list keeps none. */ files?: number[] };
+
+/** Restore the reply or forward from the saved send when the in-memory composer snapshot is gone. */
+export function replyComposeOf(body: OutBody): ReplyCompose {
+  return {
+    mode: body.mode ?? "all",
+    msg: body.msg,
+    ...(body.to || body.cc ? { to: body.to, cc: body.cc, edited: true } : {}),
+    ...(body.mode === "forward" && body.files !== undefined ? { files: body.files } : {}),
+  };
+}
+
 /** Remind me if no reply: `after` the send (1 day, 3 days, 1 week), or at a time the person typed. */
 export type Remind = { after?: number; at?: number };
 export type OutItem = {
@@ -211,10 +223,10 @@ export function cleanSendAt(v: unknown, now: number): number | null {
 /** Seconds left of an undo window (for the toast's countdown), never below 0. */
 export const secondsLeft = (sendAt: number, now: number) => Math.max(0, Math.ceil((sendAt - now) / 1000));
 
-/** A fetch that got no answer (the network, a timeout) or only a proxy's bare 502/503/504 (no error of the service's
- *  own): the service may have the send or not. */
+/** A fetch that got no answer (the network, a timeout), a proxy's bare 502/503/504 (no error of the service's own) or
+ *  api.ts's LostError (every try of the request rule got no answer): the service may have the send or not. */
 export const isNetworkError = (e: unknown): boolean =>
-  e instanceof TypeError || (typeof DOMException !== "undefined" && e instanceof DOMException && (e.name === "AbortError" || e.name === "TimeoutError")) || (e instanceof Error && /^HTTP 50[234]$/.test(e.message));
+  e instanceof TypeError || (e instanceof Error && e.name === "LostError") || (typeof DOMException !== "undefined" && e instanceof DOMException && (e.name === "AbortError" || e.name === "TimeoutError")) || (e instanceof Error && /^HTTP 50[234]$/.test(e.message));
 
 const newAttempt = () => (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`).replace(/[^\w-]/g, "");
 
@@ -251,7 +263,8 @@ export function restoreOnScheduleUndo(item: OutItem, read: () => string | null):
 }
 
 /** The reply box when a send's text comes back (Undo, Edit of a send later, a failure): what is in the box now (a newer
- *  draft, or text typed since) stays under it, so neither is lost. The service keeps a newer draft too (inboxsend.ts). */
+ *  draft, or text typed since) stays under it, so neither is lost. The service keeps a newer draft too (inboxsend.ts).
+ *  Both texts as the box shows them (Slack: decoded from Slack's form). */
 export function givenBackText(back: string, now: string): string {
   if (!now.trim() || now.trim() === back.trim()) return back;
   if (!back.trim() || now.includes(back.trim())) return now;

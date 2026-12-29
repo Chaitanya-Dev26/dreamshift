@@ -1,11 +1,14 @@
 import Foundation
 
 /// A Linear (or similar) issue key at the start or end of a task title ("LIN-39: rebase …", "Fix login (LIN-12)"):
-/// the task list shows it as a badge next to the folder, not in the title. Same rules as web/issuekey.ts.
+/// the task list shows it as a badge next to the folder, not in the title. Same rules as web/issuekey.ts; IssueKeyTests
+/// runs every case of web/issuekey.cases.json.
 enum IssueKey {
-    private static let key = "[A-Z][A-Z0-9]{1,6}-\\d{1,6}"
-    private static let lead = try! NSRegularExpression(pattern: "^\\s*(?:\\[(\(key))\\]\\s*[:–—-]?|(\(key))\\s*[:–—-]?)\\s+(?=\\S)")
-    private static let trail = try! NSRegularExpression(pattern: "\\s*[(\\[](\(key))[)\\]]\\s*$")
+    private static let key = "[A-Z][A-Z0-9]{1,6}-[0-9]{1,6}"  // ASCII digits, as on the web (ICU's \d is every digit)
+    // JavaScript's `\s` is TextIn.jsSpace (ICU's `\s` takes U+0085 and leaves out U+FEFF); `\z` is the end of the
+    // title only, as JavaScript's `$` (ICU's `$` also matches before a last line break).
+    private static let lead = try! NSRegularExpression(pattern: "^[\(TextIn.jsSpace)]*(?:\\[(\(key))\\][\(TextIn.jsSpace)]*[:–—-]?|(\(key))[\(TextIn.jsSpace)]*[:–—-]?)[\(TextIn.jsSpace)]+(?=[^\(TextIn.jsSpace)])")
+    private static let trail = try! NSRegularExpression(pattern: "[\(TextIn.jsSpace)]*(?:\\((\(key))\\)|\\[(\(key))\\])[\(TextIn.jsSpace)]*\\z")
 
     static func split(_ title: String) -> (title: String, key: String?) {
         let ns = title as NSString
@@ -15,7 +18,8 @@ enum IssueKey {
             return (ns.substring(from: m.range.upperBound), ns.substring(with: r))
         }
         if let m = trail.firstMatch(in: title, range: all), m.range.location > 0 {
-            return (ns.substring(to: m.range.location), ns.substring(with: m.range(at: 1)))
+            let r = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
+            return (ns.substring(to: m.range.location), ns.substring(with: r))
         }
         return (title, nil)
     }

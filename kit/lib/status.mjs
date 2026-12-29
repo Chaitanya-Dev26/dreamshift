@@ -89,10 +89,15 @@ function find(list, which) {
   return hits[0][0]
 }
 
+function prNumber(value) {
+  if (!/^#?[1-9]\d*$/.test(value)) throw new Error('--pr takes a pull request number, such as 42 or #42')
+  return Number(value.replace('#', ''))
+}
+
 const item = (title, o) => {
   const it = { title }
   for (const k of ['note', 'where', 'url', 'repo']) if (o[k]) it[k] = o[k]
-  if (o.pr) it.pr = Number(o.pr)
+  if (o.pr) it.pr = prNumber(o.pr)
   if (o.section === 'inProgress') it.since = new Date().toISOString()
   return Object.keys(it).length === 1 && o.section === 'notes' ? title : it
 }
@@ -202,28 +207,45 @@ function printStatus() {
 
 const PROJECTS = path.join(HOME, '.claude', 'projects')
 
+function conversationEntry(bytes) {
+  if (!bytes.length) return null
+  try {
+    const entry = JSON.parse(bytes.toString('utf8'))
+    return entry?.type === 'user' || entry?.type === 'assistant' ? entry : null
+  } catch {
+    return null
+  }
+}
+
 function lastEntry(file) {
-  // Only the tail is needed; transcripts grow to many MB.
+  // Read backwards and keep only the fragments of the line spanning the current read.
   const fd = fs.openSync(file, 'r')
   try {
-    const size = fs.fstatSync(fd).size
-    const len = Math.min(size, 256 * 1024)
-    const buf = Buffer.alloc(len)
-    fs.readSync(fd, buf, 0, len, size - len)
-    const lines = buf.toString('utf8').split('\n').filter(Boolean).reverse()
-    for (const l of lines) {
-      let d
-      try {
-        d = JSON.parse(l)
-      } catch {
-        continue
+    let offset = fs.fstatSync(fd).size
+    const fragments = []
+    while (offset > 0) {
+      const len = Math.min(offset, 256 * 1024)
+      offset -= len
+      const buf = Buffer.alloc(len)
+      let end = fs.readSync(fd, buf, 0, len, offset)
+      while (end > 0) {
+        const newline = buf.lastIndexOf(10, end - 1)
+        const part = buf.subarray(newline + 1, end)
+        if (newline < 0) {
+          fragments.push(part)
+          break
+        }
+        // Join bytes before decoding so a UTF-8 character can span two reads.
+        const entry = conversationEntry(fragments.length ? Buffer.concat([part, ...fragments.reverse()]) : part)
+        if (entry) return entry
+        fragments.length = 0
+        end = newline
       }
-      if (d.type === 'user' || d.type === 'assistant') return d
     }
+    return conversationEntry(Buffer.concat(fragments.reverse()))
   } finally {
     fs.closeSync(fd)
   }
-  return null
 }
 
 const textOf = m => (Array.isArray(m?.content) ? m.content.filter(c => c.type === 'text').map(c => c.text).join(' ') : String(m?.content ?? ''))

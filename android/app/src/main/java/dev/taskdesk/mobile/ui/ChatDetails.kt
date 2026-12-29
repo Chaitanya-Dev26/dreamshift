@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import dev.taskdesk.mobile.FolderRefs
 import dev.taskdesk.mobile.api.Api
 import dev.taskdesk.mobile.api.TaskItem
 import dev.taskdesk.mobile.tr
@@ -109,7 +110,7 @@ internal fun ChatDetails(api: Api, task: TaskItem, own: Boolean, developer: Bool
                 if (developer) item {
                     Text(tr("Environment"), style = MaterialTheme.typography.titleSmall)
                     Text(place)
-                    SelectionContainer { Text(task.cwd, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+                    SelectionContainer { Text(FolderRefs.homePath(task.cwd), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
                     if (local && info == null && error == null) SkeletonRows(1)
                     if (info != null && !info.isNull("branch")) Text(info.getString("branch"))
                 }
@@ -235,8 +236,8 @@ internal fun ChatDetails(api: Api, task: TaskItem, own: Boolean, developer: Bool
             initial = dev.taskdesk.mobile.RepeatSchedule.fromCron(currentCron),
             edit = true,
             onSave = { picked ->
-                val cron = picked.toCron()
-                if (cron != null && cron != currentCron) {
+                val cron = picked.changedCron(currentCron)
+                if (cron != null) {
                     change { api.action(id, "schedule-time", mapOf("jobId" to jobId, "cron" to cron, "tz" to java.util.TimeZone.getDefault().id)); onClose() }
                 }
             },

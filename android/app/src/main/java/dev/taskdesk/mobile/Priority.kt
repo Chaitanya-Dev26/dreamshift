@@ -22,6 +22,14 @@ object Priority {
     /** Priority now: set and not past its end. */
     fun isOn(p: TaskItem.PriorityMark?, now: Double): Boolean = p != null && (p.until == null || p.until > now)
 
+    /** What Undo of a priority change calls (web `priorityBack`, every case of web/priority.cases.json): on again with the
+     *  minutes it still has left (rounded up, at least 1; 0: until turned off), or off. */
+    data class Back(val on: Boolean, val minutes: Int)
+    fun back(before: TaskItem.PriorityMark?, now: Double): Back {
+        if (before == null || (before.until != null && before.until <= now)) return Back(false, 0)
+        return Back(true, before.until?.let { maxOf(1, kotlin.math.ceil((it - now) / 60_000.0).toInt()) } ?: 0)
+    }
+
     /** Priority tasks first, the order otherwise kept (`sortedBy` is stable). */
     fun <T> first(list: List<T>, task: (T) -> TaskItem, now: Double = System.currentTimeMillis().toDouble()): List<T> =
         list.sortedBy { if (task(it).isPriority(now)) 0 else 1 }

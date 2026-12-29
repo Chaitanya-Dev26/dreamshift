@@ -168,6 +168,9 @@ struct DockAskCard: View {
     var draft: () -> String = { "" }
     /// The form field the reply box writes now (CardTarget.field), nil without one.
     var targetField: Int? = nil
+    /// The reply box's text as that field's value (CardTarget.fieldText): nil for the person's own message that waited
+    /// there before the form came in.
+    var fieldText: () -> String? = { nil }
     /// Points the reply box at this card without giving it the keyboard (a form's first field when the card comes in).
     var pointTarget: (CardTarget) -> Void = { _ in }
     /// Puts a text into the reply box in place of what it holds (a field's value to edit).
@@ -214,7 +217,7 @@ struct DockAskCard: View {
             tag
             if !paged {
                 Text(Markdown.inline(event.question ?? "")).font(.body.weight(.semibold)).foregroundStyle(Palette.ink)
-                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
             }
             if let c = event.context, !c.isEmpty {
                 Markdown(text: c, card: true).font(.subheadline).foregroundStyle(Palette.inkMuted)
@@ -308,7 +311,14 @@ struct DockAskCard: View {
     }
 
     /// Sends the form: one "label: value" line per field (CardParts.fieldsReply).
-    private func sendFields(_ values: [String]) {
+    private func sendFields(_ given: [String]) {
+        // A value still in the reply box for the field it points at goes along (never the message from before the form).
+        var values = given
+        if target == key, let f = targetField, values.indices.contains(f), let v = fieldText() {
+            values[f] = v
+            fieldValues = values
+            setDraft("")
+        }
         guard let answer, values.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return }
         clearTarget(key)
         answer(CardParts.fieldsReply(fields.map(\.label), values))
@@ -321,9 +331,8 @@ struct DockAskCard: View {
         var all = fieldValues.count == fields.count ? fieldValues : fields.map { $0.value ?? "" }
         var note: String? = nil
         if target == key, let f = targetField, all.indices.contains(f) {
-            let v = draft().trimmingCharacters(in: .whitespacesAndNewlines)
-            if !v.isEmpty { all[f] = v; fieldValues = all }
-            setDraft("")
+            // The person's own message that waited in the box before the form came in stays there.
+            if let v = fieldText() { all[f] = v; fieldValues = all; setDraft("") }
             clearTarget(key)
         } else {
             note = takeNote()
@@ -397,7 +406,9 @@ struct DockAskCard: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.line, lineWidth: 0.5))
-            if multi && !picked.isEmpty {
+            // A multi card's Send is there from the start (greyed out until a tick): the first tick never adds a row and
+            // moves the options, so a quick second tap lands on the option it was meant for, not on "Send 1".
+            if multi {
                 Button {
                     let p = picked
                     picked = []
@@ -405,9 +416,10 @@ struct DockAskCard: View {
                     let replies = p.compactMap { opts[safe: $0] }.filter { !$0.isRemind }.map { $0.reply ?? $0.label }
                     choose(Picks.combine(replies)) { pickMany(p, takeNote()) }
                 } label: {
-                    CardFootLabel(note ? tr("Send {n} + note", ["n": picked.count]) : tr("Send {n}", ["n": picked.count]), icon: "paperplane.fill")
+                    CardFootLabel(picked.isEmpty ? tr("Send") : note ? tr("Send {n} + note", ["n": picked.count]) : tr("Send {n}", ["n": picked.count]), icon: "paperplane.fill")
                 }
-                .cardFoot(primary: true)
+                .cardFoot(primary: !picked.isEmpty)
+                .disabled(picked.isEmpty)
             }
         }
     }
@@ -608,7 +620,8 @@ struct DockDoneCard: View {
 
     private var startLabel: String {
         let n = picked.count
-        return n > 1 ? tr("Start {n} steps", ["n": n]) : n == 1 ? tr("Start 1 step") : tr("Start step 1")
+        // Nothing ticked: the button names the step it starts (web Dock.tsx DockDone), not "step 1".
+        return n > 1 ? tr("Start {n} steps", ["n": n]) : n == 1 ? tr("Start 1 step") : tr("Start: {step}", ["step": steps.first?.value.label ?? ""])
     }
 
     var body: some View {
@@ -679,20 +692,26 @@ struct DockDoneCard: View {
     @ViewBuilder private func stepRow(_ idx: Int, _ item: Indexed<NextStep>) -> some View {
         let i = item.id
         let s = item.value
+        // The first of two or more steps is the recommended one (the foot's Start); the web's dock-rec tag.
+        let rec = idx == 0 && steps.count > 1 && !s.label.localizedCaseInsensitiveContains("recommend")
+        let tags = [rec ? tr("Recommended") : nil, s.kind == "new" ? tr("New chat") : nil].compactMap { $0 }
         HStack(spacing: 4) {
             DockOption(label: s.label, description: s.description, primary: false,
-                       tag: s.kind == "new" ? tr("New chat") : nil, tagIcon: s.kind == "new" ? "plus" : nil) {
+                       tag: tags.isEmpty ? nil : tags.joined(separator: " · "), tagIcon: s.kind == "new" ? "plus" : nil) {
                 clearTarget(key)
                 next(i)
             }
             .contextMenu { if let explain { Button(tr("Explain"), systemImage: "questionmark.bubble") { explain(i, nil) } } }
-            Button { withAnimation(.snappy) { Picks.toggle(i, in: &picked) } } label: {
-                Checkbox(on: picked.contains(i), style: .title3)
-                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            // Alternatives (report_done `one_of`): no tick box, a tap starts exactly one (web Dock.tsx DockDone).
+            if event.oneOf != true {
+                Button { withAnimation(.snappy) { Picks.toggle(i, in: &picked) } } label: {
+                    Checkbox(on: picked.contains(i), style: .title3)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(PressableStyle())
+                .accessibilityLabel(picked.contains(i) ? tr("Picked") : tr("Pick"))
+                .accessibilityIdentifier("done-pick-\(idx)")
             }
-            .buttonStyle(PressableStyle())
-            .accessibilityLabel(picked.contains(i) ? tr("Picked") : tr("Pick"))
-            .accessibilityIdentifier("done-pick-\(idx)")
             if explain != nil {
                 ExplainButton(step: true, asked: !CardQA.questions(event.qa, option: i).isEmpty) { askOn(i, n: idx + 1, label: s.label) }
             }
@@ -784,9 +803,14 @@ enum Takeover {
     static let yes = "takeover-yes"
     static let no = "takeover-no"
 
-    /// Whether a card with this proposal shows to `me` (nil: single-user, no person).
+    /// The replies of a teammate's held message's two buttons (server teammatemsg.ts, web/takeover.ts TEAMMATE_ALLOW).
+    static let teammateAllow = "teammate-allow"
+    static let teammateDecline = "teammate-decline"
+
+    /// Whether a card with this proposal shows to `me` (nil: single-user, no person). A teammate's message held for the
+    /// owner's OK (kind "teammate") shows only to the owner (`to`).
     static func shown(_ p: ChatEvent.Proposal?, me: String?) -> Bool {
-        guard p?.kind == "takeover" else { return true }
+        guard p?.kind == "takeover" || p?.kind == "teammate" else { return true }
         guard let me, !me.isEmpty else { return false }
         return p?.to == me
     }
@@ -822,6 +846,7 @@ struct SuggestBar: View {
         case "move": return "arrow.right.square"
         case "bug": return "ladybug"
         case "takeover": return "person.crop.circle.badge.checkmark"
+        case "teammate": return "person.crop.circle"
         case "risky-login", "hard-site", "site-blocked": return "exclamationmark.triangle"
         case "security-mode": return "checkmark.shield"
         default: return "desktopcomputer"
@@ -830,6 +855,7 @@ struct SuggestBar: View {
 
     private var tagText: String {
         if kind == "takeover" { return tr("Handover from {name}", ["name": fromName ?? event.proposal?.from ?? ""]) }
+        if kind == "teammate" { return tr("Message from {name}", ["name": fromName ?? event.proposal?.from ?? ""]) }
         return warns ? tr("Dreamshift warns") : tr("Dreamshift suggests")
     }
 
@@ -844,10 +870,11 @@ struct SuggestBar: View {
     @ViewBuilder private var proposalBody: some View {
         CardTag(icon: icon, text: tagText, tone: warns ? .warn : .info)
         Text(Markdown.inline(event.question ?? "")).font(.body.weight(.semibold)).foregroundStyle(Palette.ink)
-            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
         // Server Security's three choices (server/securityguard.ts proposeGuardMode) say what each one does, in full; a
         // bug offer, a handover and a warning say what it means in their first paragraph.
-        if kind == "security-mode", let c = event.context, !c.isEmpty {
+        // A teammate's held message: all of what they sent.
+        if kind == "security-mode" || kind == "teammate", let c = event.context, !c.isEmpty {
             Markdown(text: c, card: true).font(.subheadline).foregroundStyle(Palette.inkMuted)
         } else if kind == "bug" || kind == "takeover" || warns, let c = event.context, !c.isEmpty {
             Text(c.components(separatedBy: "\n\n").first ?? c).font(.subheadline).foregroundStyle(Palette.inkMuted)
@@ -886,7 +913,7 @@ struct SuggestBar: View {
         let here = opts.firstIndex(where: { $0.reply == "together" }) ?? 1
         CardTag(icon: icon, text: tr("Suggested chat"), tone: .info)
         Text(title).font(.body.weight(.semibold)).foregroundStyle(Palette.ink)
-            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
         if whole {
             Markdown(text: brief).font(.subheadline).foregroundStyle(Palette.ink)
             if let context = event.context {
@@ -939,6 +966,9 @@ struct SuggestBar: View {
         if event.proposal?.kind == "takeover" {
             return event.options?[safe: i]?.reply == Takeover.no ? tr("Said no") : tr("Taken over")
         }
+        if event.proposal?.kind == "teammate" {
+            return event.options?[safe: i]?.reply == Takeover.teammateAllow ? tr("Allowed") : tr("Declined")
+        }
         guard i == 0 else { return tr("Sent: {label}", ["label": event.options?[safe: i]?.label ?? ""]) }
         switch event.proposal?.kind {
         case "split": return tr("Split into its own chat")
@@ -956,6 +986,7 @@ enum ArchiveWord {
         switch label {
         case "Archive": return tr("Archive##verb")
         case "Back to Bots": return tr("Back to Bots")
+        // COMPAT-UNTIL 2027-07-12: older servers' cards with Back to Workflows
         // "Back to Workflows": the label before the page was named Scheduled (older servers' cards).
         case "Back to Scheduled", "Back to Workflows": return tr("Back to Scheduled")
         default: return label
@@ -990,11 +1021,10 @@ struct FoldedCard: View {
         if animateLocally { withAnimation(.snappy) { toggle() } } else { toggle() }
     }
 
-    /// The question as one plain line (web/headline.ts `plainLine`): heading and quote marks at a line's start,
-    /// emphasis and backticks out, line breaks as spaces.
+    /// The question as one plain line, for its accessibility hint: every line `unmarkedLine`, line breaks as spaces.
     static func plainLine(_ md: String) -> String {
         md.split(separator: "\n", omittingEmptySubsequences: false)
-            .map { String($0).replacingOccurrences(of: #"^\s*(?:>\s*|#{1,6}(?:\s+|$))*"#, with: "", options: .regularExpression).noMarks.trimmingCharacters(in: .whitespaces) }
+            .map { String($0).unmarkedLine }
             .filter { !$0.isEmpty }
             .joined(separator: " ")
     }
@@ -1152,7 +1182,8 @@ struct PastAnswer: Hashable {
 
     /// A question mark outside code and links: the text asks something (web/dock.ts `asksSomething`).
     static func asksSomething(_ text: String) -> Bool {
-        text.replacingOccurrences(of: "```[\\s\\S]*?```|`[^`]*`|https?://\\S+", with: "", options: .regularExpression).contains("?")
+        TextIn.plain(text.replacingOccurrences(of: "```[\\s\\S]*?```|`[^`]*`|https?://\\S+", with: "", options: .regularExpression))
+            .contains { $0 == "?" || $0 == "\u{061F}" }
     }
 
     /// A side question while a choice card is open (web/dock.ts `sideQuestion`): the message asks something (a "?"
@@ -1276,9 +1307,7 @@ enum CardFold {
     /// The first line with text, without Markdown marks (web/dock.ts `firstLine`): `#`/`>` only where they start a
     /// heading or a quote.
     static func firstLine(_ t: String) -> String {
-        t.components(separatedBy: "\n").lazy
-            .map { $0.replacingOccurrences(of: #"^\s*(?:>\s*|#{1,6}(?:\s+|$))*"#, with: "", options: .regularExpression).noMarks.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty } ?? ""
+        t.components(separatedBy: "\n").lazy.map(\.unmarkedLine).first { !$0.isEmpty } ?? ""
     }
 }
 
@@ -1448,7 +1477,93 @@ struct FoldedOpenCard: View {
 /// gives it to nobody). The phone's events leave out rewound ones.
 enum DockRules {
     static func movesOn(_ e: ChatEvent) -> Bool {
-        e.kind == "user" && (e.handover == true || (e.by != "system" && e.by != "orchestrator")) && e.explain != true && e.asks != true && e.mode != "wait" && e.voice?.state != "empty"
+        e.kind == "user" && (e.by == "person" || e.by == "coordinator" || e.handover == true) && e.explain != true && e.asks != true && e.mode != "wait" && e.voice?.state != "empty"
+    }
+
+    /// The open done card: the newest done card that no person message moved on after (`movesOn`), with no next step
+    /// chosen, not closed and not still deciding. The rule of `openDoneAt` in shared/items/chatitem.ts; all three apps run
+    /// web/dock.cases.json "open". The events come without hidden ones (server/mobile.ts drops them).
+    static func openDone(_ events: [ChatEvent]) -> ChatEvent? {
+        for e in events.reversed() {
+            if movesOn(e) { return nil }
+            if e.kind == "done" { return e.chosen == nil && (e.chosenMany ?? []).isEmpty && e.closed == nil && e.deciding != true ? e : nil }
+        }
+        return nil
+    }
+
+    /// A person's message below an open card closes it (web/dock.ts `closesCard`): any message, also a question the
+    /// agent only answers or a voice message still on its way; not an Explain, not Dreamshift's or an agent's messages,
+    /// not a voice message in which nothing was said.
+    static func closesCard(_ e: ChatEvent) -> Bool {
+        e.kind == "user" && e.explain != true && e.by == "person" && e.voice?.state != "empty"
+    }
+
+    /// The question card a person's message below it answers (web/dock.ts `answeredBelow`): the newest question card
+    /// (not a proposal) above their last message. It leaves the dock at once, before Dreamshift marks it answered, and
+    /// shows right above that message; an older open card (one that waits for the computer) stays open. The cases of
+    /// web/dock.cases.json "open" and web/chatrows.cases.json.
+    static func answeredBelow(_ events: [ChatEvent]) -> Set<String> {
+        guard let last = events.lastIndex(where: closesCard),
+              let card = events[..<last].last(where: { $0.kind == "ask" && $0.proposal == nil }) else { return [] }
+        return [card.id]
+    }
+
+    /// A done card that stands: not one the orchestrator still decides on (`deciding`) nor one it turned back
+    /// (`turnedBack`, "Not done yet"). Only such a card is the done report: it closes a bug-report offer before it and
+    /// ends a decision stack's watch. `doneStands` in shared/items/chatitem.ts. The events come without hidden ones.
+    static func doneStands(_ e: ChatEvent) -> Bool {
+        e.kind == "done" && e.deciding != true && e.turnedBack != true
+    }
+
+    /// The question card the priority banner's quick answer takes: the newest open one, unless the done report or an
+    /// error came after it (a question still deciding and a done card that does not stand are passed over; the events
+    /// come without rewound ones; web/dock.ts `peekEventOf`, the "peek" cases of web/dock.cases.json).
+    static func peekAsk(_ events: [ChatEvent]) -> ChatEvent? {
+        for e in events.reversed() {
+            if e.kind == "ask", e.answered != true, e.closed == nil, e.deciding != true { return e }
+            if doneStands(e) || e.kind == "error" { return nil }
+        }
+        return nil
+    }
+
+    /// Open bug-report offer cards (`proposal.kind == "bug"`) superseded by a later done report (`doneStands`) or by a
+    /// person's direct message while no plain question card consumed that message (web/dock.ts `supersededBugOffers`).
+    static func supersededBugOffers(_ events: [ChatEvent]) -> Set<String> {
+        var out: Set<String> = []
+        var waitingPlain: [ChatEvent] = []
+        var openBugs: [String] = []
+        for e in events {
+            if e.kind == "ask" {
+                let plainTakesReply =
+                    e.proposal == nil &&
+                    e.closed == nil &&
+                    e.byOrchestrator != true &&
+                    e.watch?.done == nil &&
+                    e.approval?.done == nil &&
+                    e.deciding != true &&
+                    !(e.answered == true && !(e.commands ?? []).isEmpty && (e.options ?? []).isEmpty)
+                if plainTakesReply {
+                    waitingPlain.append(e)
+                } else if e.proposal?.kind == "bug", e.answered != true, e.closed == nil, e.deciding != true {
+                    openBugs.append(e.id)
+                }
+            } else if e.kind == "activity", e.act == "remind" {
+                waitingPlain.removeAll { $0.answered == true }
+            } else if doneStands(e) {
+                out.formUnion(openBugs)
+                openBugs.removeAll()
+                waitingPlain.removeAll()
+            } else if e.kind == "user", e.by != "system", e.by != "orchestrator", e.explain != true, e.voice?.state != "empty" {
+                if !waitingPlain.isEmpty {
+                    let body = Attachments.split(e.text ?? "").body
+                    waitingPlain = waitingPlain.filter { e.asks == true && PastAnswer.sideQuestion(card: $0, text: body) }
+                } else if !openBugs.isEmpty {
+                    out.formUnion(openBugs)
+                    openBugs.removeAll()
+                }
+            }
+        }
+        return out
     }
 }
 

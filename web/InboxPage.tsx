@@ -21,6 +21,7 @@ import { Label } from "./components/ui/label.tsx";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./components/ui/collapsible.tsx";
 import { ago, Md } from "./md.tsx";
 import { dayMonth } from "./ago.ts";
+import { weekdayText } from "./dayyear.ts";
 import {
   answeredMessage,
   avatarHue,
@@ -33,6 +34,7 @@ import {
   neighbour,
   sourceName,
   STYLE_SECTIONS,
+  previewText,
   readable,
   replyAfterSave,
   threadOrder,
@@ -50,12 +52,12 @@ import {
   type InboxThread,
   type InboxView,
 } from "./inbox-rules.ts";
-import { isTyping, inOverlay } from "./typing.ts";
+import { isTyping, inOverlay, escUsed, ownEnter } from "./typing.ts";
 import { useConfirm } from "./ConfirmDialog.tsx";
 import { inboxLoaded } from "./inbox.ts";
 import { highlight, marksOf, parseSearch, searchThreads, snippetOf } from "./inboxsearch.ts";
 import { quote, recordCant, undoable } from "./undo.ts";
-import { getLang, langLocale, t as tMod, useT, useTN, whenAt } from "./i18n.ts";
+import { getLang, langLocale, t as tMod, useT, useTN, whenAt, plural } from "./i18n.ts";
 import { RemindDialog } from "./dialogs.tsx";
 import { HtmlMail, TextMail } from "./MailBody.tsx";
 import { LabelPicker, type MailLabel } from "./MailLabels.tsx";
@@ -69,14 +71,15 @@ import { CalendarPane, localZone } from "./InboxCalendar.tsx";
 import { dayOf, shiftDay } from "./inboxcalendar.ts";
 /** The Inbox page's width from which the calendar pane stands beside the list; narrower, it opens over the list. */
 const CAL_BESIDE = 900;
-import { emojify, toggleReaction, toSlackText, type Member } from "./slackview.ts";
+import { emojify, fromSlackText, mentionPool, toggleReaction, toSlackText, type Member } from "./slackview.ts";
 import type { SlackView } from "../kit/lib/slackview.mjs";
-import { fileSize, formatAddr, parseAddrs, recipientsLine, replyRecipients } from "./mailview.ts";
+import { formatAddr, parseAddrs, recipientsLine, replyRecipients } from "./mailview.ts";
 import { INBOX_ACT, INBOX_COMPOSE, queueAct, setInboxSel, takeAct, THREAD_ACTS, type InboxAct } from "./inboxcommands.ts";
 import { SnippetBox } from "./Snippets.tsx";
 import { addRecipients } from "./snippets.ts";
 import { INBOX_RESTORE, outboxPending, RemindControl, ScheduledView, sendTimed, setRestoreThreadHook, takeRestore, ThreadTiming, TimePicker, useOutbox, type Snapshot } from "./SendTiming.tsx";
-import { givenBackText, noReplyFirst, noReplyIds, type OutBody, type Remind } from "./sendlater.ts";
+import { givenBackText, noReplyFirst, noReplyIds, replyComposeOf, type OutBody, type Remind, type ReplyCompose as Compose } from "./sendlater.ts";
+import { sizeText } from "./sizetext.ts";
 
 /** A part that opens and closes (shadcn's Collapsible, instead of <details>): a quiet button with a chevron, and its
  *  panel under it. */
@@ -95,7 +98,6 @@ function Disclosure({ label, className, children }: { label: ReactNode; classNam
 
 type MailMsg = NonNullable<Awaited<ReturnType<typeof api.inboxMail>>["messages"]>[number];
 /** What the compose under the thread does: Reply (sender), Reply all, or Forward; `msg` the message it answers. */
-type Compose = { mode: "reply" | "all" | "forward"; msg?: string; to?: string; cc?: string; edited?: boolean; /** forward: attachments the person took out (their numbers) */ drop?: number[] };
 
 /** Dates and times: German in German, else the browser's own (as before). */
 const loc = (): string | string[] => (getLang() === "en" ? [] : langLocale());
@@ -163,9 +165,9 @@ const time = (ts: number, now: number) => {
   const d = new Date(ts);
   const n = new Date(now);
   if (d.toDateString() === n.toDateString()) return d.toLocaleTimeString(loc(), { hour: "2-digit", minute: "2-digit" });
-  if (now - ts < 6 * 86400e3) return d.toLocaleDateString(loc(), { weekday: "short" });
+  if (now - ts < 6 * 86400e3) return weekdayText(ts, langLocale());
   // A mail from another year names its year: last December's "20 Dec" would read as this December's.
-  return dayMonth(ts, now, loc());
+  return dayMonth(ts, now, langLocale());
 };
 
 /** Inside a thread: the day and always the clock time. */
@@ -205,8 +207,8 @@ function rowTag(t: InboxThread, view: string, tr: (k: string) => string) {
 }
 
 /** The row's gray text: what the agent is doing or needs, else its summary, else the newest message. */
-const rowLine = (t: InboxThread, last?: InboxMessage) =>
-  t.researching && !t.draft ? t.summary || tMod("Its agent reads the conversation…") : t.waits && !t.draft ? t.waits : readable(t.summary || last?.text || "").replace(/\s+/g, " ").slice(0, 200);
+const rowLine = (t: InboxThread, last: InboxMessage | undefined, emoji: Record<string, string> | null) =>
+  t.researching && !t.draft ? previewText(t.summary || "", emoji) || tMod("Its agent reads the conversation…") : t.waits && !t.draft ? t.waits : previewText(t.summary || last?.text || "", emoji);
 
 const typing = () => isTyping();
 
@@ -269,8 +271,6 @@ function addSource(what: string, fields: Parameters<typeof api.inboxAddSource>[0
 }
 /** An action that has gone out (to an agent, to a channel): Z says so instead of taking back the step before it. */
 const cant = (what: string, why: string) => void recordCant(what, why);
-
-export const threadRef = (t: Pick<InboxThread, "id" | "subject" | "people">) => `[Inbox thread ${t.id}: ${t.subject || t.people.join(", ") || "conversation"}] `;
 
 // ---------------- The list ----------------
 
@@ -572,7 +572,7 @@ export function InboxList(props: {
   );
   const onSearchKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
     const take = () => (e.preventDefault(), e.stopPropagation());
-    if (e.key === "Escape" && !query) return take(), closeSearch();
+    if (e.key === "Escape" && !query) return escUsed(e), closeSearch();
     if (e.key === "ArrowDown") return take(), stepSearch(1);
     if (e.key === "ArrowUp") return take(), stepSearch(-1);
     // Enter: the mailbox's own search now, and the keys go to the results (J/K, ↵ opens, E, H).
@@ -648,7 +648,7 @@ export function InboxList(props: {
 
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
-      if (inOverlay(e)) return; // an open dropdown or menu has its own keys
+      if (inOverlay(e) || ownEnter(e)) return; // an open dropdown or menu, a focused link or button: their own keys
       if (typing() || e.metaKey || e.ctrlKey || e.altKey || document.querySelector(".scrim")) return;
       const take = () => {
         e.preventDefault();
@@ -661,14 +661,14 @@ export function InboxList(props: {
         if (k === "ArrowLeft") return take(), calStep(-1);
         if (k === "ArrowRight" && !document.querySelector(".toast-btn.go")) return take(), calStep(1);
         if (k === "t") return take(), calStep(0);
-        if (k === "Escape" && narrow) return take(), setCalOver(false);
+        if (k === "Escape" && narrow) return escUsed(e), setCalOver(false);
       }
       if (k === "/" && view !== "channels") return take(), openSearch();
       if (k === "c" && sources.some((x) => x.channel === "email" && x.connector)) return take(), act("compose");
       if (k === "O" && selected?.url) return take(), act("open");
       if (k === "u" && selected) return take(), act(selected.unread ? "read" : "unread");
       if (searching) {
-        if (k === "Escape") return take(), (query ? (setQuery(""), setScur(null), searchBox.current?.focus()) : closeSearch());
+        if (k === "Escape") return escUsed(e), (query ? (setQuery(""), setScur(null), searchBox.current?.focus()) : closeSearch());
         if (k === "j" || k === "ArrowDown") return take(), stepSearch(1);
         if (k === "k" || k === "ArrowUp") return take(), stepSearch(-1);
         if (k === "Enter") return take(), openKey(scurKey);
@@ -679,7 +679,7 @@ export function InboxList(props: {
         if (k === "a") return take(), askRow(t);
         return;
       }
-      if (k === "Escape" && view !== "inbox") return take(), setView("inbox");
+      if (k === "Escape" && view !== "inbox") return escUsed(e), setView("inbox");
       if (view === "channels" || view === "scheduled") return;
       const i = cur ? live.indexOf(cur) : -1;
       if (k === "j" || k === "ArrowDown") return take(), setCursor(live[Math.min(live.length - 1, i + 1)]?.id ?? null);
@@ -699,6 +699,7 @@ export function InboxList(props: {
   /** One conversation's row: the list's and the search's (`marks`: the searched words, `line`: the found text). */
   const threadRow = (t: InboxThread, o: { rowView: string; sel: boolean; hover: () => void; marks?: string[]; line?: string | null; head?: string | null; leaving?: boolean }) => {
     const s = byId.get(t.source);
+    const emoji = s?.channel === "slack" ? slackEmoji : null;
     const last = t.messages.at(-1);
     const mark = t.task ? props.markOf?.(t.task) : null;
     const m = o.marks ?? [];
@@ -716,10 +717,10 @@ export function InboxList(props: {
             {mark && <StatusMark className="row-mark" state={mark} label={tr(ROW_MARK_TEXT[mark])} title={tr(ROW_MARK_TEXT[mark])} />}
             {later ? <Tag>{tr("Later")}</Tag> : noReply.has(t.id) && o.rowView !== "done" ? <Tag tone="warn">{tr("No reply yet")}</Tag> : rowTag(t, o.rowView, tr)}
             <span className="ib-subj">
-              <Hi text={(s?.channel === "slack" && t.subject ? emojify(t.subject, slackEmoji) : t.subject) || (last && readable(last.text).replace(/\s+/g, " ").slice(0, 120)) || tr("Conversation")} marks={m} />
+              <Hi text={emojify(t.subject ?? "", emoji) || (last && previewText(last.text, emoji, 120)) || tr("Conversation")} marks={m} />
             </span>
             <span className="ib-pv">
-              — <Hi text={o.line ?? rowLine(t, last)} marks={m} />
+              — <Hi text={o.line ? emojify(o.line, emoji) : rowLine(t, last, emoji)} marks={m} />
             </span>
           </span>
           {/* The date, or on hover and the selected row the quiet actions: done, remind, its agent. */}
@@ -1496,24 +1497,27 @@ export function InboxThreadPane(props: {
       live = false;
     };
   }, [id, brief?.updatedAt]);
+  // Slack: a send the service gives back is in Slack's form (toSlackText); the box shows it as typed.
+  const asTyped = (text: string) => (isSlack ? fromSlackText(text, mentionPool(slack, slackMembers.current)) : text);
   useEffect(() => {
-    setReply((current) => current.dirty ? current : { text: full?.draft?.text ?? "", dirty: false });
-  }, [full?.id, full?.draft?.text, full?.draft?.at]);
+    setReply((current) => current.dirty ? current : { text: asTyped(full?.draft?.text ?? ""), dirty: false });
+  }, [full?.id, full?.draft?.text, full?.draft?.at, isSlack, slack]);
   // After the effect above, so the text given back is the last word in this render.
   useEffect(() => {
-    if (!back || back.id !== id || (full?.id !== id && !error)) return;
+    if (!back || back.id !== id || (full?.id !== id && !error) || (isSlack && slackWait)) return;
     setBack(null);
     const snap = (back.snap ?? {}) as { compose?: Compose; text?: string; fwdText?: string; remind?: Remind | null; broadcast?: boolean };
     const b = back.body;
-    const c: Compose = snap.compose ?? { mode: b.mode ?? "all", msg: b.msg, ...(b.to || b.cc ? { to: b.to, cc: b.cc, edited: true } : {}) };
+    const c = snap.compose ?? replyComposeOf(b);
     setCompose(c);
-    // What the box holds now (text typed since, or a newer draft) stays under the text given back (givenBackText).
+    // What the box holds now (text typed since, or a newer draft) stays under the text given back (givenBackText). A
+    // draft the service keeps is in Slack's form like the send itself, so it is compared as the box would show it.
     if (c.mode === "forward") setFwdText(givenBackText(snap.fwdText ?? b.text ?? "", fwdText));
-    else editReply(givenBackText(snap.text ?? b.text ?? "", dirty ? draft : (full?.draft?.text ?? "")));
+    else editReply(givenBackText(snap.text ?? asTyped(b.text ?? ""), dirty ? draft : asTyped(full?.draft?.text ?? "")));
     setRemind(snap.remind ?? null);
     setBroadcast(!!snap.broadcast);
     window.setTimeout(() => box.current?.focus(), 0);
-  }, [back, id, full, error, dirty, draft, fwdText]);
+  }, [back, id, full, error, dirty, draft, fwdText, isSlack, slackWait]);
   // Opening marks it read.
   useEffect(() => {
     if (brief?.unread) void api.inboxEditThread(id, { unread: false }).catch(() => {});
@@ -1554,7 +1558,8 @@ export function InboxThreadPane(props: {
       const to = (compose.to ?? "").trim();
       if (!to.includes("@")) return flash(tr("Name who to forward it to.")), toBox.current?.focus();
       // The forwarded message's attachments the person kept.
-      const files = (of && mail?.get(of.id)?.files ? mail.get(of.id)!.files : []).map((_, i) => i).filter((i) => !compose.drop?.includes(i));
+      const attachments = (of && mail?.get(of.id)?.files) || [];
+      const files = compose.files ?? attachments.map((_, i) => i);
       const body = { text: fwdText, mode: "forward" as const, msg: of?.id, to, cc: compose.cc, files };
       const rem = remind;
       setFwdText("");
@@ -1572,8 +1577,7 @@ export function InboxThreadPane(props: {
     if (isMail && compose.edited && !compose.to?.trim()) return flash(tr("Name who it goes to.")), toBox.current?.focus();
     const how = isMail ? mailReplyFields(compose, of) : isSlack ? { msg: of?.id, ...(broadcast ? { broadcast: true } : {}) } : {};
     // Slack: "@Name" of a known person goes out as a real mention, &, < and > escaped as Slack wants.
-    const people = [...Object.entries(slack?.people ?? {}).map(([id, p]) => ({ id, name: p.name, full: p.full })), ...slackMembers.current];
-    const body = { text: isSlack ? toSlackText(text, people) : text, ...how };
+    const body = { text: isSlack ? toSlackText(text, mentionPool(slack, slackMembers.current)) : text, ...how };
     const rem = remind;
     setReply({ text: "", dirty: false });
     setCompose({ mode: "all" });
@@ -1758,24 +1762,24 @@ export function InboxThreadPane(props: {
       // In the draft: ⌘↵ sends, Esc leaves the box (and saves).
       if (document.activeElement === toBox.current || (document.activeElement as HTMLElement | null)?.classList.contains("ib-cc-in")) {
         if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) return take(), sendIt();
-        if (e.key === "Escape") return take(), (document.activeElement as HTMLElement).blur();
+        if (e.key === "Escape") return escUsed(e), (document.activeElement as HTMLElement).blur();
         return;
       }
       if (document.activeElement === box.current) {
         if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) return take(), sendIt();
         // Esc with the people to mention open (SlackCompose) closes only that list.
         if (e.key === "Escape" && document.querySelector(".sl-mentions")) return;
-        if (e.key === "Escape") return take(), saveDraft(), box.current?.blur();
+        if (e.key === "Escape") return escUsed(e), saveDraft(), box.current?.blur();
         return;
       }
       // ⌘↵ sends from anywhere in the thread; a plain ↵ never sends (one ↵ opens the thread, a second must not send it).
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !typing() && t?.draft && t.draft.state !== "sending") return take(), sendIt();
       if (e.key === "R" && e.shiftKey && !typing() && !e.metaKey && !e.ctrlKey) return take(), startCompose("all");
       if (e.key === "H" && e.shiftKey && !typing() && !e.metaKey && !e.ctrlKey && !e.altKey) return take(), setRemindOpen((x) => !x);
-      if (typing() || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (typing() || ownEnter(e) || e.metaKey || e.ctrlKey || e.altKey) return;
       const k = e.key;
       if (props.inList && (k === "Escape" || k === "j" || k === "k" || k === "e")) return;
-      if (k === "Escape") return take(), props.onBack();
+      if (k === "Escape") return escUsed(e), props.onBack();
       if (k === "c" && !props.inList && data.sources.some((x) => x.channel === "email" && x.connector)) return take(), runAct("compose");
       if (k === "O" && t?.url) return take(), runAct("open");
       const i = list.findIndex((x) => x.id === id);
@@ -1890,7 +1894,7 @@ export function InboxThreadPane(props: {
                 {mm.files.map((f, i) => (
                   <span key={`${f.name}-${i}`} className="ib-file" title={f.mime}>
                     <I.clip /> {f.name}
-                    {f.size ? <span className="muted"> · {fileSize(f.size)}</span> : null}
+                    {f.size ? <span className="muted"> · {sizeText(f.size)}</span> : null}
                   </span>
                 ))}
               </div>
@@ -1961,7 +1965,10 @@ export function InboxThreadPane(props: {
   const worked = answered && compose.mode !== "forward" ? replyRecipients(mailMsg(answered)?.from || answered.from, mailMsg(answered)?.to ?? answered.to, mailMsg(answered)?.cc, me, compose.mode === "all", mailMsg(answered)?.replyTo) : { to: "", cc: "" };
   const cTo = compose.edited || compose.mode === "forward" ? (compose.to ?? "") : worked.to;
   const cCc = compose.edited || compose.mode === "forward" ? (compose.cc ?? "") : worked.cc;
-  const editRcpt = (f: { to?: string; cc?: string }) => setCompose((c) => ({ ...c, to: cTo, cc: cCc, ...f, edited: true }));
+  // The synced copy of To and Cc is shortened: the recipients can be changed once the answered message's Gmail read is
+  // here, so an edit never sends the shortened list (unchanged, the send takes them from the message itself).
+  const rcptReady = compose.mode === "forward" || !answered || !!mailMsg(answered);
+  const editRcpt = (f: { to?: string; cc?: string }) => rcptReady && setCompose((c) => ({ ...c, to: cTo, cc: cCc, ...f, edited: true }));
   const fwd = compose.mode === "forward";
   const fwdFiles = (fwd && answered && mail?.get(answered.id)?.files) || [];
   return (
@@ -2097,7 +2104,7 @@ export function InboxThreadPane(props: {
               </button>
             ) : (
               <button key={`more-${f.ids[0]}`} type="button" className="ib-item ib-more" onClick={() => setUnfold(true)}>
-                <span>{dm ? (f.ids.length > 1 ? tr("↑ Show {n} earlier messages", { n: f.ids.length }) : tr("↑ Show {n} earlier message", { n: f.ids.length })) : tr("{n} more messages", { n: f.ids.length })}</span>
+                <span>{dm ? plural("↑ Show {n} earlier message", "↑ Show {n} earlier messages", f.ids.length) : tr("{n} more messages", { n: f.ids.length })}</span>
               </button>
             ),
           )}
@@ -2137,12 +2144,12 @@ export function InboxThreadPane(props: {
               </div>
               <div className="ib-rcpt-row">
                 <Label htmlFor={`${t.id}-to`}>{tr("To")}</Label>
-                <Input bare id={`${t.id}-to`} ref={toBox} value={cTo} onChange={(e) => editRcpt({ to: e.target.value })} placeholder={fwd ? tr("Name or address") : ""} spellCheck={false} />
+                <Input bare id={`${t.id}-to`} ref={toBox} value={cTo} readOnly={!rcptReady} onChange={(e) => editRcpt({ to: e.target.value })} placeholder={fwd ? tr("Name or address") : ""} spellCheck={false} />
               </div>
               {(cCc || compose.edited) && (
                 <div className="ib-rcpt-row">
                   <Label htmlFor={`${t.id}-cc`}>{tr("Cc")}</Label>
-                  <Input bare id={`${t.id}-cc`} className="ib-cc-in" value={cCc} onChange={(e) => editRcpt({ cc: e.target.value })} spellCheck={false} />
+                  <Input bare id={`${t.id}-cc`} className="ib-cc-in" value={cCc} readOnly={!rcptReady} onChange={(e) => editRcpt({ cc: e.target.value })} spellCheck={false} />
                 </div>
               )}
             </div>
@@ -2172,12 +2179,16 @@ export function InboxThreadPane(props: {
               {fwdFiles.length > 0 && (
                 <div className="ib-files ib-fwd-files">
                   {fwdFiles.map((f, i) => {
-                    const out = !!compose.drop?.includes(i);
-                    const flip = () => setCompose((c) => ({ ...c, drop: out ? (c.drop ?? []).filter((x) => x !== i) : [...(c.drop ?? []), i] }));
+                    const out = compose.files !== undefined && !compose.files.includes(i);
+                    const flip = () => setCompose((c) => {
+                      const kept = c.files ?? fwdFiles.map((_, index) => index);
+                      const files = kept.includes(i) ? kept.filter((x) => x !== i) : [...kept, i];
+                      return { ...c, files };
+                    });
                     return (
                       <span key={`${f.name}-${i}`} className={`ib-file ${out ? "out" : ""}`} title={f.mime}>
                         <I.clip /> {f.name}
-                        {f.size ? <span className="muted"> · {fileSize(f.size)}</span> : null}
+                        {f.size ? <span className="muted"> · {sizeText(f.size)}</span> : null}
                         <IconButton size="sm" className="ib-file-x" onClick={flip} label={out ? tr("Attach {name} again", { name: f.name }) : tr("Leave out {name}", { name: f.name })} tip={out ? tr("Attach again") : tr("Leave out")}>
                           {out ? <I.plus /> : <I.close />}
                         </IconButton>
@@ -2370,7 +2381,7 @@ export function InboxNoSession({ id, data, flash }: { id: string; data: InboxSta
         rows={Math.min(10, Math.max(1, draft.split("\n").length))}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+          if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             send();
           }

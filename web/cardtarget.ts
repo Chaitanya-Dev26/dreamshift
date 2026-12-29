@@ -15,6 +15,9 @@ export type CardTarget = {
   card: string;
   /** A form's field the text goes to (CardFields in Dock.tsx). */
   field?: number;
+  /** What the reply box held when the form first pointed it at a field: the person's own message, never a field's
+   *  value (`fieldText`). Set here, not by the card. */
+  had?: string;
   /** Sends the typed text; false keeps the text in the box (the card shows why); "message": the card takes nothing, the
    *  text goes out as a plain message (a done card's question or instructions with no step ticked). */
   send: (text: string) => Promise<boolean | "message">;
@@ -31,7 +34,9 @@ function emit(task: string) {
 
 /** Points the reply box of `t.task` at a card and focuses it (`focus: false`: only points it, a card that just came in
  *  must not take the box). */
-export function setCardTarget(t: CardTarget, opts?: { focus?: boolean }) {
+export function setCardTarget(target: CardTarget, opts?: { focus?: boolean }) {
+  // A copy: the card's own object stays as it gave it.
+  const t = { ...target, had: carriedHad(targets.get(target.task), target, drafts.get(target.task)?.get()) };
   targets.set(t.task, t);
   emit(t.task);
   if (opts?.focus !== false) drafts.get(t.task)?.focus();
@@ -65,6 +70,9 @@ export function useCardTarget(task: string): CardTarget | null {
 /** The chat's reply box registers here, so a card can take the typed text with a pick (and empty the box). */
 export function registerDraft(task: string, box: DraftBox) {
   drafts.set(task, box);
+  // A chat opened with a form already there: its text (a saved draft) was there before the form.
+  const t = targets.get(task);
+  if (t?.field !== undefined && t.had === undefined) t.had = box.get().trim();
   return () => {
     if (drafts.get(task) === box) drafts.delete(task);
   };
@@ -79,6 +87,49 @@ export function takeTargetDraft(task: string): string {
   return text;
 }
 
+// The pure rules of a form's field and the reply box: the same on the iPhone (`CardTarget.carried`, `fieldText`,
+// `holdsMessage`) and Android (`CardTargetRule`); all three run the cases of web/cardtarget.cases.json.
+type FieldTarget = Pick<CardTarget, "card" | "field" | "had">;
+
+/** What a target remembers as the box's text when a form points it at a field (`had`): what the box holds now (`box`,
+ *  undefined without a reply box), but the form's next field keeps what is known (the message was there before the
+ *  form, not before this field). A target without a field remembers nothing; one that knows it keeps it. */
+export function carriedHad(prev: FieldTarget | null | undefined, t: FieldTarget, box: string | undefined): string | undefined {
+  if (t.field === undefined || t.had !== undefined) return t.had;
+  return prev?.card === t.card && prev.field !== undefined ? prev.had : box?.trim();
+}
+
+/** The reply box's text as the value of the form field `t` points at (docs/cards.md "Form"): what the person typed
+ *  for it, never the message that already waited in the box when the form came in (`had`). Null: nothing for the
+ *  field. */
+export function fieldText(t: Pick<CardTarget, "field" | "had"> | null | undefined, box: string): string | null {
+  const text = box.trim();
+  return t?.field !== undefined && text && text !== t.had ? text : null;
+}
+
+/** The box holds the person's own message while a form points it at a field: it is no field's value (Send sends it as
+ *  a message, a field's value is not put over it). */
+export function holdsMessageIn(t: Pick<CardTarget, "field" | "had"> | null | undefined, box: string): boolean {
+  return t?.field !== undefined && !!box.trim() && fieldText(t, box) === null;
+}
+
+/** holdsMessageIn for the chat `task`'s target and reply box. */
+export function holdsMessage(task: string): boolean {
+  return holdsMessageIn(targets.get(task), drafts.get(task)?.get() ?? "");
+}
+
+/** The value typed in the reply box for the form `card` points at, and which field: it leaves the box. The person's own
+ *  message stays there. */
+export function takeFieldDraft(task: string, card: string): { field: number; text: string } | null {
+  const t = targets.get(task);
+  const box = drafts.get(task);
+  if (t?.card !== card || t.field === undefined || !box) return null;
+  const text = fieldText(t, box.get());
+  if (text === null) return null;
+  box.clear();
+  return { field: t.field, text };
+}
+
 /** A pick that failed gives its note back to the reply box, so nothing typed is lost. */
 export function restoreTargetDraft(task: string, text: string) {
   if (text) drafts.get(task)?.put(text);
@@ -86,6 +137,8 @@ export function restoreTargetDraft(task: string, text: string) {
 
 /** Puts `text` into the reply box in place of what it holds (a card's form field moves its value there to edit it). */
 export function setTargetDraft(task: string, text: string) {
+  // The person's own message is never written over: the field's value stays in its row.
+  if (holdsMessage(task)) return;
   const box = drafts.get(task);
   if (box?.set) box.set(text);
   else if (box) {

@@ -15,12 +15,13 @@ import {
 import { Button } from './ui.tsx';
 import { accountLabel, accountOf, providerOf } from './provideraccount.ts';
 import { getLang, translate, useT } from './i18n.ts';
+import { onUndone } from './undo.ts';
 
 export type Pick = ModelPick;
 export { AUTO_PICK, isAutoPick };
 
 
-/** "Opus 5.5", "qwen3-coder · OpenRouter": what a task runs on, short. */
+/** "Opus 5.6", "qwen3-coder · OpenRouter": what a task runs on, short. */
 export function modelName(models: Model[], providers: ProviderStatus[], p: Pick) {
   return formatModelName(models, providers, p);
 }
@@ -136,6 +137,9 @@ export function refreshModels() {
   return loading;
 }
 
+// Z of a provider added (undoapi.ts addProvider): the service has no provider event, so the pickers' cache reloads here.
+onUndone('providers', () => void refreshModels());
+
 /** Can the task's provider do this (its engine's caps, server/engines.ts)? Before the list loads, or from an older
  *  server: Claude can, others cannot. Not a hook: reads the cache the hook keeps fresh. */
 export function providerCan(id: string | undefined, cap: Exclude<keyof EngineCaps, 'label'>): boolean {
@@ -169,7 +173,7 @@ export function useModels() {
     label: (p: Pick) => formatModelName(cache.models, cache.providers, p, saved),
     taskLabel: (t: { provider?: string; model: string; route?: { pick: string } | null }) => {
       const name = formatModelName(cache.models, cache.providers, { provider: t.provider || 'claude', model: t.model }, saved);
-      // Automatic: the model it runs on now, always ("Sonnet 5.5 · Auto"); "Automatic · picking…" for the 2 s before.
+      // Automatic: the model it runs on now, always ("Sonnet 5.6 · Auto"); "Automatic · picking…" for the 2 s before.
       if (!t.route) return name;
       return t.route.pick === 'pending' ? translate(getLang(), 'Automatic · picking…') : `${name} · Auto`;
     },

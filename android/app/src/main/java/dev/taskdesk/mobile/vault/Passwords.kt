@@ -53,12 +53,17 @@ data class PwVault(
     val passkeys: Int = 0,
     val notes: Int = 0,
     val archived: Int = 0,
+    /** Keys and connector sign-ins in it (kind `secret`): only their number reaches the phone. */
+    val secrets: Int = 0,
     val onPhone: Boolean = false,
     val from: PwFrom? = null,
     val createdAt: Double = 0.0,
     val publicKey: String = "",
     val keep: Sealed? = null,
-)
+) {
+    /** Holds only keys for programs: the list shows their number in place of the logins. */
+    val onlyKeys get() = secrets > 0 && logins == 0 && cards == 0 && passkeys == 0 && notes == 0
+}
 
 @Serializable data class PwList(val available: Boolean = false, val person: String = "", val phone: String? = null, val vaults: List<PwVault> = emptyList())
 
@@ -91,6 +96,7 @@ data class PwItem(
     val publicKey: String = "",
     val keep: Sealed? = null,
     val from: PwFrom? = null,
+    val secrets: Int = 0,
     val items: List<PwItem> = emptyList(),
 )
 @Serializable data class PwPage(val person: String = "", val vaults: List<PwPageVault> = emptyList())
@@ -370,7 +376,7 @@ object Passwords {
             PwVault(
                 slug = v.slug, name = v.name, level = v.level,
                 logins = live.count { it.kind == "login" }, cards = live.count { it.kind == "card" }, passkeys = live.count { it.kind == "passkey" }, notes = live.count { it.kind == "note" },
-                archived = v.items.size - live.size, from = v.from, publicKey = v.publicKey,
+                archived = v.items.size - live.size, secrets = v.secrets, from = v.from, publicKey = v.publicKey,
                 keep = v.keep?.takeIf { mine != null && it.kid == mine },
             )
         }
@@ -627,7 +633,10 @@ object PwEdit {
             put("vault", vault); put("id", id); put("title", title.trim()); put("fields", fields)
             val u = url.trim()
             // A passkey keeps its site (the relying party): only its title, notes and folder change here.
-            if ((item?.kind ?: kind) != "passkey" && (item?.urls?.firstOrNull() ?: "") != u) put("urls", if (u.isEmpty()) emptyList<String>() else listOf(u))
+            if ((item?.kind ?: kind) != "passkey" && (item?.urls?.firstOrNull() ?: "") != u) {
+                val rest = item?.urls?.drop(1)?.filter { it != u }.orEmpty()
+                put("urls", if (u.isEmpty()) rest else listOf(u) + rest)
+            }
             if (item == null) put("kind", kind)
             folder?.trim()?.let { f -> if (f != (item?.folder ?: "")) put("folder", f) }
             // The list shows a card by its last four digits and expiry without opening it (pwstore.ts putSealedItem).
@@ -641,19 +650,31 @@ object PwEdit {
     /**
      * A card from the editor's fields, as the server keeps one (pwstore.ts cleanCard): the number's digits (12 to 19),
      * month MM, year YYYY, the code's digits (up to 4). Null when no number was typed; throws on a number of the
-     * wrong length.
+     * wrong length or an expiry it cannot read.
      */
     fun cardOf(number: String, name: String, exp: String, cvc: String, zip: String): PwCard? {
         val n = number.filter { it.isDigit() }
         if (n.isEmpty()) return null
         require(n.length in 12..19) { tr("A card number has 12 to 19 digits.") }
-        val parts = exp.split('/', '-', ' ').map { p -> p.filter { it.isDigit() } }.filter { it.isNotEmpty() }
-        val m = parts.getOrNull(0)?.padStart(2, '0')?.takeIf { it.length == 2 && it.toInt() in 1..12 }
-        val y = parts.getOrNull(1)?.let { if (it.length == 2) "20$it" else it }?.takeIf { it.length == 4 }
+        // An expiry it cannot read ("1229", "13/29") is asked for again instead of being dropped (the web's cardProblem).
+        val (m, y) = requireNotNull(expiryOf(exp)) { tr("Type the expiry as MM/YY too: the card is saved as a whole.") }
         return PwCard(
             name = name.trim().take(100).ifEmpty { null }, number = n, expMonth = m, expYear = y,
             cvc = cvc.filter { it.isDigit() }.take(4).ifEmpty { null }, zip = zip.trim().take(20).ifEmpty { null },
         )
+    }
+
+    private val EXPIRY = Regex("""(0?[1-9]|1[0-2])\s*[-/\s]\s*([0-9]{2}|[0-9]{4})""")
+
+    /**
+     * A typed expiry as the card keeps it: (MM, YYYY), (null, null) when none was typed, null for one it cannot read
+     * ("1229", "13/29"). The same rule as web/pwcard.ts cardExp and the iPhone's PwCardValue.expiry (web/cardexp.cases.json).
+     */
+    fun expiryOf(exp: String): Pair<String?, String?>? {
+        val t = exp.trim()
+        if (t.isEmpty()) return null to null
+        val g = EXPIRY.matchEntire(t)?.groupValues ?: return null
+        return g[1].padStart(2, '0') to (if (g[2].length == 2) "20${g[2]}" else g[2])
     }
 
     /** The card field's JSON in the server's own key order, without empty keys. */

@@ -4,9 +4,9 @@ import { cronText, nextRunText } from "./cron.ts";
 import { setLang, type Lang } from "./i18n.ts";
 
 setLang("en");
-// The date follows the system's locale, as in the app (en-GB: "1 Jan", en-US: "Jan 1"), like ago.test.ts.
+// The date is the app language's (langLocale: en-GB in English, "1 Jan"), as on the phones.
 const monthDay = (m: number, d: number) =>
-  new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(2024, m - 1, d)));
+  new Intl.DateTimeFormat("en-GB", { month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(2024, m - 1, d)));
 // The weekday too: the app's English falls back to the system's locale (uiLocale), so the test must not hardcode "Monday".
 const weekDay = (d: number, style: "long" | "short" = "long") =>
   new Intl.DateTimeFormat(undefined, { weekday: style, timeZone: "UTC" }).format(new Date(Date.UTC(2024, 0, 7 + d)));
@@ -49,13 +49,22 @@ test("cronText: plain words, a time only for a fixed day time", () => {
   }
 });
 
+test("cronText: hours read in time order, each once, as the minutes and weekdays do", () => {
+  assert.equal(cronText("0 13,8 * * *"), "Every day at 8:00 and 13:00");
+  assert.equal(cronText("0 8,8 * * *"), "Every day at 8:00");
+  assert.equal(cronText("30 18,9,12 * * 1-5"), "Every weekday at 9:30, 12:30 and 18:30");
+  assert.equal(cronText("0 8-10,9 * * *"), "Every day at 8:00, 9:00 and 10:00");
+  assert.equal(cronText("0 17,9 1 * *"), "Monthly on the 1st at 9:00 and 17:00");
+  assert.equal(cronText("0 9 1,1 * *"), "Monthly on the 1st at 9:00");
+});
+
 test("cronText: a step of 1 is every value, never \"Every 1 hours\"", () => {
   assert.equal(cronText("0 */1 * * *"), "Every hour");
   assert.equal(cronText("0 9 1 */1 *"), "Monthly on the 1st at 9:00");
 });
 
 test("cronText: what it cannot say plainly stays the cron line", () => {
-  for (const cron of ["0 9 31 4 *", "0 9 30 2 *", "0 9 1 13 *", "0 9 1,15 * *", "0 9 * * mon", "0 9 1 1-3 *", "*/7 */2 * * *x", "5 9", "garbage"]) assert.equal(cronText(cron), cron, cron);
+  for (const cron of ["0 9 31 4 *", "0 9 30 2 *", "0 9 1 13 *", "0 9 1,15 * *", "0 9 * * mon", "0 9 1 1-3 *", "0 9 * * ,1", "0 9 * * 1,", "0 9 * * 1-2-3", "0, * * * *", "0- * * * *", "*/7 */2 * * *x", "5 9", "garbage"]) assert.equal(cronText(cron), cron, cron);
 });
 
 // #4914: "Monthly" and "Every N months" only for a day every month it names has (February with 29 days, as the yearly

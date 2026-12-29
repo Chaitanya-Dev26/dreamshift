@@ -2,6 +2,11 @@ package dev.taskdesk.mobile
 
 import dev.taskdesk.mobile.api.UsageSummary
 import dev.taskdesk.mobile.api.json
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -45,6 +50,15 @@ class UsageRulesTest {
         assertTrue(old.providers.isEmpty())
         assertTrue(UsageRules.tasks(old, false).isEmpty())
         assertTrue(UsageRules.people(old).isEmpty())
+    }
+
+    /** Today is the server's (the viewer's zone): 02:00 on the 21st in India is the 21st, not the UTC 20th. */
+    @Test fun todayIsTheServersDay() {
+        val at = java.time.Instant.parse("2026-12-20T20:30:00Z")
+        val now = json.decodeFromString(UsageSummary.serializer(), """{"days":7,"today":"2026-12-21","total":{"cost":0,"paid":0,"calls":0}}""")
+        assertEquals("2026-12-21", UsageRules.today(now, at))
+        assertEquals("an older server without today: the UTC day", "2026-12-20", UsageRules.today(s, at))
+        assertEquals("2026-12", UsageRules.monthOf(java.time.Instant.parse("2026-11-30T20:30:00Z"), java.time.ZoneId.of("Asia/Kolkata")))
     }
 
     @Test fun providerBadgeAndCost() {
@@ -120,13 +134,7 @@ class UsageRulesTest {
         assertEquals(42.0, sent.perPerson[0].tokens, 0.0)
     }
 
-    @Test fun stripNumbersLikeTheWeb() {
-        assertEquals("950", UsageRules.tokens(950.0))
-        assertEquals("1.2K", UsageRules.tokens(1_234.0))
-        assertEquals("12K", UsageRules.tokens(12_345.0))
-        assertEquals("3.4M", UsageRules.tokens(3_400_000.0))
-        assertEquals("1M", UsageRules.tokens(999_960.0))
-        assertEquals("2M", UsageRules.tokens(2_000_000.0))
+    @Test fun stripScale() {
         // One scale for everyone: the biggest day is full, a tiny day still shows (18 %), an empty day nothing.
         assertEquals(1.0, UsageRules.level(400.0, 400.0), 1e-9)
         assertEquals(0.59, UsageRules.level(100.0, 400.0), 1e-9)
@@ -145,17 +153,40 @@ class UsageRulesTest {
         )
         val t = s.copy(perDay = days)
         val alice = UsageSummary.Share("alice", "Alice", cost = 20.0, share = 0.4, tokens = 12_345.0)
-        assertTrue(UsageRules.cellText(days[0], alice).endsWith("· Alice: 12K tokens · $20 at API prices"))
+        assertTrue(UsageRules.cellText(days[0], alice).endsWith("· Alice: 12k tokens · $20 at API prices"))
         assertTrue(UsageRules.cellText(days[1], alice).endsWith("· Alice: nothing"))
         assertEquals(1, UsageRules.activeDays(t, "alice"))
         assertEquals(12_345.0, UsageRules.tokenMax(t), 0.0)
         assertTrue(UsageRules.personText(t, alice).contains("on 1 of 2 days · $20 at API prices, 40 % of the work"))
     }
 
+    /** The plan-price wait: every case of web/usageplans.cases.json, the same cases web/usageplans.test.ts and the
+     *  iPhone's UsageReportTests run. */
+    @Test fun everyPlansCase() {
+        val text = javaClass.classLoader!!.getResource("usageplans.cases.json")!!.readText()
+        val cases = Json.parseToJsonElement(text).jsonObject["cases"]!!.jsonArray
+        assertTrue(cases.size >= 5)
+        for (c in cases) {
+            val o = c.jsonObject
+            val name = o["name"]!!.jsonPrimitive.content
+            val sum = o["summary"]!!.jsonObject
+            val case = s.copy(
+                plansPending = sum["plansPending"]?.jsonPrimitive?.booleanOrNull ?: false,
+                plansLoading = sum["plansLoading"]?.jsonArray?.map { it.jsonPrimitive.content },
+            )
+            assertEquals(name, o["pending"]!!.jsonPrimitive.booleanOrNull, UsageRules.plansPending(case))
+            assertEquals(name, o["waiting"]!!.jsonArray.map { it.jsonPrimitive.content }.toSet(), UsageRules.waiting(case, actual = true))
+            assertEquals(name, emptySet<String>(), UsageRules.waiting(case, actual = false))
+        }
+    }
+
     /** Plans still being read (server `plansLoading`): those rows, and a row for a vendor without one yet, show as loading;
      *  their notes wait; List price needs no plans. */
     @Test fun plansStillBeingReadShowAsLoading() {
         val older = s.copy(plansPending = true)
+        assertTrue(UsageRules.plansPending(older))
+        assertTrue(UsageRules.plansPending(s.copy(plansLoading = listOf("claude"))))
+        assertFalse(UsageRules.plansPending(s))
         val pending = UsageRules.waiting(older, actual = true)
         assertTrue(UsageRules.loading(older.providers.first(), pending))
         assertTrue(UsageRules.loadingRows(older, pending).isEmpty())

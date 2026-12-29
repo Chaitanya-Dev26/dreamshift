@@ -11,8 +11,12 @@ const sh = (script: string, cwd = os.tmpdir()) => execFileSync('bash', ['-c', sc
 const git = (dir: string, ...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' } }).trim();
 
 function repo() {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'td-snap-')));
+  // .native: the long name git reports, not a Windows 8.3 short name of the tmp folder (C:\Users\ALEXAN~1\...).
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'td-snap-')));
   git(dir, 'init', '-q', '-b', 'main');
+  // The machine's own git config must not change the files: Git for Windows sets core.autocrlf=true system-wide,
+  // which writes LF files back as CRLF.
+  git(dir, 'config', 'core.autocrlf', 'false');
   fs.writeFileSync(path.join(dir, '.gitignore'), 'secret.env\nbuild/\n');
   fs.writeFileSync(path.join(dir, 'a.txt'), 'one\ntwo\n');
   fs.mkdirSync(path.join(dir, 'src'));
@@ -32,7 +36,7 @@ test('a snapshot keeps tracked and untracked files, never touches HEAD, the inde
   const statusBefore = git(dir, 'status', '--porcelain');
   const snap = parseSnapshot(sh(snapshotScript(path.join(dir, 'src'), 'task1', 1000)));
   assert.ok(snap);
-  assert.equal(snap.top, dir);
+  assert.equal(path.resolve(snap.top), dir); // git prints C:/x/y on Windows
   assert.equal(git(dir, 'rev-parse', 'HEAD'), headBefore);
   assert.equal(git(dir, 'status', '--porcelain'), statusBefore, 'index and files as they were');
   assert.equal(git(dir, 'rev-parse', `${snapshotRefs('task1')}/1000`), snap.commit);
@@ -92,6 +96,24 @@ test('restore keeps ignored files after the agent removes the ignore rules', () 
   assert.equal(fs.existsSync(path.join(dir, 'made.ts')), false);
 });
 
+test('restore stops before overwriting a file that became ignored after the snapshot', () => {
+  const dir = repo();
+  const db = path.join(dir, 'local.db');
+  fs.writeFileSync(db, 'original');
+  const snap = parseSnapshot(sh(snapshotScript(dir, 'local', 1)))!;
+  fs.appendFileSync(path.join(dir, '.gitignore'), 'local.db\n');
+  fs.writeFileSync(db, 'new data');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'other edit');
+
+  for (const dry of [true, false]) {
+    const result = parseRestore(sh(restoreScript(dir, snap.commit, dry)));
+    assert.equal(result.canRewind, false);
+    assert.match(result.error!, /local\.db/);
+    assert.equal(fs.readFileSync(db, 'utf8'), 'new data');
+    assert.equal(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'other edit');
+  }
+});
+
 test('restore refuses to replace a folder containing ignored work before changing any files', () => {
   const dir = repo();
   const config = path.join(dir, 'config');
@@ -135,6 +157,25 @@ test('an ignored file in place of a folder blocks only a restore that would repl
   assert.equal(fs.readFileSync(path.join(src, 'b.ts'), 'utf8'), 'export const b = 1;\n');
   assert.equal(parseRestore(sh(restoreScript(dir, snap.commit, false))).canRewind, false);
   assert.equal(fs.readFileSync(config, 'utf8'), 'only copy\n');
+});
+
+test('restore keeps the files of a folder that had its own .git when the snapshot was taken', () => {
+  const dir = repo();
+  const app = path.join(dir, 'app');
+  fs.mkdirSync(app);
+  git(app, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(app, 'index.ts'), 'mine\n');
+  git(app, 'add', '-A');
+  git(app, 'commit', '-q', '-m', 'app');
+  const snap = parseSnapshot(sh(snapshotScript(dir, 'nested', 1)))!;
+  // The agent makes the folder part of the checkout, and edits a file next to it.
+  fs.rmSync(path.join(app, '.git'), { recursive: true });
+  git(dir, 'add', 'app');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'changed\n');
+
+  for (const dry of [true, false]) assert.deepEqual(parseRestore(sh(restoreScript(dir, snap.commit, dry))).filesChanged, ['a.txt']);
+  assert.equal(fs.readFileSync(path.join(app, 'index.ts'), 'utf8'), 'mine\n');
+  assert.equal(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'one\ntwo\n');
 });
 
 test('no git checkout, a gone snapshot, and pruning', () => {
@@ -186,6 +227,21 @@ test("Codex's file changes: each counted against the tree the one before left, f
   // A quote in a path stays one word.
   fs.writeFileSync(path.join(dir, "it's.md"), 'a\n');
   assert.deepEqual(codexChangeStats(sh(changeStatsScript(dir, 'HEAD', ["it's.md"])))?.added, 1);
+});
+
+test("Codex's file paths are literal: a bracketed route never matches a sibling", () => {
+  const dir = repo();
+  const route = path.join(dir, 'app', '[slug]');
+  fs.mkdirSync(route, { recursive: true });
+  fs.mkdirSync(path.join(dir, 'app', 's'));
+  fs.writeFileSync(path.join(route, 'page.tsx'), 'a\n');
+  fs.writeFileSync(path.join(dir, 'app', 's', 'page.tsx'), 'a\n');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'routes');
+  fs.writeFileSync(path.join(route, 'page.tsx'), 'a\nb\nc\n');
+  fs.writeFileSync(path.join(dir, 'app', 's', 'page.tsx'), 'a\nz\n');
+  const st = codexChangeStats(sh(changeStatsScript(dir, 'HEAD', ['app/[slug]/page.tsx'])));
+  assert.deepEqual([st?.added, st?.removed], [2, 0]);
 });
 
 test('restore: only the task\'s own folder; another task\'s files and the person\'s own stay', () => {

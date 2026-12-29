@@ -5,7 +5,7 @@
 // device's choice. The desktop app may play any time (Electron needs no click first); a browser only after the person
 // clicked or typed in the page once, so the context is made, or resumed, at the first gesture. The phone apps play the
 // same built-ins (soundtones.ts) from WAV files on a task's push (soundwav.ts; ios PushSound.swift, android NeedsYouSound.kt).
-import { plainApi, type SharedSound } from "./api.ts";
+import { api, plainApi, type SharedSound } from "./api.ts";
 import { t } from "./i18n.ts";
 import { BUILTIN, type SoundTone } from "./soundtones.ts";
 
@@ -100,6 +100,9 @@ let shared: SharedSound[] = [];
 export async function loadSharedSounds(): Promise<SharedSound[]> {
   try {
     shared = await plainApi.sounds();
+    // A shared sound someone removed is no longer a choice: the chime, as on the phones (PushSound.swift, NeedsYouSoundRules.kt).
+    const pick = pickedSound();
+    if (!BUILTIN.some((b) => b.id === pick) && !shared.some((s) => s.id === pick)) pickSound("chime");
   } catch {
     // an older service without shared sounds: only the built-ins
   }
@@ -133,14 +136,14 @@ export async function addOwnSound(file: File): Promise<SharedSound> {
       throw new Error(t("That file is not a sound this app can play (try MP3, WAV or M4A)."));
     }
   }
-  const sound = await plainApi.addSound(file);
+  const sound = await api.addSound(file);
   shared = [...shared, sound];
   pickSound(sound.id);
   return sound;
 }
 
 export async function removeOwnSound(id: string) {
-  await plainApi.removeSound(id);
+  await api.removeSound(id);
   shared = shared.filter((s) => s.id !== id);
   buffers.delete(id);
   if (storage()?.getItem(PICK_KEY) === id) pickSound("chime");

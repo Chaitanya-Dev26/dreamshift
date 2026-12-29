@@ -153,10 +153,12 @@ struct TaskListView: View {
     /// One of the tile pages (Later, Scheduled, Archived) is open instead of Chats.
     private var onTilePage: Bool { section != .input }
     private var searchQuery: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
-    /// The chat search (docs/search.md): every term in the title or the folder, in any order; the list keeps its order.
+    /// The chat search (docs/search.md): every term in the title, the title the row shows (a Bot's name, #6395) or the
+    /// folder, in any order, or a pull request the chat names ("#123", "repo#123", its link; web/prs.ts); the list
+    /// keeps its order.
     private var isSearching: Bool { !SearchMatch.terms(searchText).isEmpty }
     private func filterMatches(_ tasks: [TaskItem]) -> [TaskItem] {
-        isSearching ? SearchMatch.filter(tasks, searchText) { [$0.title, $0.cwd] } : tasks
+        isSearching ? tasks.filter { SearchMatch.chatHit([$0.title, $0.rowTitle, $0.cwd], prs: $0.prs, searchText) } : tasks
     }
     /// What the open page lists: Chats is Pinned, Needs you, then Working.
     private var list: [TaskItem] {
@@ -252,6 +254,7 @@ struct TaskListView: View {
                     }
                     .tag(MainTab.bots)
             }
+            // COMPAT-UNTIL 2027-07-12: older servers without issues (plain To-dos list)
             // To-dos: one stable NavigationStack and tab tag so loading `store.issueList` never swaps tab controllers
             // under iPhone Duo's side strip (the root swaps between IssuesView and the plain list for older servers).
             if showTodosTab {
@@ -309,9 +312,10 @@ struct TaskListView: View {
                 }, later: { headsUp = nil }, reply: { text, askId in
                     guard let api = store.api else { return tr("Offline") }
                     do {
-                        try await api.reply(t.id, text: text, mode: "continue", askId: askId)
+                        let r = try await api.reply(t.id, text: text, mode: "continue", askId: askId)
                         headsUp = nil
-                        store.show(tr("Sent to {title}.", ["title": t.title]), icon: "checkmark")
+                        // Held for the owner's OK: its text shows from API.exchange instead.
+                        if Held.text(data: r) == nil { store.show(tr("Sent to {title}.", ["title": t.title]), icon: "checkmark") }
                         Task { await store.refresh() }
                         return nil
                     } catch {
@@ -655,9 +659,9 @@ struct TaskListView: View {
                 // The list's status (old copy, offline, an error, a slow update) stays out of the rows, so they never move.
                 .safeAreaInset(edge: .bottom, spacing: 0) { statusBar }
                 .task(id: store.updating) {
-                    // "Updating…" only when it takes a while: a quick update shows nothing.
+                    // The sync mark only when it takes a while: a quick update shows nothing.
                     guard store.updating else { if slowUpdate { slowUpdate = false }; return }
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.sleep(for: .milliseconds(Int(ListStatus.syncAfterMs)))
                     if store.updating && !Task.isCancelled { slowUpdate = true }
                 }
                 .environment(\.browserBeside, split ? { url in beside = Beside(url: url, fromTask: false) } : nil)
@@ -787,35 +791,54 @@ struct TaskListView: View {
                 .listRowSeparator(.hidden)
         }
         if store.shadowing {
-            // No list with a known viewer yet. A saved list stays visible while it updates.
-            ForEach(0 ..< 8, id: \.self) { i in
-                TaskRowSkeleton(index: i)
-                    .listRowBackground(Palette.surface)
-                    .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 14))
+            // No list with a known viewer yet. A saved list stays visible while it updates. While the saved list is
+            // read at the start (Store.restoring, at most a moment) nothing: its rows come next, not shadow rows first.
+            if !store.restoring {
+                ForEach(0 ..< 8, id: \.self) { i in
+                    TaskRowSkeleton(index: i)
+                        .listRowBackground(Palette.surface)
+                        .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 14))
+                }
+                .transition(.opacity)
             }
-            .transition(.opacity)
         } else {
             listRows
         }
     }
 
-    /// "Updating…" waited a second: the update is slow enough to say so.
+    /// The update has taken longer than ListStatus.syncAfterMs: slow enough to say so.
     @State private var slowUpdate = false
 
+    /// The list's status while it updates (ListStatus, web/liststatus.cases.json): `sync` is the small mark at the end
+    /// of the search field (`SearchField.syncing`), the others the note at the bottom (`status`). The shadow rows, or the saved list being read at the
+    /// start, say it already.
+    private var listShow: ListStatus.Show {
+        if store.shadowing || store.restoring { return .none }
+        #if DEBUG
+        // Screenshots (scripts/ios-shots.sh SHOTS_ONLY=updating): the sync mark of a slow update.
+        if UserDefaults.standard.string(forKey: "demoSyncing") != nil { return .sync }
+        #endif
+        return ListStatus.show(
+            updating: store.updating, updatingForMs: slowUpdate ? ListStatus.syncAfterMs : 0,
+            listAgeMs: store.listAt.map { Date().timeIntervalSince($0) * 1000 }, offline: store.offline, error: store.error != nil)
+    }
+
     /// What the status bar says (nil: nothing); one value, so the bar fades between them instead of jumping.
-    private enum Status: Equatable { case stale(Date), updating, offline(Date?), error(String) }
+    private enum Status: Equatable { case stale(Date), offline(Date?), error(String) }
     private var status: Status? {
         // The shadow rows say it already; the list's bar at the bottom shows the note after a decision instead.
         if store.shadowing || (store.flash != nil && !taskOpen) { return nil }
         #if DEBUG
-        // Screenshots (scripts/ios-shots.sh): the server updates itself (RestartNotice), the note says so calmly.
+        // Screenshots (scripts/ios-shots.sh): the server updates itself (RestartNotice), the note says so calmly; an old list.
         if UserDefaults.standard.string(forKey: "demoRestart") != nil { return .offline(nil) }
+        if UserDefaults.standard.string(forKey: "demoStaleList") != nil, let since = store.staleSince() { return .stale(since) }
         #endif
-        if !store.offline, let since = store.staleSince() { return .stale(since) }
-        if store.updating { return slowUpdate ? .updating : nil }
-        if store.offline { return .offline(store.staleSince()) }
-        if let err = store.error { return .error(err) }
-        return nil
+        switch listShow {
+        case .stale: return store.listAt.map { .stale($0) }
+        case .offline: return .offline(store.staleSince())
+        case .error: return store.error.map { .error($0) }
+        case .sync, .none: return nil
+        }
     }
 
     /// The list's status above the tab bar, over the list's end (a safe area inset): it never pushes the rows.
@@ -823,11 +846,6 @@ struct TaskListView: View {
         ZStack {
             switch status {
             case .stale(let since)?: StaleNote(since: since).transition(.opacity)
-            case .updating?:
-                Label(tr("Updating…"), systemImage: "arrow.triangle.2.circlepath").font(.footnote).foregroundStyle(Palette.inkMuted)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(Palette.surfaceStrong, in: Capsule())
-                    .transition(.opacity)
             case .offline(let since)?: OfflineNote(since: since).transition(.opacity)
             case .error(let err)?:
                 Label(err, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(Palette.danger)
@@ -872,7 +890,7 @@ struct TaskListView: View {
             }
         }
         // First load (no list from the server yet, also while the app retries, or Archive's first page): shadow rows.
-        if (list.isEmpty && !store.fetched && (store.updating || store.error == nil)) || archiveLoadingFirst {
+        if (list.isEmpty && !store.fetched && !store.restoring && (store.updating || store.error == nil)) || archiveLoadingFirst {
             ForEach(0 ..< (archiveLoadingFirst ? 5 : 6), id: \.self) { i in
                 TaskRowSkeleton(index: i)
                     .listRowBackground(Palette.surface)
@@ -1301,7 +1319,7 @@ struct TaskListView: View {
             .scrollContentBackground(.hidden)
             .background(Palette.bg)
             .environment(\.defaultMinListRowHeight, 56)
-            .pinnedSearch($searchText, prompt: tr("Search chats"))
+            .pinnedSearch($searchText, prompt: tr("Search chats"), syncing: !onTilePage && listShow == .sync)
             .task(id: "\(section.rawValue)|\(searchQuery)") {
                 guard section == .archived else { return }
                 let q = searchQuery
@@ -1445,6 +1463,8 @@ struct TaskListView: View {
                 }
             }
         }
+        // `-demoWaitingDraft <text>`: a draft waits for New chat (as Undo or a failed start leaves one; NewChatDraftUITests).
+        if let w = d.string(forKey: "demoWaitingDraft") { store.waitingDrafts = [WaitingDraft(text: w, id: "0000d1af", projectId: nil)] }
         if d.bool(forKey: "demoNew") { showNew = true }
         // `-demoProject <id>` (with `-demoProjects 1` on the in-app demo): that project's page once the projects are in.
         if let pid = d.string(forKey: "demoProject") {
@@ -1632,14 +1652,8 @@ struct TaskListView: View {
     /// Priority on (`minutes`: 0 = until turned off) or off (nil), as the open chat's menu sets it (TaskDetailView).
     private func setPriority(_ t: TaskItem, _ minutes: Int?) {
         let st = store
-        var body: [String: Any] = ["on": minutes != nil]
-        if let minutes, minutes > 0 { body["minutes"] = minutes }
         Haptics.selection()
-        Task {
-            if await st.run(t.id, "priority", body: body) {
-                st.show(minutes == nil ? tr("Priority off") : tr("Priority on"), undo: nil, reopen: nil, icon: minutes == nil ? "bolt.slash" : "bolt.fill")
-            }
-        }
+        Task { await st.setPriority(t.id, minutes) }
     }
 
     private func scheduledRunNow(_ taskId: String, jobId: String) {
@@ -1767,7 +1781,7 @@ struct TaskRow: View, Equatable {
     let task: TaskItem
     /// A shared server: whose task it is (every row while Everyone is picked, else a teammate's).
     var owner: PersonItem?
-    /// News the person has not seen (web/unread.ts): the title is heavier.
+    /// News the person has not seen (web/unread.ts): a dot at the row's end, like the web's; the title keeps its weight.
     var unread = false
     /// A handover offered to me: who hands it over (web/takeover.ts offeredToMe). The row gets the handover mark and
     /// a second line "From Alice · take it over?".
@@ -1792,6 +1806,7 @@ struct TaskRow: View, Equatable {
         if priority { parts.append(tr("Priority")) }
         parts.append(task.rowTitle)
         parts.append(task.rowText)
+        if unread { parts.append(tr("Unread")) }
         if task.bot != nil { parts.append("Bot") }
         return parts.joined(separator: ", ")
     }
@@ -1815,14 +1830,15 @@ struct TaskRow: View, Equatable {
             }
             if let offerFrom {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title, highlighting: searchQuery).font(.body.weight(unread ? .heavy : .semibold)).foregroundStyle(Palette.ink).lineLimit(1)
+                    Text(title, highlighting: searchQuery).font(.body.weight(.semibold)).foregroundStyle(Palette.ink).lineLimit(1)
                     Text(tr("From {name} · take it over?", ["name": offerFrom]))
                         .font(.footnote.weight(.semibold)).foregroundStyle(Palette.info).lineLimit(1)
                 }
             } else {
-                Text(title, highlighting: searchQuery).font(.body.weight(unread ? .heavy : .semibold)).foregroundStyle(Palette.ink).lineLimit(1)
+                Text(title, highlighting: searchQuery).font(.body.weight(.semibold)).foregroundStyle(Palette.ink).lineLimit(1)
             }
             Spacer(minLength: 4)
+            if unread { Dot(tone: .info, size: .sm) }
             if task.priority?.until != nil { PriorityLeft(task: task) }
             if let since {
                 RunTime(since: since).frame(width: 58, alignment: .trailing)
@@ -2049,14 +2065,11 @@ struct PriorityHeadsUp: View {
         .accessibilityLabel(tr("Priority: {title}. {line}", ["title": task.title, "line": line]))
         .task(id: "\(task.id):\(task.viewAt ?? task.updatedAt)") {
             askId = nil; cardQuestion = nil; answer = ""; sendError = nil
-            guard let api, let evs = try? await api.events(task.id), !Task.isCancelled else { return }
-            for e in evs.reversed() {
-                if e.kind == "ask", e.answered != true, e.closed == nil {
-                    askId = e.id
-                    cardQuestion = e.question
-                    return
-                }
-                if e.kind == "done" || e.kind == "error" { return }
+            // The chat's end is enough (the server brings the newest question along); the whole chat of a Bot was 100 MB.
+            guard let api, let evs = try? await api.events(task.id, limit: ChatModel.tail), !Task.isCancelled else { return }
+            if let e = DockRules.peekAsk(evs) {
+                askId = e.id
+                cardQuestion = e.question
             }
         }
     }
@@ -2533,6 +2546,8 @@ private struct TaskListNoticeAlerts: ViewModifier {
                 Button(tr("Open New chat")) { showNew = true }
                 Button(tr("Later"), role: .cancel) {}
             } message: { Text(store.failure ?? "") }
+            // Undo of a new chat (Store.undoNewChat): New chat opens again with its text.
+            .onChange(of: store.reopenNewChat) { _, _ in showNew = true }
     }
 }
 
@@ -2670,5 +2685,18 @@ private struct SystemNoticeBanner: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background(Palette.dangerSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+/// The list updates and it takes a while (ListStatus `sync`): the update mark, quiet and still, with the shimmer of
+/// things that load, at the end of the list's search field (`SearchField.syncing`). Not a button. In the bar it took
+/// the room of the page's large title (Chats became "Ch…").
+struct SyncMark: View {
+    var body: some View {
+        Image(systemName: "arrow.triangle.2.circlepath")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(Palette.inkMuted)
+            .shimmer()
+            .accessibilityLabel(tr("Updating…"))
     }
 }

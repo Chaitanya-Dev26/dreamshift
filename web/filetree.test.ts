@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { NO_FILES, chatPath, closeFile, filterPaths, foldersTo, groupHits, openFile, readOpen, readQuery, takeFileLine } from "./filetree.ts";
+import { FILE_REFRESH_MS, NO_FILES, chatPath, closeFile, dirsToRefresh, fileUrlPath, filterPaths, foldersTo, groupHits, openFile, readOpen, readQuery, shouldRefreshFile, takeFileLine } from "./filetree.ts";
 
 test("readQuery: names by words, ? for text, empty for nothing", () => {
   assert.deepEqual(readQuery("  "), { kind: "none" });
@@ -75,17 +75,24 @@ test("chatPath: route folders and files of Next.js, SvelteKit, Remix and TanStac
   for (const s of ["$HOME/x.ts", "$(pwd)/a.ts", "fn(a.ts)", "(a.ts)", "app/(a/b.ts", "app/x$.ts", "app/$(pwd)/a.ts", "app/`x`/a.ts", "app/(a;b)/c.ts"]) assert.equal(chatPath(s, cwd), null, s);
 });
 
+test("fileUrlPath: a linked video, sound or script at the top of the folder names its file", () => {
+  for (const name of ["demo.mp4", "reply.mp3", "setup.ps1"]) assert.deepEqual(fileUrlPath(`file:///home/u/proj/${name}`, "/home/u/proj"), { path: name }, name);
+  assert.equal(chatPath("python3.11", "/home/u/proj"), null);
+});
+
+test("fileUrlPath: a file:// link in a folder with a space, or on Windows, names its file", () => {
+  assert.deepEqual(fileUrlPath("file:///Users/alice/My%20Project/report.pdf", "/Users/alice/My Project"), { path: "report.pdf" });
+  assert.deepEqual(fileUrlPath("file:///Users/alice/My%20Project/out/deck.pptx", "/Users/alice/My Project/"), { path: "out/deck.pptx" });
+  assert.deepEqual(fileUrlPath("file:///C:/Users/alice/My%20Project/report.pdf", "C:\\Users\\alice\\My Project"), { path: "report.pdf" });
+  assert.deepEqual(fileUrlPath("file:///c:/Users/alice/proj/report.pdf", "C:/Users/alice/proj"), { path: "report.pdf" });
+  assert.equal(fileUrlPath("file:///etc/passwd", "/Users/alice/proj"), null);
+  assert.equal(fileUrlPath("https://example.com/report.pdf", "/Users/alice/proj"), null);
+});
+
 test("chatPath: a range of lines opens at its first line", () => {
   const cwd = "/home/u/proj";
   assert.deepEqual(chatPath("web/App.tsx:120-135", cwd), { path: "web/App.tsx", line: 120 });
   assert.equal(chatPath("web/App.tsx:120-", cwd), null);
-});
-
-test("shortUrl: folder files, preview files and web pages", async () => {
-  const { shortUrl } = await import("./filetree.ts");
-  assert.equal(shortUrl("/home/u/p/docs/a.md", "/home/u/p"), "docs/a.md");
-  assert.equal(shortUrl("/preview/abc-1/docs/a%20b.md", "/home/u/p"), "docs/a b.md");
-  assert.equal(shortUrl("http://localhost:5173/x", "/home/u/p"), "localhost:5173/x");
 });
 
 test("closing a background file preserves the active file's line target", () => {
@@ -100,4 +107,15 @@ test("a repeated click requests a fresh jump and a consumed jump does not replay
   assert.notStrictEqual(first.line, second.line);
   assert.strictEqual(takeFileLine(second, first.line!), second);
   assert.deepEqual(takeFileLine(second, second.line!), { open: ["notes.md"], active: "notes.md" });
+});
+
+test("Files tab refresh runs every 10 s only when visible with no unsaved edit, save or error", () => {
+  assert.equal(FILE_REFRESH_MS, 10_000);
+  assert.equal(shouldRefreshFile(true, false, "idle"), true);
+  assert.equal(shouldRefreshFile(true, false, "saved"), true);
+  assert.equal(shouldRefreshFile(false, false, "idle"), false);
+  assert.equal(shouldRefreshFile(true, true, "idle"), false);
+  assert.equal(shouldRefreshFile(true, false, "saving"), false);
+  assert.equal(shouldRefreshFile(true, false, "error"), false);
+  assert.deepEqual(dirsToRefresh(["", "src", "src", "web/ui"]), ["", "src", "web/ui"]);
 });

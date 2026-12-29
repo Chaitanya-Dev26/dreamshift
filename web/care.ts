@@ -1,6 +1,7 @@
 // Settings › Maintenance (docs/care.md): the pure parts of the section in web/App.tsx, tested in web/care.test.ts.
 import type { UpdateChannel, VersionInfo } from "./api.ts";
-import { t as tr } from "./i18n.ts";
+import { t as tr, plural } from "./i18n.ts";
+import { agoText } from "./ago.ts";
 
 export type CareReports = "issue" | "off";
 export type CareFailure = {
@@ -73,7 +74,7 @@ export function updateLine(u: CareStatus["update"]): { text: string; warn: boole
   if (u.state === "failed") return { text: u.message ? tr("The last update failed: {message}", { message: u.message }) : tr("The last update failed"), warn: true };
   if (u.mode === "server" && u.auto === false) return { text: tr("Automatic updates are off"), warn: true };
   if (behind && behind.commits > 0) {
-    const gap = behind.commits === 1 ? tr("{n} change behind", { n: behind.commits }) : tr("{n} changes behind", { n: behind.commits });
+    const gap = plural("{n} change behind", "{n} changes behind", behind.commits);
     return { text: u.mode === "server" ? gap : tr("{gap}; this computer updates within 5 minutes", { gap }), warn: behind.stale };
   }
   return { text: u.mode === "server" && u.channel ? tr("Up to date · automatic · {channel}", { channel: channelName(u.channel).toLowerCase() }) : tr("Up to date · automatic"), warn: false };
@@ -83,10 +84,8 @@ export function updateLine(u: CareStatus["update"]): { text: string; warn: boole
 export function nightlyLine(n: CareStatus["nightly"], now = Date.now()): string {
   if (!n.available) return n.why ? tr(n.why) : tr("Not on this install");
   if (!n.on) return tr("Off");
-  const when = (t: number) => {
-    const h = Math.round((now - t) / 3600_000);
-    return h < 1 ? tr("less than an hour ago") : h < 48 ? tr("{h} h ago", { h }) : tr("{n} days ago", { n: Math.round(h / 24) });
-  };
+  // The words of every "how long ago" (agoText in web/ago.ts); the phones say the same (care.cases.json).
+  const when = (t: number) => agoText(t, now);
   if (n.summary && n.summaryAt) return `${when(n.summaryAt)}: ${n.summary}`;
   if (n.lastRunAt) return `${when(n.lastRunAt)}${n.last ? `: ${n.last}` : ""}`;
   return tr("Not run yet; every night at 03:30");

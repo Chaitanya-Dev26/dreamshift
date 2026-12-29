@@ -3,19 +3,21 @@
 // `taskdesk headers <name>` (headersHelper), local servers are started by `taskdesk run <name>`.
 // So ~/.claude.json never holds a key, and nothing depends on the claude.ai account.
 import { mayCall, proxyHeaders, readLive } from './meshlive.mjs'
+import { ownListener } from './loopowner.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { resolve } from './catalog.mjs'
-import { FOREIGN_KEY_PREFIX, allManifests, builtinManifests, connectorFrom, isManifestRef, loadManifestRef, manifestOf, up } from './manifest.mjs'
+import { FOREIGN_KEY_PREFIX, allManifests, builtinManifests, connectorFrom, isManifestRef, loadManifestRef, madeFrom, manifestOf, up } from './manifest.mjs'
 import { providerOf } from './providers/index.mjs'
 import { ms365Paths } from './providers/microsoft.mjs'
 import { LOGIN_TEXT, loginMethod } from './probe.mjs'
 import { applyPluginServersQuietly } from './plugins.mjs'
 import { deleteSecret, getSecret, hasSecret, keychainRead, keychainWrite, promptSecret } from './secrets.mjs'
 import { CONNECTOR_NAME, appConnector, isGithubMcp } from './github.mjs'
-import { BIN, CACHE_DIR, CONFIG_DIR, HOME, NODE, UPDATING, fail, fill, has, placeholders, readJson, slug, tryRun, writeJson } from './util.mjs'
-import { googleAccount, renameSignin, signinState } from './signin.mjs'
+import { BIN, CACHE_DIR, CONFIG_DIR, HOME, NODE, UPDATING, expandKitPath, fail, fill, has, placeholders, readJson, slug, tryRun, writeJson } from './util.mjs'
+import { googleAccount, signinState, signinsFile } from './signin.mjs'
+import { defOf } from './credseal.mjs'
 import { ms365Pin } from './msclient.mjs'
 import { cloudScopes, launcherArgs } from './googleclient.mjs'
 
@@ -197,6 +199,9 @@ export async function addConnector(input, { name: wanted, account, email, client
   let note
   let m = null
   let missingVars = []
+  // The service this add is an account of (madeFrom: the same recipe, registry entry or address) and its title.
+  let sameService = () => false
+  let title = input
   // A .json address that answers no manifest is an MCP server's address after all.
   if (isManifestRef(input)) m = await loadManifestRef(input)
   if (!m && /^https?:\/\//.test(input)) {
@@ -205,6 +210,8 @@ export async function addConnector(input, { name: wanted, account, email, client
     if (!m) {
       name = named(slug(new URL(input).hostname.replace(/^(mcp|api)\./, '').split('.')[0]))
       c = { source: 'url', type: 'http', url: input }
+      sameService = o => !!o.url && !o.recipe && bareUrl(o.url).toLowerCase() === bareUrl(input).toLowerCase()
+      title = new URL(input).hostname
     }
   } else if (!m) {
     m = await resolve(input)
@@ -222,12 +229,13 @@ export async function addConnector(input, { name: wanted, account, email, client
     missingVars = built.missingVars
     note = m.note
     name = named(m.id)
+    sameService = o => madeFrom(m, o)
+    title = m.title ?? m.id
     // A name nobody typed never takes the place of another service's connector: a registry server named like a
     // built-in (search lists it by its registry name, io.github.alice/slack-mcp → slack) gets the next free name.
     if (!wanted && !label) {
       const saved = loadConnectors()
-      const same = o => (!!c.recipe && o.recipe === c.recipe) || (!!c.manifest && o.source === 'team' && o.manifest === c.manifest) || (!!m.registryName && o.registryName === m.registryName) || (!!m.server.url && !!o.url && bareUrl(o.url) === bareUrl(c.url))
-      for (let n = 2; saved[name] && !same(saved[name]); n++) name = `${m.id}-${n}`
+      for (let n = 2; saved[name] && !sameService(saved[name]); n++) name = `${m.id}-${n}`
     }
     // A registry entry's keys carry the connector's own name (a second "Weather" saved as weather-2 reads
     // MCP_WEATHER_2_TOKEN, not MCP_WEATHER_TOKEN): two servers whose titles give the same id never share a key name,
@@ -236,6 +244,13 @@ export async function addConnector(input, { name: wanted, account, email, client
     if (!label && name !== m.id) ({ c, help } = renameKeys(c, help, `${FOREIGN_KEY_PREFIX}${up(m.id)}_`, `${FOREIGN_KEY_PREFIX}${up(name)}_`))
     provider?.planAdd?.(c, { name })
   } else if (Object.keys(vars).length) throw new Error('--var: only for a connector from the catalog (a server.json)')
+  // One service, several accounts, the same rule for every connector: a service connected already under other names
+  // takes another account only with a name of its own (--account), never by taking the plain name the first one left.
+  // The connector of exactly this name is the same account added again (its sign-in or key replaced), as before.
+  // --plan says it instead (`accounts`: every connector of the service), so Dreamshift asks for the name in its form.
+  const saved = loadConnectors()
+  const accounts = Object.keys(saved).filter(n => sameService(saved[n]))
+  if (!plan && !wanted && !label && accounts.length && !saved[name]) throw new Error(`${title} is connected already as ${accounts.join(', ')}. Add another account with --account <short name>, like --account work.`)
   // A remote server whose sign-in the entry only guesses (the registry, a team entry, a pasted address): read it from
   // its metadata. Our setups say theirs.
   const guessed = !m || (m.source !== 'dreamshift' && m.auth.kind === 'oauth')
@@ -243,7 +258,7 @@ export async function addConnector(input, { name: wanted, account, email, client
   if (plan) {
     const keys = secretsOf(c)
     const login = guessed && c.type !== 'stdio' && !keys.length && !missingVars.length ? await loginMethod(c.url) : null
-    return { name, kind: kindOf(login) ?? 'oauth', keys, vars: (m?.vars ?? []).map(v => v.name), missing: { keys: keys.filter(k => !hasSecret(k)), vars: missingVars } }
+    return { name, kind: kindOf(login) ?? 'oauth', keys, vars: (m?.vars ?? []).map(v => v.name), accounts, missing: { keys: keys.filter(k => !hasSecret(k)), vars: missingVars } }
   }
   if (missingVars.length) throw new Error(`${name} needs ${missingVars.map(v => `--var ${v}=<value>`).join(' ')}${m.vars?.some(v => v.help) ? ` (${m.vars.filter(v => missingVars.includes(v.name) && v.help).map(v => `${v.name}: ${v.help}`).join('; ')})` : ''}`)
   // Recipes and URLs: what login the server asks for, so the hint below is the right one.
@@ -262,11 +277,6 @@ export async function addConnector(input, { name: wanted, account, email, client
   const connectors = loadConnectors()
   if (email) {
     const wantEmail = email.trim().toLowerCase()
-    const normUrl = u => (typeof u === 'string' ? u.trim().replace(/\/+$/, '').toLowerCase() : '')
-    const sameService = other =>
-      (c.recipe && other.recipe === c.recipe) ||
-      (c.registryName && other.registryName === c.registryName) ||
-      (c.url && other.url && normUrl(c.url) === normUrl(other.url))
     for (const [otherName, other] of Object.entries(connectors)) {
       if (otherName === name || !sameService(other)) continue
       const existingEmail = (other.email || (m?.account ? other.env?.[m.account.env] : '') || '').trim().toLowerCase()
@@ -275,9 +285,20 @@ export async function addConnector(input, { name: wanted, account, email, client
       }
     }
   }
+  // Added again under its name: the level the person set (Asks you, Never for agents) stays unless this add names one,
+  // and so does a sign-in sealed to their devices while it still fits (the same program or address, the same account;
+  // like importBundle). Else the add would hand a connector the person closed back to agents, or drop its sealed sign-in.
+  const prev = connectors[name]
+  if (level === undefined && prev?.level && prev.level !== 'free') c.level = prev.level
+  if (prev?.sealed && c.level && c.level !== 'free' && defOf(prev) === defOf(c) && (prev.email ?? '') === (c.email ?? '')) {
+    c.sealed = prev.sealed
+    if (prev.was) c.was = prev.was
+  }
   connectors[name] = c
   save(connectors)
   dropGatewayLogin(name, c.url)
+  // Another program or address under the name: the tool list kept for the earlier one is not this one's.
+  if (!prev || defOf(prev) !== defOf(c)) keptAnswers.drop(name)
   const done = () => (details ? { name, kind: kindOf(c.login) ?? 'oauth', waitsFor: blockers(c) } : name)
   if (!noPrompt && !ensureSecrets(c, help)) {
     log(`Saved ${name}; missing key(s): ${missingSecrets(c).join(', ')}. Set them with taskdesk secret set NAME, then taskdesk apply.`)
@@ -289,6 +310,7 @@ export async function addConnector(input, { name: wanted, account, email, client
   }
   register(name, c)
   log(`+ ${name} (${describe(c)})`)
+  if (level === undefined && c.level && c.level === prev?.level) log(`  Keeps its level: ${c.level === 'never' ? 'Never for agents' : 'Asks you'}.`)
   for (const l of applyPluginServersQuietly()) log(`  ${l}`)
   if (note) log(`  ${note}`)
   if (c.login === 'login' || c.login === 'unknown') log(`  Log in once: Dreamshift › Connectors → Sign in (or in Claude Code: /mcp → ${name} → Authenticate). The login stays on this machine.`)
@@ -297,59 +319,117 @@ export async function addConnector(input, { name: wanted, account, email, client
   return done()
 }
 
-// The gateway's sign-in (lib/gateway.mjs) is kept by name. A leftover under the new name is not this connector's.
-function renameGatewayLogin(from, to) {
-  const file = path.join(CONFIG_DIR, 'gateway-logins.json')
+const gatewayLogins = () => path.join(CONFIG_DIR, 'gateway-logins.json')
+
+/** The answers the gateway keeps for a connector at "Asks you" (protected.mjs readCache): initialize and its tools. */
+export const keptAnswersFile = (dir, name) => path.join(dir, 'protected-cache', `${name}.json`)
+
+// One entry of a file kept by connector name goes to `to` (null: it goes). A leftover under `to` is not this connector's.
+function moveEntry(file, from, to) {
   const all = readJson(file, {})
-  if (!all[from] && !all[to]) return false
-  const login = all[from]
+  if (!(from in all) && !(to && to in all)) return
+  const own = all[from]
   delete all[from]
-  delete all[to]
-  if (login) all[to] = login
+  if (to) delete all[to]
+  if (to && own) all[to] = own
   writeJson(file, all)
-  return Boolean(login)
+}
+const entryIn = file => ({ move: (from, to) => moveEntry(file(), from, to), drop: name => moveEntry(file(), name, null) })
+
+// The answers the gateway keeps at "Asks you": while the sign-in is sealed, all a chat sees the tools from.
+const keptAnswers = {
+  move(from, to) {
+    if (fs.existsSync(keptAnswersFile(CONFIG_DIR, from))) fs.renameSync(keptAnswersFile(CONFIG_DIR, from), keptAnswersFile(CONFIG_DIR, to))
+    else fs.rmSync(keptAnswersFile(CONFIG_DIR, to), { force: true })
+  },
+  drop: name => fs.rmSync(keptAnswersFile(CONFIG_DIR, name), { force: true }),
+}
+
+/**
+ * Everything the kit keeps by a connector's name besides connectors.json: `taskdesk rename` moves each to the new name,
+ * `taskdesk remove` drops each, so a connector added under a name after a remove never gets the earlier one's sign-in,
+ * sign-in limit or tool list (an add over a connector of another address or program drops its login and tool list). move(from, to, c): `c` is the record under the new name (its own paths may follow);
+ * drop(name, prev, remaining): `prev` was its record, `remaining` the connectors left.
+ */
+const NAME_STORES = [
+  // A Microsoft 365 connector's token cache in ms365/<name>/ (ms365Paths); a folder from before, shared by several, stays.
+  // First: it is the one that can fail, before anything else has moved. Its paths follow only when the folder can go too.
+  {
+    move(from, to, c) {
+      if (c.recipe !== 'ms365' || !c.env) return
+      const [oldDir, newDir] = [from, to].map(n => path.join(CONFIG_DIR, 'ms365', n))
+      const own = ['MS365_MCP_TOKEN_CACHE_PATH', 'MS365_MCP_SELECTED_ACCOUNT_PATH'].filter(k => c.env[k] && path.dirname(expandKitPath(c.env[k])) === oldDir)
+      if (!own.length || fs.existsSync(newDir)) return
+      if (fs.existsSync(oldDir)) {
+        fs.mkdirSync(path.dirname(newDir), { recursive: true, mode: 0o700 })
+        fs.renameSync(oldDir, newDir)
+      }
+      const nextPaths = ms365Paths(to)
+      for (const k of own) c.env[k] = nextPaths[k]
+    },
+    drop(name, prev, remaining) {
+      if (prev?.recipe !== 'ms365' || !prev.env?.MS365_MCP_TOKEN_CACHE_PATH) return
+      const ownDir = path.join(CONFIG_DIR, 'ms365', name)
+      const cacheDir = path.dirname(expandKitPath(prev.env.MS365_MCP_TOKEN_CACHE_PATH))
+      const shared = Object.values(remaining).some(o => o.env?.MS365_MCP_TOKEN_CACHE_PATH && path.dirname(expandKitPath(o.env.MS365_MCP_TOKEN_CACHE_PATH)) === ownDir)
+      if (cacheDir === ownDir && !shared) fs.rmSync(ownDir, { recursive: true, force: true })
+    },
+  },
+  // The gateway's OAuth sign-in (lib/gateway.mjs). addConnector drops it too when the name gets another address.
+  entryIn(gatewayLogins),
+  // The max-age limit and the time of the last sign-in (lib/signin.mjs).
+  entryIn(signinsFile),
+  keptAnswers,
+]
+/** `taskdesk rename`: what the kit keeps under `from` goes to `to`; `c` is the connector's record under its new name. */
+export const moveNameStores = (from, to, c) => NAME_STORES.forEach(s => s.move(from, to, c))
+/** `taskdesk remove`: what the kit kept under the name goes; `prev` was its record, `remaining` the connectors left. */
+export const dropNameStores = (name, prev, remaining) => NAME_STORES.forEach(s => s.drop(name, prev, remaining))
+
+/** The service part of a connector's name: its recipe, else the name without its account (linear-acme → linear). */
+export function serviceOf(name, c) {
+  if (c?.recipe) return c.recipe
+  return c?.account && name.endsWith(`-${c.account}`) ? name.slice(0, -(c.account.length + 1)) : name
+}
+
+/** `taskdesk rename <name> --account <short name>`: the name another account of its service gets (linear → linear-acme);
+ *  an empty one gives back the plain service name. */
+export function accountRename(from, account) {
+  const c = loadConnectors()[from]
+  if (!c) throw new Error(`No connector ${from}. See: taskdesk list`)
+  const label = account ? slug(account) : ''
+  if (account && !label) throw new Error(`--account ${account}: use a name with a Latin letter or digit (it becomes part of the connector's name, e.g. --account work)`)
+  const base = serviceOf(from, c)
+  return label ? `${base}-${label}` : base
 }
 
 /**
  * Renames a connector (e.g. notion → notion-acme) without losing its login: the new name is
  * registered first, the OAuth login is carried over (it is keyed by name and URL), then the old
- * name goes. Keys stay where they are.
+ * name goes. Keys stay where they are: a key keeps its name, its level and its vault, so the
+ * connector keeps working exactly as before; only its name and account change.
  */
 export function renameConnector(from, to) {
   const all = loadConnectors()
   const c = all[from]
   if (!c) throw new Error(`No connector ${from}. See: taskdesk list`)
+  if (from === to) return { registered: !blockers(c).length, login: false }
   if (all[to]) throw new Error(`${to} exists already.`)
   if (!NAME_RULE.test(to)) throw new Error('Use lower-case letters, digits and dashes.')
   const logins = savedLogins(from)
   const moved = Object.fromEntries(Object.entries(logins).map(([k, v]) => [`${to}|${k.split('|')[1]}`, v]))
-  const base = c.recipe ?? from
+  const base = serviceOf(from, c)
   all[to] = { ...c, ...(c.env ? { env: { ...c.env } } : {}) }
-  // A Microsoft 365 connector keeps its cache in ms365/<name>/; rename moves it so reusing the old name never collides.
-  if (c.recipe === 'ms365' && c.env) {
-    const oldDir = path.join(CONFIG_DIR, 'ms365', from)
-    const newDir = path.join(CONFIG_DIR, 'ms365', to)
-    const nextPaths = ms365Paths(to)
-    let movedDir = false
-    for (const k of ['MS365_MCP_TOKEN_CACHE_PATH', 'MS365_MCP_SELECTED_ACCOUNT_PATH']) {
-      if (c.env[k] && path.dirname(expandKitPath(c.env[k])) === oldDir) {
-        all[to].env[k] = nextPaths[k]
-        movedDir = true
-      }
-    }
-    if (movedDir && fs.existsSync(oldDir) && !fs.existsSync(newDir)) {
-      fs.mkdirSync(path.dirname(newDir), { recursive: true, mode: 0o700 })
-      fs.renameSync(oldDir, newDir)
-    }
-  }
+  const gatewayLogin = Boolean(readJson(gatewayLogins(), {})[from])
+  moveNameStores(from, to, all[to])
   // A sealed sign-in stays sealed: Dreamshift keeps it under the connector's name and moves it to the new one on its
   // next read (server/connseal.ts sealWaiting), found by the names the connector had (`was`, newest last).
   if (c.sealed) all[to].was = [...(c.was ?? []).filter(n => n !== to), from].slice(-5)
-  if (!c.account && to.startsWith(`${base}-`)) all[to].account = to.slice(base.length + 1)
+  // The account follows the name: linear → linear-acme is the account "acme", linear-acme → linear has none.
+  if (to.startsWith(`${base}-`)) all[to].account = to.slice(base.length + 1)
+  else delete all[to].account
   delete all[from]
   save(all)
-  const gatewayLogin = renameGatewayLogin(from, to)
-  renameSignin(from, to)
   const registered = !blockers(c).length
   if (registered) register(to, all[to])
   if (Object.keys(moved).length) restoreLogins(moved)
@@ -396,6 +476,15 @@ export const offForAgents = c => c?.level === 'never'
 /** "Asks you" for a connector whose key or sign-in the kit keeps (a protected one asks by its nature). */
 export const asksFirst = c => c?.level === 'approval' && !c.protected
 
+/** A connector's state, one rule for `taskdesk list` (its --json `state`) and `taskdesk doctor`: off (Never for
+ *  agents), waiting (for a key or a tool), asks (Asks you), registered or not registered (in ~/.claude.json). */
+export function connectorState(c, registered) {
+  const waitsFor = blockers(c)
+  const state = offForAgents(c) ? 'off' : waitsFor.length ? 'waiting' : asksFirst(c) ? 'asks' : registered ? 'registered' : 'not registered'
+  const text = { off: 'off for agents', waiting: `waits for: ${waitsFor.join(', ')}`, asks: 'asks you (through Dreamshift)', registered: 'registered', 'not registered': 'not registered (taskdesk apply)' }[state]
+  return { state, waitsFor, text }
+}
+
 /** Sets a connector's level and registers it again (or takes it out of Claude Code). Returns the new level. */
 export function setLevel(name, level, { load = loadConnectors, store = save, reg = register, unreg = unregister } = {}) {
   if (!LEVELS.includes(level)) throw new Error(`level: ${LEVELS.join(', ')}`)
@@ -421,11 +510,9 @@ export function setLevel(name, level, { load = loadConnectors, store = save, reg
  * Else the gateway would send that token to whatever is added under the name next.
  */
 function dropGatewayLogin(name, url) {
-  const file = path.join(CONFIG_DIR, 'gateway-logins.json')
-  const all = readJson(file, {})
-  if (!all[name] || (url && (all[name].serverUrl ?? '').replace(/\/+$/, '') === url.replace(/\/+$/, ''))) return
-  delete all[name]
-  writeJson(file, all)
+  const at = readJson(gatewayLogins(), {})[name]?.serverUrl
+  if (url && (at ?? '').replace(/\/+$/, '') === url.replace(/\/+$/, '')) return
+  moveEntry(gatewayLogins(), name, null)
 }
 
 export function removeConnector(name) {
@@ -434,13 +521,8 @@ export function removeConnector(name) {
   const existed = name in connectors
   delete connectors[name]
   save(connectors)
-  dropGatewayLogin(name)
-  if (prev?.recipe === 'ms365' && prev.env?.MS365_MCP_TOKEN_CACHE_PATH) {
-    const ownDir = path.join(CONFIG_DIR, 'ms365', name)
-    const cacheDir = path.dirname(expandKitPath(prev.env.MS365_MCP_TOKEN_CACHE_PATH))
-    const shared = Object.values(connectors).some(o => o.env?.MS365_MCP_TOKEN_CACHE_PATH && path.dirname(expandKitPath(o.env.MS365_MCP_TOKEN_CACHE_PATH)) === ownDir)
-    if (cacheDir === ownDir && !shared) fs.rmSync(ownDir, { recursive: true, force: true })
-  }
+  // Its sign-in, its limit and its kept tool list go too: a connector added later under the name is another one.
+  dropNameStores(name, prev, connectors)
   const gone = unregister(name) || existed
   for (const l of applyPluginServersQuietly()) console.log(l)
   return gone
@@ -541,9 +623,13 @@ export function gatewayHeaders(token, { url = serverMode(), live = readLive() } 
  * gateway also for connectors this kit runs itself (a fresh scheduled run, a folder rule), and the gateway only
  * takes its bearer key.
  */
-export function printHeaders(name, { gateway = false } = {}) {
+export function printHeaders(name, { gateway = false, gatewayPort = null } = {}) {
   if (gateway || viaGateway(loadConnectors()[name] ?? {})) {
     const token = getSecret(GATEWAY_TOKEN) ?? fail(`taskdesk: key ${GATEWAY_TOKEN} missing`, 3)
+    // On the server itself the gateway is this user's own (or root's systemd socket): the key never goes to a port
+    // another user holds (lib/loopowner.mjs).
+    const port = gatewayPort && !serverMode() ? gatewayPort() : null
+    if (port !== null && !ownListener(port)) fail(`taskdesk: 127.0.0.1:${port} is not your gateway right now (another user holds the port)`, 3)
     let headers
     try {
       headers = gatewayHeaders(token)
@@ -560,8 +646,6 @@ export function printHeaders(name, { gateway = false } = {}) {
 
 /** Per-connector file paths for Microsoft 365 (lib/providers/microsoft.mjs). */
 export { ms365Paths }
-
-const expandKitPath = v => String(v ?? '').replaceAll('${HOME}', HOME).replaceAll('${TASKDESK_KIT_HOME}', CONFIG_DIR)
 
 /** Saves `id` as the Microsoft app of ms365 connector `name` (its sign-in is bound to it from now on); returns it. */
 export function pinMs365Client(name, id) {

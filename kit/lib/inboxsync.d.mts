@@ -13,11 +13,12 @@ export type SendResult = { ok: boolean; messageId?: string; url?: string; to?: s
 export type ComposeInput = { connector?: string; account?: string; to: string; cc?: string; bcc?: string; subject?: string; text: string };
 export type ComposeResult = { ok: boolean; messageId?: string; threadId?: string; url?: string; to?: string[]; error?: string; unsupported?: boolean };
 export const MAX_RECIPIENTS: number;
+export function recipientsError(f: { to?: string; cc?: string; bcc?: string }): string | null;
 export function gmailNew(m: { to?: string; cc?: string; bcc?: string; subject?: string; text?: string }): { raw: string; mime: string; to: string[]; cc: string[]; bcc: string[] };
 export function composeMail(s: ComposeInput, opts?: { fetcher?: typeof fetch; dir?: string }): Promise<ComposeResult>;
 export function sendReply(s: SendInput, opts?: { fetcher?: typeof fetch; dir?: string }): Promise<SendResult>;
 export function gmailReply(th: unknown, me: string, text: string, to?: string, opts?: { mode?: 'reply' | 'all' | 'forward'; msg?: string; cc?: string; files?: { name: string; mime?: string; data: string }[] }): { raw: string; mime: string; to: string[]; cc: string[] };
-export function pickMessage(th: unknown, me: string, msg?: string): { id: string; payload?: unknown } | undefined;
+export function pickMessage(th: unknown, me: string, msg?: string, mode?: 'reply' | 'all' | 'forward'): { id: string; payload?: unknown } | undefined;
 export const MAX_FORWARD: number;
 export function uploadBody(threadId: string, mime: string): string;
 export function forwardBlock(m: unknown): string;

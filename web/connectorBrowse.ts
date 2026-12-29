@@ -2,6 +2,8 @@
 // GET /api/connectors/catalog answers, how the page names sources and sign-in kinds, how it groups results, and what
 // the connect form asks for. Everything here reads the entry's manifest data (source, auth, vars, accounts);
 // nothing names a service. The page is web/ConnectorCatalog.tsx; the iPhone and Android apps follow the same rules.
+import { decimalSep, shortCount } from "../kit/lib/count.mjs";
+import { accountName } from "../kit/lib/letters.mjs";
 
 /** One entry of the catalog, as the server answers it (server/connectorcatalog.ts `CatalogEntry`). */
 export type CatalogItem = {
@@ -152,16 +154,25 @@ export function groupResults(entries: CatalogItem[], searching: boolean): Result
   for (const e of entries) groups[SEARCH_ONLY_SOURCES.has(sourceOf(e)) ? 1 : 0].entries.push(e);
   return groups.filter((g) => g.entries.length);
 }
-/** Stars, short: 950, 1.2k, 34k (the person's locale). */
-export const starsText = (n: number, locale?: string) => new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }).format(n);
+/** Stars, short, the one rule of every count (kit/lib/count.mjs): 950, 1.2k, 34k (the person's decimal separator). */
+export const starsText = (n: number, locale?: string) => shortCount(n, { sep: decimalSep(locale) });
 /** Appends a next page, without an entry twice. */
 export const appendPage = (have: CatalogItem[], more: CatalogItem[]) => [...have, ...more.filter((m) => !have.some((h) => h.id === m.id))];
 
 /** What an entry's connect form asks for, from its manifest only. */
 export type FormSpec = { keys: CatalogKey[]; vars: CatalogVar[]; account: boolean; email: boolean; clientApp: boolean };
+/**
+ * Another account of a service that is connected already, the same for every connector (`accounts`: every connector
+ * with a sign-in, server/connectorcatalog.ts takesAccounts): the form asks for its short name, and Connect needs it.
+ * A first connector keeps the service's name and asks nothing more, Google and Microsoft too. Connect's 400 names the
+ * accounts it has (`missing.account`) for an entry that did not know it (a pasted address).
+ */
+export const accountRequired = (e: Pick<CatalogItem, "accounts" | "connected">) => e.accounts && e.connected.length > 0;
 export function formOf(e: CatalogItem): FormSpec {
-  return { keys: e.auth.keys, vars: e.vars, account: e.accounts, email: e.auth.kind === "account", clientApp: e.auth.kind === "oauth-app" };
+  return { keys: e.auth.keys, vars: e.vars, account: accountRequired(e), email: e.auth.kind === "account", clientApp: e.auth.kind === "oauth-app" };
 }
+/** The account name as Connect takes it: one rule with the server (kit/lib/letters.mjs). */
+export { accountName };
 /** Connect can go at once (one click, no form): nothing to fill in, and set up by Dreamshift or the team. An entry of a
  *  registry or an address opens its sheet first, so its source and "No guarantee" are read before it connects. */
 export function oneClick(e: CatalogItem): boolean {
@@ -188,7 +199,7 @@ export function connectBody(e: Pick<CatalogItem, "id">, v: FormValues): Record<s
   const vars = Object.fromEntries(Object.entries(v.vars).map(([k, x]) => [k, x.trim()]).filter(([, x]) => x));
   return {
     id: e.id,
-    ...(v.account.trim() ? { account: v.account.trim().toLowerCase() } : {}),
+    ...(accountName(v.account) ? { account: accountName(v.account) } : {}),
     ...(v.email.trim() ? { email: v.email.trim() } : {}),
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(Object.keys(vars).length ? { vars } : {}),
@@ -198,13 +209,14 @@ export function connectBody(e: Pick<CatalogItem, "id">, v: FormValues): Record<s
   };
 }
 /** What a 400 of Connect says is missing: key and value names, and the OAuth app's client id. */
-export type Missing = { keys: string[]; vars: string[]; clientId: boolean };
+/** `account`: the service is connected already as these names; another account needs a name of its own. */
+export type Missing = { keys: string[]; vars: string[]; clientId: boolean; account: string[] };
 export function missingOf(data: unknown): Missing | null {
   const m = data && typeof data === "object" ? (data as Record<string, unknown>).missing : null;
   if (!m || typeof m !== "object") return null;
   const o = m as Record<string, unknown>;
   const names = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === "string") : []);
-  return { keys: names(o.keys), vars: names(o.vars), clientId: o.clientId === true };
+  return { keys: names(o.keys), vars: names(o.vars), clientId: o.clientId === true, account: names(o.account) };
 }
 /** An entry for what Connect's plan named (a pasted address): its keys and values by name, its sign-in kind. */
 export function entryOfPlan(input: string, data: unknown): CatalogItem {
@@ -251,9 +263,15 @@ export const briefOf = (e: Pick<CatalogItem, "id" | "title">): BriefEntry => ({ 
 export type Look = { title: string; icon: string | null };
 /** Titles and icons by connector name, from catalog entries: every name in an entry's `added` or `connected` (google-work), then
  *  an entry's default name where no connected one took it. */
+/** A connector's title with its account, so two accounts of one service tell apart: linear-acme → "Linear · acme";
+ *  the service's own name (linear) is just its title. */
+export function accountTitle(e: Pick<CatalogItem, "name" | "title">, connector: string): string {
+  const pre = `${e.name}-`;
+  return connector !== e.name && connector.startsWith(pre) && connector.length > pre.length ? `${e.title} · ${connector.slice(pre.length)}` : e.title;
+}
 export function looksOf(entries: CatalogItem[]): Map<string, Look> {
   const m = new Map<string, Look>();
-  for (const e of entries) for (const n of e.added ?? e.connected) if (!m.has(n)) m.set(n, { title: e.title, icon: e.icon });
+  for (const e of entries) for (const n of e.added ?? e.connected) if (!m.has(n)) m.set(n, { title: accountTitle(e, n), icon: e.icon });
   for (const e of entries) if (!m.has(e.name)) m.set(e.name, { title: e.title, icon: e.icon });
   return m;
 }

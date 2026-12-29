@@ -6,12 +6,13 @@ import dns from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import { blocked, safeLookup } from '../mailimg.ts';
+import { safeLookup } from '../mailimg.ts';
 import { readKeyFor } from '../providers.ts';
 import { isMultiplayer } from '../people.ts';
-import { internalAddress } from '../netaddr.ts';
+import { blockedAddress, internalAddress } from '../netaddr.ts';
 import type { Cloud, CloudProvider } from './prefs.ts';
 import { openaiUrl } from './openaibase.ts';
+import { clip } from '../../shared/text/clip.ts';
 
 export const KEY_NAMES: Record<CloudProvider, string> = {
   openai: 'OPENAI_API_KEY',
@@ -64,11 +65,14 @@ export function cloudReady(c: Cloud | null, person: string | null | undefined): 
 }
 
 /** A custom endpoint's transcription address from what the person typed: the base (with or without /v1) or the
- *  whole path. Pure. */
+ *  whole path, which is used as typed. A base gets /v1 only when its path has no version yet (DeepInfra's base is
+ *  `…/v1/openai`); a query (`?api-version=…`) stays at the end. Pure. */
 export function customUrl(typed: string): string {
-  let base = typed.trim().replace(/\/+$/, '').replace(/\/audio\/transcriptions$/, '');
-  if (!/\/v1$/.test(base)) base += '/v1';
-  return `${base}/audio/transcriptions`;
+  const [, path = '', query = ''] = /^([^?#]*)(\?[^#]*)?/.exec(typed.trim()) ?? [];
+  const base = path.replace(/\/+$/, '');
+  if (/\/audio\/transcriptions$/.test(base)) return base + query;
+  const versioned = /\/v\d+(?:beta\d*)?(?:\/|$)/i.test(base.replace(/^[a-z]+:\/\/[^/]*/i, ''));
+  return `${base}${versioned ? '' : '/v1'}/audio/transcriptions${query}`;
 }
 
 /** The request for one provider. Pure (tested): the form fields each API takes, the person's words as key terms. */
@@ -130,8 +134,8 @@ export function cloudRequest(c: Cloud, key: string | null, wav: Buffer, language
 export async function checkCustomHost(url: string, shared = isMultiplayer(), lookup = (h: string) => dns.lookup(h, { all: true })): Promise<void> {
   if (!shared) return;
   const host = new URL(url).hostname.replace(/^\[|\]$/g, '');
-  // An address written as such gets no lookup at connection time (pinnedFetch): the stricter rule of mailimg.ts here.
-  if (net.isIP(host) && blocked(host)) throw new Error('Custom endpoint: on a shared server it must be a public address.');
+  // An address written as such gets no lookup at connection time (pinnedFetch): the stricter rule of mail images (netaddr.ts blockedAddress) here.
+  if (net.isIP(host) && blockedAddress(host)) throw new Error('Custom endpoint: on a shared server it must be a public address.');
   const all = await lookup(host).catch(() => []);
   if (!all.length) throw new Error(`Custom endpoint: ${host} was not found.`);
   if (all.some((a) => internalAddress(a.address))) throw new Error('Custom endpoint: on a shared server it must be a public address.');
@@ -178,7 +182,7 @@ export async function cloudTranscribe(c: Cloud, person: string | null | undefine
   if (custom) await checkCustomHost(url);
   // A custom address's answer stays out of the error.
   const res = await speechFetch(url, init, custom, opts.signal ? AbortSignal.any([AbortSignal.timeout(90_000), opts.signal]) : AbortSignal.timeout(90_000));
-  if (!res.ok) throw new Error(`${CLOUD_LABELS[c.provider]} ${res.status}${custom ? '' : `: ${(await res.text()).slice(0, 200)}`}`);
+  if (!res.ok) throw new Error(`${CLOUD_LABELS[c.provider]} ${res.status}${custom ? '' : `: ${clip(await res.text(), 200)}`}`);
   return cloudText(c.provider, await res.json()).replace(/\s+/g, ' ').trim();
 }
 

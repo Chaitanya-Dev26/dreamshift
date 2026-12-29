@@ -58,6 +58,30 @@ final class PhoneConnectionUITests: XCTestCase {
         XCTAssertTrue(waitGone(back, 5), "the swipe from the left edge did not close the chat")
     }
 
+    /// Settings › To-dos › a group: a name typed but not confirmed with Return stays when a colour is picked, and is
+    /// saved when the page is left (TodoGroupView in TodoSettings.swift).
+    func testTypedGroupNameStaysWhenColourIsPicked() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demoApp", "1", "-demoSettings", "1", "-demoTodos", "1"]
+        app.launch()
+        let group = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Company")).firstMatch
+        XCTAssertTrue(group.waitForExistence(timeout: 20))
+        group.tap()
+        let name = app.textFields.firstMatch
+        XCTAssertTrue(name.waitForExistence(timeout: 10))
+        name.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        name.typeText(" Berlin")
+        XCTAssertEqual(name.value as? String, "Company Berlin")
+        let colour = app.buttons["Colour #16a34a"]
+        colour.tap()
+        let picked = expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: colour)
+        wait(for: [picked], timeout: 10)
+        XCTAssertEqual(name.value as? String, "Company Berlin", "picking a colour threw away the typed name")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Company Berlin")).firstMatch.waitForExistence(timeout: 10),
+                      "the typed name was not saved when the page was left")
+    }
+
     private func edgeSwipe(_ app: XCUIApplication) {
         let w = app.windows.firstMatch
         let a = w.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).withOffset(CGVector(dx: 2, dy: 0))

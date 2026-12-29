@@ -4,52 +4,7 @@ import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { APP_ID, BUNDLE_NAME, helperId, helperName, helperPlistEdits, infoPlistEdits, localizedNames, isMachO, mergePlan, outName, cpusOf, hostArch, ARCHS, LOGINS_BUNDLE, LOGINS_ID, loginsInfoPlist } from './desktop-mac.mjs';
-
-const buf = (n) => {
-  const b = Buffer.alloc(4);
-  b.writeUInt32BE(n);
-  return b;
-};
-
-test('isMachO: thin and fat Mach-O in either byte order; not scripts or short files', () => {
-  for (const n of [0xfeedfacf, 0xcffaedfe, 0xfeedface, 0xcefaedfe, 0xcafebabe, 0xbebafeca]) assert.equal(isMachO(buf(n)), true, n.toString(16));
-  assert.equal(isMachO(Buffer.from('#!/b')), false);
-  assert.equal(isMachO(Buffer.from([0xfe, 0xed])), false);
-  assert.equal(isMachO(null), false);
-});
-
-test('mergePlan: equal files stay, two Mach-O files are joined, x64-only entries are added once', () => {
-  const f = (hash, macho = false) => ({ kind: 'file', hash, macho });
-  const arm = {
-    'Contents/Info.plist': f('p'),
-    'Contents/MacOS/Electron': f('a1', true),
-    'Contents/Frameworks/E.framework/E': f('a2', true),
-    'Contents/Resources/only-arm.txt': f('x'),
-    'Contents/Frameworks/E.framework/Current': { kind: 'link', target: 'Versions/A' },
-  };
-  const x64 = {
-    'Contents/Info.plist': f('p'),
-    'Contents/MacOS/Electron': f('b1', true),
-    'Contents/Frameworks/E.framework/E': f('b2', true),
-    'Contents/Frameworks/E.framework/Current': { kind: 'link', target: 'Versions/A' },
-    'Contents/Resources/x64': { kind: 'dir' },
-    'Contents/Resources/x64/a.bin': f('z'),
-    'Contents/Resources/x64/b.bin': f('y'),
-    'Contents/Resources/only-x64.txt': f('w'),
-  };
-  assert.deepEqual(mergePlan(arm, x64), {
-    lipo: ['Contents/Frameworks/E.framework/E', 'Contents/MacOS/Electron'],
-    add: ['Contents/Resources/only-x64.txt', 'Contents/Resources/x64'],
-    conflicts: [],
-  });
-});
-
-test('mergePlan: differing plain files, links or kinds are conflicts', () => {
-  const arm = { a: { kind: 'file', hash: '1', macho: false }, l: { kind: 'link', target: 'x' }, k: { kind: 'dir' }, m: { kind: 'file', hash: '1', macho: true } };
-  const x64 = { a: { kind: 'file', hash: '2', macho: false }, l: { kind: 'link', target: 'y' }, k: { kind: 'file', hash: '1' }, m: { kind: 'file', hash: '2', macho: false } };
-  assert.deepEqual(mergePlan(arm, x64).conflicts, ['a', 'k', 'l', 'm']);
-});
+import { APP_ID, BUNDLE_NAME, helperId, helperName, helperPlistEdits, infoPlistEdits, localizedNames, outName, hostArch, ARCHS, LOGINS_BUNDLE, LOGINS_ID, loginsInfoPlist } from './desktop-mac.mjs';
 
 test('helperName and helperId: Electron Helper apps become Taskdesk Helper apps', () => {
   assert.equal(helperName('Electron Helper.app'), 'Taskdesk Helper.app');
@@ -80,9 +35,12 @@ test('infoPlistEdits: the main executable is Taskdesk (the release checks it wit
   // Shown as Dreamshift; CFBundleName stays Taskdesk: Electron finds its helpers by it (unlocalized).
   assert.equal(e.CFBundleName.v, 'Taskdesk');
   // The unlocalized CFBundleDisplayName is the file's name (Taskdesk.app): with any other value Finder ignores the
-  // localized name and shows the file name, "Taskdesk" (#5341). Dreamshift comes from InfoPlist.strings only.
+  // localized name and shows the file name, "Taskdesk" (#5341). Dreamshift comes from InfoPlist.strings only, and
+  // CFBundleAlternateNames puts it into Spotlight's kMDItemAlternateNames unlocalized.
   assert.equal(e.CFBundleDisplayName.v, BUNDLE_NAME);
   assert.equal(e.CFBundleExecutable.v, BUNDLE_NAME);
+  assert.deepEqual(JSON.parse(e.CFBundleAlternateNames.v), ['Dreamshift']);
+  assert.equal(e.CFBundleAlternateNames.t, 'json');
   assert.equal(e.LSHasLocalizedDisplayName.v, 'YES');
   assert.equal(localizedNames(), '"CFBundleName" = "Dreamshift";\n"CFBundleDisplayName" = "Dreamshift";\n');
 });
@@ -96,15 +54,10 @@ test('helperPlistEdits: each helper is named after its bundle', () => {
 });
 
 test('outName: the app sits at depth 2 of the output, not under a folder named mac (scripts/mac-sign.mjs finds it)', () => {
-  assert.deepEqual(ARCHS.map(outName), ['Taskdesk-darwin-arm64', 'Taskdesk-darwin-x64', 'Taskdesk-darwin-universal']);
+  assert.deepEqual(ARCHS.map(outName), ['Taskdesk-darwin-arm64', 'Taskdesk-darwin-x64']);
   for (const a of ARCHS) assert.notEqual(outName(a), 'mac');
   assert.throws(() => outName('ppc'), /Unknown Mac architecture/);
-});
-
-test('cpusOf: one arch builds only that arch, universal both (arm64 first: it is the lipo base)', () => {
-  assert.deepEqual(cpusOf('arm64'), ['arm64']);
-  assert.deepEqual(cpusOf('x64'), ['x64']);
-  assert.deepEqual(cpusOf('universal'), ['arm64', 'x64']);
+  assert.throws(() => outName('universal'), /Unknown Mac architecture/, 'the universal bridge ended on 2026-12-20');
 });
 
 test('hostArch: this Mac\'s own CPU', () => {
@@ -121,23 +74,18 @@ test('the logins helper bundle: its own id, its executable, no Dock icon', () =>
   assert.match(loginsInfoPlist('1.2.3<x>'), /<string>1\.2\.3x<\/string>/);
 });
 
-// The bash the test runs install.sh's own line in: on Windows, WSL's bash has neither this checkout's path nor its
-// node, but Git Bash has both.
-const BASH = process.platform === 'win32'
-  ? ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe'].find((p) => fs.existsSync(p))
-  : 'bash';
-
-test('scripts/install.sh names the app like the release build: Taskdesk unlocalized, Dreamshift in InfoPlist.strings', { skip: !BASH ? 'no bash to run the line' : false }, () => {
+test('scripts/install.sh names the app like the release build: Taskdesk unlocalized, Dreamshift in InfoPlist.strings', { skip: process.platform === 'win32' ? 'install.sh is the Mac installer' : false }, () => {
   const root = path.join(import.meta.dirname, '..');
   const sh = fs.readFileSync(path.join(root, 'scripts/install.sh'), 'utf8');
   // The file is Taskdesk.app, so the unlocalized names stay Taskdesk, or Finder shows "Taskdesk" (#5346).
   assert.match(sh, /PlistBuddy -c "Set :CFBundleName Taskdesk" -c "Set :CFBundleDisplayName Taskdesk"/);
   assert.doesNotMatch(sh, /Set :CFBundle(Display)?Name Dreamshift/);
+  assert.match(sh, /Add :CFBundleAlternateNames array" -c "Add :CFBundleAlternateNames:0 string Dreamshift"/);
   assert.match(sh, /LSHasLocalizedDisplayName bool true/);
   // Every .lproj gets the release build's InfoPlist.strings: run install.sh's own line and compare.
   const line = sh.split('\n').find((l) => l.trim().startsWith('NAMES="$(node'));
   assert.ok(line, 'install.sh writes InfoPlist.strings from localizedNames');
   assert.match(sh, /for L in "\$STAGE"\/Contents\/Resources\/\*\.lproj; do .*printf '%s\\n' "\$NAMES" > "\$L\/InfoPlist\.strings"/);
-  const out = execFileSync(BASH, ['-c', `${line.trim()}; printf '%s\\n' "$NAMES"`], { cwd: root, encoding: 'utf8' });
+  const out = execFileSync('bash', ['-c', `${line.trim()}; printf '%s\\n' "$NAMES"`], { cwd: root, encoding: 'utf8' });
   assert.equal(out, localizedNames());
 });

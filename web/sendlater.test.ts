@@ -2,7 +2,7 @@
 // reminders that end on a reply.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cancelInFlight, cleanRemind, cleanSendAt, cleanZone, DAY, dueSends, followUpStep, givenBackText, HOUR, LATE_MAX, noReplyFirst, noReplyIds, partsIn, pruneItems, remindAt, restoreOnScheduleUndo, scheduledList, scheduledOf, secondsLeft, sendLaterPresets, tooLate, undoSecondsOf, zonedTime, type FollowUp, type OutItem } from "./sendlater.ts";
+import { cancelInFlight, cleanRemind, cleanSendAt, cleanZone, DAY, dueSends, followUpStep, givenBackText, HOUR, LATE_MAX, noReplyFirst, noReplyIds, partsIn, pruneItems, remindAt, replyComposeOf, restoreOnScheduleUndo, scheduledList, scheduledOf, secondsLeft, sendLaterPresets, tooLate, undoSecondsOf, zonedTime, type FollowUp, type OutItem } from "./sendlater.ts";
 
 const item = (over: Partial<OutItem>): OutItem => ({ id: "k1234567", kind: "reply", thread: "t1", source: "s1", body: { text: "hi" }, createdAt: 0, sendAt: 10_000, undo: true, state: "waiting", ...over });
 
@@ -132,6 +132,9 @@ test("send keys: one per attempt, kept after a lost answer, new after an answer 
   assert.equal(isNetworkError(new Error("HTTP 502")), true, "a proxy's bare 502: the service may have it");
   assert.equal(isNetworkError(new Error("The conversation is gone.")), false);
   assert.equal(isNetworkError(new Error("HTTP 400")), false);
+  // Every try of the request rule got no answer (api.ts): the service may have the send.
+  const { LostError } = await import("./connection.ts");
+  assert.equal(isNetworkError(new LostError("Failed to fetch", "noAnswer")), true);
 });
 
 test("a late answer for one mail leaves the next mail's retry key alone", async () => {
@@ -211,6 +214,12 @@ test("outbox retention keeps recently finished sends regardless of when they wer
   const ids = pruneItems([recent, cancelled, sending, ...old], now).map((entry) => entry.id);
   assert.equal(ids.length, 501);
   assert.deepEqual(ids.slice(0, 3), ["recent", "sending", "older-1"]);
+});
+
+test("editing a saved forward keeps the attachment selection, including none", () => {
+  const body = { mode: "forward" as const, msg: "original-message", to: "reader@example.com" };
+  assert.deepEqual(replyComposeOf({ ...body, files: [0] }).files, [0]);
+  assert.deepEqual(replyComposeOf({ ...body, files: [] }).files, []);
 });
 
 test("Undo of Send later gives a new mail back without replacing a newer draft", () => {

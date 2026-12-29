@@ -12,6 +12,7 @@ import { api, type MeshDevice, type PairedMacRow, type Place } from "./api.ts";
 import { computerLabel } from "./device.ts";
 import { ENV_EVENT, takeEnvironmentsAction } from "./envaction.ts";
 import { usePlaces } from "./Places.tsx";
+import { useAfterUndo } from "./useAfterUndo.ts";
 import { actionsFor, envDevices, fitView, GROUPS, layoutMap, placeSaveBody, removeTarget, zoomAt, type EnvAction, type EnvDevice, type EnvKind, type MapLayout, type View } from "./envmap.ts";
 import { JoinBox, useMeshJoin, useMeshShares, useMeshSsh } from "./Network.tsx";
 import { SetAdvanced } from "./Settings.tsx";
@@ -23,8 +24,8 @@ import { agoText } from "./ago.ts";
 import { ariaKeys } from "./keys.ts";
 import { keyAway, Embedded, Surface } from "./surface.tsx";
 import { useConfirm } from "./ConfirmDialog.tsx";
-import { isTyping, inOverlay } from "./typing.ts";
-import { serverText, useT, useTN } from "./i18n.ts";
+import { isTyping, inOverlay, escUsed } from "./typing.ts";
+import { serverText, useT, useTN, plural } from "./i18n.ts";
 import { Badge, Button, Card, CloseX, Dot, IconButton, Kbd, Notice, Skeleton, SkeletonRows } from "./ui.tsx";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogOverlay, DialogPortal, DialogTitle } from "./components/ui/dialog.tsx";
 import { Input } from "./components/ui/input.tsx";
@@ -61,6 +62,8 @@ export function EnvironmentsPage({ flash, servers, mesh, places: placesOn, serve
   const tn = useTN();
   const admin = amAdmin();
   const { places, reload, setPlaces } = usePlaces();
+  // Z of a place added (the undo table's step): the list reads again.
+  useAfterUndo("places", () => reload(true));
   const [meshDevices, setMeshDevices] = useState<MeshDevice[]>([]);
   const [macs, setMacs] = useState<PairedMacRow[]>([]);
   // The map and the list wait for all three reads (places, network devices, paired computers), so phones and
@@ -388,7 +391,7 @@ function SshForm({ onClose, onAdded }: { onClose: () => void; onAdded: (p: Place
     <div
       className="mgroup env-add-box"
       onKeyDown={(e) => {
-        if (e.key === "Escape") (e.preventDefault(), e.stopPropagation(), onClose());
+        if (e.key === "Escape") (escUsed(e), onClose());
         else if (e.key === "Enter") (e.preventDefault(), void submit());
       }}
     >
@@ -431,7 +434,7 @@ function StateBadge({ d }: { d: EnvDevice }) {
     return (
       <Badge tone="ok">
         <Dot tone="ok" size="sm" pulse />
-        {d.tasks === 1 ? tr("Working · 1 chat") : tr("Working · {n} chats", { n: d.tasks })}
+        {plural("Working · 1 chat", "Working · {n} chats", d.tasks)}
       </Badge>
     );
   if (d.state === "online") return <Badge>{tr("Online")}</Badge>;
@@ -740,7 +743,7 @@ function EnvMap({ devices, sel, onSel, onFull, full = false }: { devices: EnvDev
       const i = sel ? order.indexOf(sel) : -1;
       onSel(order[Math.min(order.length - 1, Math.max(0, i + step))] ?? null);
     } else if (e.key === "Escape" && sel && !full) {
-      e.stopPropagation();
+      escUsed(e);
       onSel(null);
     } else return;
     e.preventDefault();
@@ -802,10 +805,10 @@ function EnvMap({ devices, sel, onSel, onFull, full = false }: { devices: EnvDev
               const d = byId.get(id);
               if (!d) return null;
               const name = d.me ? tr("This device") : d.name;
-              const working = d.tasks === 1 ? tr("Working · 1 chat") : tr("Working · {n} chats", { n: d.tasks });
+              const working = plural("Working · 1 chat", "Working · {n} chats", d.tasks);
               const sub = d.me ? (d.netName ?? (d.name !== name ? d.name : "")) : d.state === "working" ? working : d.state === "online" ? tr("Online") : tr("Offline");
               const visibleSub = !wide && !d.me && d.state === "working"
-                ? (d.tasks === 1 ? tr("1 chat") : tr("{n} chats", { n: d.tasks }))
+                ? plural("1 chat", "{n} chats", d.tasks)
                 : sub;
               return (
                 <Card
@@ -852,8 +855,7 @@ function FullMap({ onClose, children }: { onClose: () => void; children: ReactNo
         tabIndex={-1}
         onKeyDown={(e) => {
           if (e.key === "Escape" && !inOverlay(e.nativeEvent)) {
-            e.preventDefault();
-            e.stopPropagation();
+            escUsed(e);
             onClose();
           }
         }}

@@ -74,6 +74,36 @@ test('joinLink: Meet, a conference add-on, then a Zoom, Teams or Webex link in t
   assert.equal(joinKind('https://example.com'), null);
 });
 
+test('joinLink: Chinese punctuation and the text after it stay outside the meeting link', () => {
+  const meet = 'https://meet.google.com/abc-defg-hij';
+  const zoom = 'https://us02web.zoom.us/j/123456?pwd=a%2Bb&lang=zh';
+  assert.equal(joinLink({ location: `线上会议（${meet}）` })?.url, meet);
+  assert.equal(joinLink({ urls: [`${meet}。`] })?.url, meet);
+  assert.equal(joinLink({ location: `请加入：${zoom}，稍后开始` })?.url, zoom);
+  assert.equal(joinLink({ urls: [`${meet}（备用）`] })?.url, meet);
+});
+
+test('joinLink: Amharic punctuation after a meeting link stays outside it', () => {
+  const meet = 'https://meet.google.com/abc-defg-hij';
+  assert.equal(joinLink({ location: `ስብሰባ ${meet}።` })?.url, meet);
+});
+
+test('joinLink: Hindi, Urdu and Arabic punctuation after a meeting link stays outside it', () => {
+  const meet = 'https://meet.google.com/abc-defg-hij';
+  for (const mark of ['\u0964', '\u0965', '\u06d4', '\u060c', '\u061b', '\u061f']) {
+    assert.equal(joinLink({ location: `मीटिंग ${meet}${mark}` })?.url, meet);
+    assert.equal(joinLink({ urls: [`${meet}${mark}`] })?.url, meet);
+  }
+});
+
+test('joinLink: accept mixed-case HTTPS in locations and descriptions without changing the URL', () => {
+  const url = 'HTTPS://us02web.zoom.us/j/123456789?pwd=AbC';
+  assert.deepEqual(joinLink({ location: `Room 2: ${url}.` }), { url, kind: 'zoom' });
+  const meet = 'HtTpS://meet.google.com/abc-defg-hij';
+  assert.deepEqual(joinLink({ urls: [meet] }), { url: meet, kind: 'meet' });
+  assert.equal(joinLink({ location: 'HTTP://zoom.us/j/123456789' }), undefined);
+});
+
 test('joinLink: a link in the description that ends a sentence opens without the full stop or comma after it', () => {
   // The kit passes the description's links on as they stand in the text (kit/lib/inboxsync.mjs urlsOf).
   assert.deepEqual(joinLink({ urls: ['https://meet.google.com/abc-defg-hij,'] }), { url: 'https://meet.google.com/abc-defg-hij', kind: 'meet' });
@@ -117,6 +147,38 @@ test('mergeAgenda: the day only, all-day first, then by start; the same meeting 
   assert.equal(onDay(ev('x', at(23), at(26)), dayRange('2026-12-12', 'UTC')), true);
   assert.equal(onDay(ev('y', day[1], day[1]), day), false);
   assert.equal(onDay(ev('z', day[0], day[0]), day), true);
+});
+
+test('mergeAgenda shows a non-declined copy when another account declined the same invite', () => {
+  const day = dayRange('2026-12-11', 'UTC');
+  const from = day[0] + 9 * H;
+  const to = from + H;
+  const declined = ev('work:review', from, to, { title: 'Review', iCalUID: 'review@example.com', declined: true });
+  const current = ev('home:review', from, to, { title: 'Review', iCalUID: 'review@example.com' });
+  const differentInvite = ev('work:other', from, to, { title: 'Review', iCalUID: 'other@example.com', declined: true });
+  assert.deepEqual(mergeAgenda([[declined, differentInvite], [current]], day), [current, differentInvite]);
+  assert.deepEqual(mergeAgenda([[current], [declined]], day), [current]);
+  assert.deepEqual(mergeAgenda([[declined]], day), [declined]);
+});
+
+test('mergeAgenda keeps the Join link when only one copy of an invite has it', () => {
+  const day = dayRange('2026-12-11', 'UTC');
+  const plain = ev('work:a', day[0], day[0] + H, { iCalUID: 'invite' });
+  const linked = { ...plain, id: 'home:a', source: 'home', join: { kind: 'meet' as const, url: 'https://meet.google.com/abc-defg-hij' } };
+  for (const lists of [[[plain], [linked]], [[linked], [plain]]]) {
+    assert.deepEqual(mergeAgenda(lists, day).map((e) => e.join), [linked.join]);
+  }
+});
+
+test('mergeAgenda keeps the Join link when the declined copy has it', () => {
+  const day = dayRange('2026-12-11', 'UTC');
+  const join = { kind: 'meet' as const, url: 'https://meet.google.com/abc-defg-hij' };
+  const declined = ev('work:a', day[0], day[0] + H, { iCalUID: 'invite', declined: true, join });
+  const accepted = ev('home:a', day[0], day[0] + H, { iCalUID: 'invite' });
+  for (const lists of [[[declined], [accepted]], [[accepted], [declined]]]) {
+    const out = mergeAgenda(lists, day);
+    assert.deepEqual(out.map((e) => [e.id, e.declined ?? false, e.join]), [['home:a', false, join]]);
+  }
 });
 
 test('mergeAgenda keeps separate events with the same title and time in one account', () => {
@@ -191,4 +253,11 @@ test('dayRange assigns both occurrences of midnight to the day that starts there
     assert.equal(onDay({ start, end: start }, previous), false);
     assert.equal(onDay({ start, end: start }, day), true);
   }
+});
+
+test('joinLink skips a Webex help article before the meeting link', () => {
+  const help = 'https://help.webex.com/en-us/article/abc';
+  const meeting = 'https://acme.webex.com/meet/jane';
+  assert.deepEqual(joinLink({ urls: [help, meeting] }), { url: meeting, kind: 'webex' });
+  assert.equal(joinLink({ location: help }), undefined);
 });

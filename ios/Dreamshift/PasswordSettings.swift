@@ -38,6 +38,7 @@ struct PwOverview: Decodable {
     var toSetUp: [ToSetUp]?
     var anyComputer: Bool?
     var connected: [Connected]?
+    /// COMPAT-UNTIL 2027-07-12: older servers without connect guides (server/pwguides.ts)
     /// How to connect each password manager, step by step (server/pwguides.ts); nil on an older server.
     var connectGuides: PwConnectGuides?
 }
@@ -56,12 +57,44 @@ struct PwConnectGuide: Decodable {
 
 /// "Step by step" as a closed section of a Connect sheet: what you need, the steps in their order, what goes wrong.
 /// Loads the guide from GET /api/passwords (shimmer while it loads); nothing when the server has none.
+/// Launch arguments of the Connect sheets' simulator shots (scripts/ios-shots.sh pwguide).
+enum DemoShot {
+    /// `-demoPwAnchor top|center|bottom`: where the Connect sheet's form scrolls to in the open Step by step (it is at the end).
+    static var pwAnchor: UnitPoint? {
+        switch UserDefaults.standard.string(forKey: "demoPwAnchor") {
+        case "top": return .top
+        case "center": return .center
+        case "bottom": return .bottom
+        default: return nil
+        }
+    }
+}
+
+/// Scrolls a Connect sheet's form to the open Step by step (`DemoShot.pwAnchor`), once it has loaded.
+private struct DemoPwScroll: ViewModifier {
+    func body(content: Content) -> some View {
+        ScrollViewReader { proxy in
+            content.task {
+                guard let anchor = DemoShot.pwAnchor else { return }
+                try? await Task.sleep(for: .seconds(3))
+                proxy.scrollTo(ConnectGuideSection.bodyId, anchor: anchor)
+            }
+        }
+    }
+}
+
+extension View {
+    func demoPwScroll() -> some View { modifier(DemoPwScroll()) }
+}
+
 struct ConnectGuideSection: View {
+    static let bodyId = "connect-guide-body"
     @EnvironmentObject var store: Store
     let manager: String
     @State private var guide: PwConnectGuide?
     @State private var loading = true
-    @State private var open = false
+    /// `-demoPwGuide 1` (simulator shots, scripts/ios-shots.sh pwguide): open from the start.
+    @State private var open = UserDefaults.standard.bool(forKey: "demoPwGuide")
 
     var body: some View {
         Group {
@@ -84,6 +117,7 @@ struct ConnectGuideSection: View {
                         }
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.vertical, 4)
+                        .id(Self.bodyId)
                     }
                 }
             }
@@ -180,10 +214,12 @@ struct OwnVaultsSection: View {
         return HStack(spacing: 4) {
             IconColWho(name: v.name, sub: v.from?.error, bad: true)
             HStack(spacing: 0) {
-                NumCell(n: count("login"), symbol: "key", tip: count("login") == 1 ? tr("1 login") : tr("{n} logins", ["n": count("login")]), width: 30)
-                NumCell(n: count("card"), symbol: "creditcard", tip: count("card") == 1 ? tr("1 card") : tr("{n} cards", ["n": count("card")]), width: 28)
-                NumCell(n: count("passkey"), symbol: "person.badge.key", tip: count("passkey") == 1 ? tr("1 passkey") : tr("{n} passkeys", ["n": count("passkey")]), width: 28)
-                NumCell(n: count("note"), symbol: "note.text", tip: count("note") == 1 ? tr("1 note") : tr("{n} notes", ["n": count("note")]), width: 28)
+                // A vault with only keys for programs shows how many, never as an empty one.
+                if v.onlyKeys { NumCell(n: v.secrets ?? 0, symbol: "key", tip: plural("1 key or connector sign-in", "{n} keys or connector sign-ins", v.secrets ?? 0), width: 30) }
+                else { NumCell(n: count("login"), symbol: "key", tip: plural("1 login", "{n} logins", count("login")), width: 30) }
+                NumCell(n: count("card"), symbol: "creditcard", tip: plural("1 card", "{n} cards", count("card")), width: 28)
+                NumCell(n: count("passkey"), symbol: "person.badge.key", tip: plural("1 passkey", "{n} passkeys", count("passkey")), width: 28)
+                NumCell(n: count("note"), symbol: "note.text", tip: plural("1 note", "{n} notes", count("note")), width: 28)
                 if v.from?.sync == true {
                     let failed = v.from?.error != nil
                     IconCell(symbol: failed ? "exclamationmark.triangle" : "arrow.clockwise",
@@ -478,7 +514,7 @@ struct PwDevicesSection: View {
                 Button { Task { await share(c) } } label: {
                     if busy == "share-" + c.publicKey {
                         Text(tr("Waiting for {host}…", ["host": c.shown])).shimmer()
-                    } else { Text(c.toShare == 1 ? tr("Give phone 1 vault") : tr("Give phone {n} vaults", ["n": c.toShare])) }
+                    } else { Text(plural("Give phone 1 vault", "Give phone {n} vaults", c.toShare)) }
                 }
                 .disabled(busy != nil || !c.online)
         }), cells: {
@@ -600,7 +636,7 @@ struct PwCopyInSection: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(v.name) ← \(free.first { $0.slug == v.from?.vault }?.name ?? v.from?.vault ?? "")").font(.subheadline) // i18n-ignore
                         if let e = v.from?.error { Text(e).font(.caption).foregroundStyle(.red) } else if let at = v.from?.at {
-                            Text(tr("last copied {when}", ["when": Date(timeIntervalSince1970: at / 1000).formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(L10n.shared.locale))])).font(.caption).foregroundStyle(.secondary)
+                            Text(tr("last copied {when}", ["when": DateText.stamp(Date(timeIntervalSince1970: at / 1000))])).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     Spacer()

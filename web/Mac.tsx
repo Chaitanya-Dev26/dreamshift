@@ -13,9 +13,9 @@ import { CloseButton, Surface, keyAway } from './surface.tsx';
 import { RowMenu, rowMenuOpen } from './RowMenu.tsx';
 import { clientOs, computerLabel, computerName } from "./device.ts";
 import { approvalWays, approvalKey } from "./approvalways.ts";
-import { inOverlay, isTyping } from './typing.ts';
+import { inOverlay, isTyping, escUsed } from './typing.ts';
 import { Badge, Dot, Notice, Segmented, Select, SetRowsSkeleton, Skeleton, Switch, Kbd, Shimmer } from "./ui.tsx";
-import { getLang, t, useT, useTN } from './i18n.ts';
+import { getLang, t, useT, useTN, plural } from './i18n.ts';
 import { buttonClass } from './ui/classes.ts';
 import { Button as UiButton } from "./components/ui/button.tsx";
 import { Input } from "./components/ui/input.tsx";
@@ -23,6 +23,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./component
 import { Label } from "./components/ui/label.tsx";
 import { SetGroup, SetRow, SetSwitch } from "./Settings.tsx";
 import { LiveAccesses } from "./LiveAccess.tsx";
+import { plainInput } from "./textin.ts";
 
 /** A paired computer's platform as an icon before its name, its word in the tooltip (translated at render). */
 const PLATFORM_ICON: Record<"mac" | "windows" | "linux", ReactNode> = { mac: <I.apple />, windows: <I.windows />, linux: <I.monitor /> };
@@ -339,7 +340,7 @@ function ChromeBridgeRow({ online }: { online: boolean }) {
 
   const connected = !!st?.connected;
   const reading = st === null && !failed;
-  const tabLabel = st?.tabCount != null ? tr(st.tabCount === 1 ? "{n} tab" : "{n} tabs", { n: st.tabCount }) : "";
+  const tabLabel = st?.tabCount != null ? plural("{n} tab", "{n} tabs", st.tabCount) : "";
   const claimLabel = st?.claims.length ? tr("{n} in use", { n: st.claims.length }) : "";
   const badgeText = connected ? [tr("Connected"), tabLabel, claimLabel].filter(Boolean).join(" · ") : tr("Not connected");
   const tip = connected
@@ -376,6 +377,7 @@ function ChromeBridgeRow({ online }: { online: boolean }) {
         <RowMenu label={tr("Your Chrome")} items={menuItems} />
         {busy && connected && <Shimmer className="small">{tr("Working…")}</Shimmer>}
       </div>
+      {/* COMPAT-UNTIL 2027-07-06: Chrome extensions from the old Web Store listing (legacyExtension) */}
       {connected && st?.legacyExtension && (
         <div className="mrow-note">
           {tr("Dreamshift for Chrome moved to a new Chrome Web Store listing. This one gets no more updates: install the new one, then connect it and remove the old one in chrome://extensions.")}{" "}
@@ -675,7 +677,7 @@ export function MacCmd({
 
 /** How long one Touch ID approval on the computer lasts (native/macguard.swift's list). */
 const GUARD_WINDOWS = [0, 15, 60, 120, 240, 480, 1440];
-const windowLabel = (m: number, tr: ReturnType<typeof useT>) => (m === 0 ? tr("Only this step") : m < 60 ? tr("{n} minutes", { n: m }) : m === 60 ? tr("1 hour") : tr("{n} hours", { n: m / 60 }));
+const windowLabel = (m: number, tr: ReturnType<typeof useT>) => (m === 0 ? tr("Only this step") : m < 60 ? tr("{n} minutes", { n: m }) : plural("1 hour", "{n} hours", m / 60, undefined, tr));
 
 /** The Computer guard, a setting of the Mac: switched there, each time with Touch ID (the server only asks). */
 function MacGuard({ guard, online }: { guard: MacGuardState | null; online: boolean }) {
@@ -798,6 +800,7 @@ export function MacDialog({ onClose, onImport, top, thisComputer }: { onClose: (
   }, [onClose]);
 
   const real = mac?.side === "server" ? mac : null;
+  // COMPAT-UNTIL 2027-07-12: older servers that send only `paired` and `pending` (one row)
   // Several Macs can be paired; an older server sends only `paired` (one row).
   const rows = real ? (real.macs ?? (real.paired ? [{ ...real.paired, primary: true, online: real.online, host: real.host, since: real.since }] : [])).filter((m) => over.unpaired !== "*" && m.id !== over.unpaired) : [];
   const waiting = real ? (real.pendingList ?? (real.pending ? [real.pending] : [])).filter((p) => p.id !== over.pendingGone) : [];
@@ -1052,8 +1055,10 @@ export const closingText = (r: { moving: number; working: number }, cw: string) 
   r.moving === 0
     ? t("No chat runs on your {cw}: close it whenever you like.", { cw: t(cw) })
     : !r.working
-      ? t(r.moving === 1 ? "Moving 1 chat to this server." : "Moving {n} chats to this server.", { n: r.moving })
-      : t(r.working === 1 ? (r.moving === 1 ? "Moving 1 chat to this server: the working one finishes its step, pushes and goes on here (up to a minute)." : "Moving {n} chats to this server: the working one finishes its step, pushes and goes on here (up to a minute).") : "Moving {n} chats to this server: the {w} working ones finish their step, pushes and goes on here (up to a minute).", { n: r.moving, w: r.working });
+      ? plural("Moving 1 chat to this server.", "Moving {n} chats to this server.", r.moving)
+      : r.working === 1
+        ? plural("Moving 1 chat to this server: the working one finishes its step, pushes and goes on here (up to a minute).", "Moving {n} chats to this server: the working one finishes its step, pushes and goes on here (up to a minute).", r.moving)
+        : t("Moving {n} chats to this server: the {w} working ones finish their step, pushes and goes on here (up to a minute).", { n: r.moving, w: r.working });
 
 /** "I'm closing my computer" (server/closing.ts): every task there moves to this server. C. */
 function ClosingRow({ cw }: { cw: string }) {
@@ -1249,11 +1254,12 @@ function UseMacRow({ cw }: { cw: string }) {
                   inputMode="numeric"
                   aria-label={tr("Chats on my {cw} at once", { cw: tr(cw) })}
                   value={draft}
-                  onChange={(e) => setDraft(e.target.value.replace(/\D+/g, "").slice(0, 3))}
+                  onChange={(e) => setDraft(plainInput(e.target.value).replace(/\D+/g, "").slice(0, 3))}
                   onBlur={commitDraft}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") e.currentTarget.blur();
                     else if (e.key === "Escape") {
+                      escUsed(e);
                       setDraft(String(max));
                       e.currentTarget.blur();
                     } else if (e.key === "ArrowUp") {

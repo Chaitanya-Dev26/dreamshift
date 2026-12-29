@@ -7,6 +7,9 @@ import UniformTypeIdentifiers
 /// (`AttachmentDraft` in TaskDetailView.swift reads that list back for the chat).
 @MainActor
 final class AttachmentDraft: ObservableObject {
+    /// The camera covers the screen (a full-screen cover): the views under it disappear, but the message being written
+    /// stays open (New chat's draft does not go back to Waiting for it).
+    var covered = false
     struct Item: Identifiable {
         let id = UUID()
         var name: String
@@ -297,6 +300,7 @@ struct AttachButton: View {
         .fileImporter(isPresented: $importer, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case let .success(urls) = result { files.addFiles(urls, api: api) }
         }
+        .onChange(of: camera) { _, up in files.covered = up }
         .fullScreenCover(isPresented: $camera) {
             CameraPicker { img in if let img { files.addImage(img, name: "camera-\(Int(Date().timeIntervalSince1970))", api: api) } }
                 .ignoresSafeArea()
@@ -307,8 +311,6 @@ struct AttachButton: View {
 /// The attached files above the text box: a thumbnail or icon, the name, its state, and a remove button.
 struct AttachmentChips: View {
     @ObservedObject var files: AttachmentDraft
-    /// Tap an image's `#n` chip to insert `[image #n]` into the composer text.
-    var onInsertRef: ((Int) -> Void)? = nil
 
     var body: some View {
         if !files.isEmpty {
@@ -322,7 +324,6 @@ struct AttachmentChips: View {
     }
 
     private func chip(_ it: AttachmentDraft.Item) -> some View {
-        let imgNum = files.imageNumber(of: it.id)
         return HStack(spacing: 8) {
             Group {
                 if let t = it.thumbnail {
@@ -335,12 +336,7 @@ struct AttachmentChips: View {
             .background(Palette.surfaceStrong)
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                    if let n = imgNum {
-                        imageRefChip(n)
-                    }
-                    Text(it.name).font(.caption.weight(.medium)).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.middle)
-                }
+                Text(it.name).font(.caption.weight(.medium)).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.middle)
                 Group {
                     if let e = it.error { Text(e).foregroundStyle(Palette.danger).lineLimit(2) }
                     else if it.path == nil { Text(tr("Uploading…")).foregroundStyle(Palette.inkFaint) }
@@ -369,21 +365,6 @@ struct AttachmentChips: View {
         .padding(.leading, 4).padding(.trailing, 6).padding(.vertical, 4)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(it.error == nil ? Palette.line : Palette.danger.opacity(0.5), lineWidth: 1))
-    }
-
-    private func imageRefChip(_ n: Int) -> some View {
-        Button {
-            onInsertRef?(n)
-        } label: {
-            Text("#\(n)")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(Palette.ink)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Palette.surfaceStrong, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(tr("Insert image #{n}", ["n": n]))
     }
 }
 

@@ -3,16 +3,20 @@ import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { SHELL_LANGS, commandOf, langOf, shellTokens } from './shellblock.ts';
 import { copyLine } from './copyline.ts';
-import { calloutOf, linkLine, linkPlace, siteOf } from './cardparts.ts';
+import { calloutOf, linkLine, linkPlace, quoteCopy, quoteSources, siteOf } from './cardparts.ts';
 import { t as tr, useLang } from './i18n.ts';
+import { agoShort } from './ago.ts';
 import { appPage } from './links.ts';
-import { FORBID_ATTR, FORBID_TAGS, keptClasses, keptInput } from './mdclean.ts';
+import { FORBID_ATTR, FORBID_TAGS, keptClasses, keptInput, textTags } from './mdclean.ts';
 import { SHARE_HREF } from './netlinks.ts';
 import { OPEN_FILE_EVENT, type OpenFileDetail } from './filetree.ts';
 import { chatPathOf } from './chatpath.ts';
 import { splitStreamed } from './streamsplit.ts';
+import { twoTildes } from './strike.ts';
+import { markedLinkEnd } from './urlfind-marked.ts';
 
 marked.setOptions({ gfm: true, breaks: true });
+marked.use(twoTildes, markedLinkEnd, textTags);
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   // A link to a Dreamshift page (#/settings/…) stays in this window, like a card's link chip; every other one opens apart.
   // An SVG link too: its tagName is "a", lower case, and without a target it would replace the app's page.
@@ -83,11 +87,11 @@ function onCodeCopy(e: React.MouseEvent<HTMLDivElement>, onRun?: (command: strin
   const btn = target.closest('.code-copy');
   if (btn) {
     // A code block's button sits in its <pre>; a copy line's button sits in its .copy-line (no <pre> there).
-    // A card's quote (a text to send): its text without the button.
-    const quote = btn.closest('.card-quote');
+    // A card's quote (a text to send): what its Markdown says (`quoteCopy`, set by cardParts), not what it shows. Only
+    // the quote's own button: a code block or a copy line inside the quote copies itself.
+    const quote = btn.parentElement?.classList.contains('card-quote') ? btn.parentElement : null;
     if (quote) {
-      const text = [...quote.children].filter((c) => c !== btn).map((c) => (c as HTMLElement).innerText).join('\n\n').trim();
-      void navigator.clipboard.writeText(text).then(() => flash(btn, tr('Copy')));
+      void navigator.clipboard.writeText(quote.getAttribute('data-copy') ?? '').then(() => flash(btn, tr('Copy')));
       return;
     }
     const box = btn.closest('pre') ?? btn.closest('.copy-line');
@@ -204,11 +208,15 @@ function splitLoneLines(el: Element) {
   else el.replaceChildren(...paras);
 }
 
-function cardParts(frag: DocumentFragment) {
+function cardParts(frag: DocumentFragment, md: string) {
   for (const el of frag.querySelectorAll('p, li')) splitLoneLines(el);
   for (const ol of frag.querySelectorAll('ol')) if (!ol.parentElement?.closest('ol, ul')) ol.classList.add('card-steps');
-  for (const q of frag.querySelectorAll('blockquote')) {
-    if (q.parentElement?.closest('blockquote')) continue;
+  const quotes = [...frag.querySelectorAll('blockquote')].filter((q) => !q.parentElement?.closest('blockquote'));
+  // Only when every quote on screen has its Markdown (a tag inside an attribute could shift them): else each its text.
+  const found = quotes.length ? quoteSources(marked.lexer(md)) : [];
+  const sources = found.length === quotes.length ? found : [];
+  for (const [i, q] of quotes.entries()) {
+    const source = sources[i] ?? q.textContent ?? '';
     const first = q.querySelector('p');
     const head = first?.firstChild;
     const call = head?.nodeType === Node.TEXT_NODE ? calloutOf(head.textContent ?? '') : null;
@@ -221,6 +229,7 @@ function cardParts(frag: DocumentFragment) {
       continue;
     }
     q.classList.add('card-quote');
+    q.setAttribute('data-copy', quoteCopy(source));
     q.insertAdjacentHTML('afterbegin', codeCopy(tr('Copy')));
   }
   for (const t of frag.querySelectorAll('table')) {
@@ -248,7 +257,7 @@ function mdHtml(text: string, runs: boolean, card: boolean | undefined): string 
     pre.insertAdjacentHTML('afterbegin', shell && runs ? `<span class="code-btns">${codeRun()}${codeCopy()}</span>` : codeCopy());
     if (shell) pre.classList.add('shell');
   }
-  if (card) cardParts(frag);
+  if (card) cardParts(frag, text);
   for (const el of frag.querySelectorAll('p, li')) {
     if (card) toLinkRow(el);
     if (!el.classList.contains('card-link-line')) toCopyLine(el);
@@ -266,7 +275,8 @@ function mdHtml(text: string, runs: boolean, card: boolean | undefined): string 
   return box.innerHTML;
 }
 
-export function Md({ text, className, onRun, card }: { text: string; className?: string; onRun?: (command: string) => void; card?: boolean }) {
+/** `heading`: a card's question, one heading for screen readers, so their heading keys jump to the open card. */
+export function Md({ text, className, onRun, card, heading }: { text: string; className?: string; onRun?: (command: string) => void; card?: boolean; heading?: boolean }) {
   const runs = !!onRun;
   const [lang] = useLang();
   const html = useMemo(
@@ -275,7 +285,7 @@ export function Md({ text, className, onRun, card }: { text: string; className?:
     [text, runs, lang, card],
   );
   // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized above
-  return <div className={`md ${className ?? ''}`} onClick={(e) => onCodeCopy(e, onRun)} dangerouslySetInnerHTML={{ __html: html }} />;
+  return <div className={`md ${className ?? ''}`} role={heading ? 'heading' : undefined} aria-level={heading ? 2 : undefined} onClick={(e) => onCodeCopy(e, onRun)} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
 /** The agent's text while it writes (Chat.tsx StreamBubble): drawn on each frame, so only the paragraph being written
@@ -291,13 +301,8 @@ export function StreamMd({ text, className }: { text: string; className?: string
   return <div className={`md ${className ?? ''}`} onClick={(e) => onCodeCopy(e)} dangerouslySetInnerHTML={{ __html: doneHtml + tailHtml }} />;
 }
 
-export function ago(ts: number) {
-  const s = Math.max(0, (Date.now() - ts) / 1000);
-  if (s < 60) return tr('now');
-  if (s < 3600) return tr('{n}m', { n: Math.floor(s / 60) });
-  if (s < 86400) return tr('{n}h', { n: Math.floor(s / 3600) });
-  return tr('{n}d', { n: Math.floor(s / 86400) });
-}
+/** A message's compact age ("5m", "3h", "2w"): agoShort of web/ago.ts. */
+export const ago = (ts: number) => agoShort(ts, Date.now());
 
 export function duration(ms: number) {
   const s = Math.floor(ms / 1000);
@@ -311,6 +316,4 @@ export const folderName = (p: string) => p.split('/').filter(Boolean).slice(-1)[
 // The home folder as ~ on a Mac and on a Linux server alike (/Users/<name>, /home/<name>, /root): one rule with the steps.
 export { tildify } from './toolitem.ts';
 
-/** Token counts (the panel's Context row, a compaction row): 412k, 1.0M. */
-export { tokens as kTok } from './stepnote.ts';
 

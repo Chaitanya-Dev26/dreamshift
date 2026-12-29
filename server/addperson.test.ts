@@ -24,6 +24,7 @@ test('idFromName: letters that do not split into a base letter and a mark are sp
   assert.equal(idFromName('Đorđe Petrović'), 'dorde-petrovic');
   assert.equal(idFromName('Ærø Olsen'), 'aero-olsen');
   assert.equal(idFromName('Þóra Guðmundsdóttir'), 'thora-gudmundsdottir');
+  assert.equal(idFromName('Əli Məmmədov'), 'ali-mammadov');
 });
 
 test('freeId: numbers a taken or reserved id', () => {
@@ -32,6 +33,7 @@ test('freeId: numbers a taken or reserved id', () => {
   assert.equal(freeId('ana', ['ana', 'ana-2']), 'ana-3');
   assert.equal(freeId('admin', []), 'admin-2');
   assert.equal(freeId('company', []), 'company-2');
+  assert.equal(freeId('local', []), 'local-2');
 });
 
 test('checkNewPerson: the login is made from the id; without the Dreamshift network nobody is added', () => {
@@ -149,6 +151,7 @@ test('people-request.sh: refuses requests that are odd, wrong for the server or 
   };
   refused({ ...REQ, id: 'Bob; rm -rf /' }, {}, /valid person id/);
   refused({ ...REQ, id: 'admin' }, {}, /reserved/);
+  refused({ ...REQ, id: 'local', login: 'local@taskdesk.invalid' }, {}, /reserved/);
   refused({ ...REQ, name: '--sudo' }, {}, /valid name/);
   refused({ ...REQ, name: 'Bob\nBrown' }, {}, /valid name/);
   refused({ ...REQ, login: '-x@taskdesk.invalid' }, {}, /valid login|login is bob@taskdesk\.invalid/);
@@ -329,6 +332,16 @@ test('add-person.sh: --login is refused and says how people join now', { skip: n
   assert.match(r.stderr + r.stdout, /--login is gone.*Settings › Environments › Add/);
 });
 
+// 'local' is the folder key of the single person of a Mac or a one-person server (channels.ts keyOf): never a person id,
+// also not one root picks by hand (the first person's 'owner' stays fine there).
+test('add-person.sh: refuses the id local, takes owner', { skip: noJq }, () => {
+  const add = (id: string) => spawnSync('bash', [ADD_SCRIPT, id, '--no-gateway', '--dry-run'], { encoding: 'utf8', env: { ...process.env, SKIP_SYSTEMD: '1', TASKDESK_DROPIN_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'td-dropin-')) } });
+  const local = add('local');
+  assert.notEqual(local.status, 0);
+  assert.match(local.stderr + local.stdout, /reserved/);
+  assert.equal(add('owner').status, 0);
+});
+
 // Step 4 of add-person.sh reads people.json, then writes it back with the new person. The service writes the same file
 // (a role change, a rename); one that lands in between must not be undone. A stand-in for `ss` (called while the script
 // picks the gateway port, between its read and its write) plays the service and demotes kim; the dry run prints
@@ -365,6 +378,19 @@ test('a server for one person: the commands that make it a team server keep its 
   // Vowel signs belong to the letters (Hindi, Tamil, Thai): "अमित" is not cut to "अमत".
   assert.match(soloToTeamCommands({ name: 'अमित शर्मा', home: '/x' })[0], /TASKDESK_OWNER_NAME='अमित शर्मा' /);
   assert.match(soloToTeamCommands({ name: 'สมชาย', home: '/x' })[0], /TASKDESK_OWNER_NAME='สมชาย' /);
+  // A letter of a script outside the BMP (CJK Ext B, U+20000) at the 40-character cut stays whole: not half a pair.
+  const long = soloToTeamCommands({ name: `${'a'.repeat(39)}\u{20000}x`, home: '/x' })[0];
+  const kept = /TASKDESK_OWNER_NAME='([^']*)'/.exec(long)?.[1] ?? '';
+  assert.equal(kept, 'a'.repeat(39));
+  assert.ok(!/[\uD800-\uDBFF]$/.test(kept));
   // No name: mesh-first.sh's own default.
   assert.equal(soloToTeamCommands({ name: '  ', home: '/x', deployDir: '/srv/d' })[0], 'sudo TASKDESK_OWNER_ID=owner WITH_HARDEN=0 /srv/d/scripts/server/mesh-first.sh');
+});
+
+test('parseAddStatus keeps a long name or message whole at its limit', () => {
+  const name = `${'a'.repeat(59)}\u{1F600}tail`;
+  const message = `${'m'.repeat(1499)}\u{1F600}tail`;
+  const st = parseAddStatus(JSON.stringify({ state: 'failed', name, message, at: 1 }));
+  assert.equal(st.name, 'a'.repeat(59));
+  assert.equal(st.message, 'm'.repeat(1499));
 });

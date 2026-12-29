@@ -440,5 +440,15 @@
   "Use a plan you already pay for. You can add more later in Settings › AI providers.": "Nutze ein Abo, das du schon bezahlst. Weitere kannst du später unter Einstellungen › KI-Anbieter hinzufügen.",
   "GitHub's rate limit stopped the Cua Driver install on your computer.": "GitHubs Anfragelimit hat die Installation von Cua Driver auf deinem Computer gestoppt.",
   "Cua Driver could not be installed on your computer.": "Cua Driver konnte auf deinem Computer nicht installiert werden.",
-  "Dreamshift tries again on its own: {when}.": "Dreamshift versucht es von selbst erneut: {when}."
+  "Dreamshift tries again on its own: {when}.": "Dreamshift versucht es von selbst erneut: {when}.",
+  "Type the code instead": "Code stattdessen eingeben",
+  "Type the server and the code shown under the QR code on the computer.": "Gib den Server und den Code ein, die auf dem Computer unter dem QR-Code stehen.",
+  "Not a Dreamshift code.": "Kein Dreamshift-Code.",
+  "Not a server address. Type it as shown next to the QR code, for example 192.0.2.10.": "Keine Serveradresse. Gib sie so ein, wie sie neben dem QR-Code steht, zum Beispiel 192.0.2.10.",
+  "The code has 12 letters and digits, like ABCD-EFGH-JKMN.": "Der Code hat 12 Buchstaben und Ziffern, etwa ABCD-EFGH-JKMN.",
+  "Cannot reach {host}. Check the address and that the phone is online.": "{host} ist nicht erreichbar. Prüfe die Adresse und ob das Handy online ist.",
+  "This server cannot take typed codes yet. Scan the QR code or paste the link.": "Dieser Server nimmt noch keine eingetippten Codes an. Scanne den QR-Code oder füge den Link ein.",
+  "This code is wrong, used or expired. Make a new one on the computer.": "Dieser Code ist falsch, schon benutzt oder abgelaufen. Erstelle auf dem Computer einen neuen.",
+  "Too many wrong codes. Wait 10 minutes, then try again.": "Zu viele falsche Codes. Warte 10 Minuten und versuch es dann noch einmal.",
+  "The server sent no Dreamshift code.": "Der Server hat keinen Dreamshift-Code geschickt."
 }

@@ -16,13 +16,14 @@
 // is older than APP_SERVER_MIN or does not know the method throws `AppServerUnavailable`, and runner.ts runs the turn
 // through the SDK instead. Tests: codexturn.test.ts (recorded sessions in fixtures/codex-appserver/).
 import type { ChildProcess } from 'node:child_process';
-import readline from 'node:readline';
+import { jsonLines } from '../kit/lib/jsonlines.mjs';
 import type { ThreadErrorEvent, ThreadEvent, ThreadItem, TurnFailedEvent } from '@openai/codex-sdk';
 import { sessionHookTrust } from './codexhooks.ts';
-import { type CodexAuth, isTokenRefresh, loginParams, tokenRefreshAnswer } from './codexauth.ts';
+import { type CodexAuth, isTokenRefresh, codexLoginParams, tokenRefreshAnswer } from './codexauth.ts';
 import { recordRawEvent } from './engines/rawrecord.ts';
 import { type SessionState, codexSessionEvents } from './sessionstate.ts';
 import { codexFailure } from './turnfailure.ts';
+import { clipEnd } from '../shared/text/clip.ts';
 
 /** The agent's text as it is written (one piece of an `agent_message` item). */
 export type AgentTextDelta = { type: 'agent_message.delta'; item_id: string; delta: string };
@@ -311,6 +312,7 @@ export type AppServerSpawn = () => ChildProcess;
 type AppServerState = {
   lines: number;
   started: boolean;
+  threadId: string | null;
   steer: (text: string, clientUserMessageId?: string) => Promise<CodexSteerResult>;
 };
 
@@ -323,7 +325,7 @@ type AppServerState = {
  */
 export function appServerThread(spawnChild: AppServerSpawn, opts: AppServerTurnOptions) {
   const noTurn = async (): Promise<CodexSteerResult> => ({ ok: false, message: 'No active turn' });
-  const state: AppServerState = { lines: 0, started: false, steer: noTurn };
+  const state: AppServerState = { lines: 0, started: false, threadId: null, steer: noTurn };
   return {
     get lines() {
       return state.lines;
@@ -331,6 +333,10 @@ export function appServerThread(spawnChild: AppServerSpawn, opts: AppServerTurnO
     /** turn/start was accepted: from here on a failure is the turn's, not a reason to run it another way. */
     get started() {
       return state.started;
+    },
+    /** The thread the turn runs on, once Codex named it. */
+    get threadId() {
+      return state.threadId;
     },
     steer(text: string, clientUserMessageId?: string): Promise<CodexSteerResult> {
       return state.steer(text, clientUserMessageId);
@@ -358,7 +364,7 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
   }
   let stderr = '';
   // The kept tail never starts on the second half of an emoji.
-  child.stderr?.on('data', (d: Buffer | string) => (stderr = (stderr + d).slice(-4000).replace(/^[\uDC00-\uDFFF]/, '')));
+  child.stderr?.on('data', (d: Buffer | string) => (stderr = clipEnd(stderr + d, 4000)));
   stdin.on('error', () => {});
   let spawnError: Error | null = null;
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
@@ -385,7 +391,7 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
     wake = null;
     w?.();
   };
-  const lines = readline.createInterface({ input: stdout, crlfDelay: Infinity });
+  const lines = jsonLines(stdout);
   lines.on('line', (line) => {
     const n = ++read;
     const t = line.trim();
@@ -481,7 +487,7 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
       const m = await next(Math.max(1, deadline - Date.now()));
       if (m === 'abort') throw new Error('aborted');
       if (m === 'timeout') throw new AppServerUnavailable(`Codex app-server did not answer ${before} in time`);
-      if (m === 'end') throw new AppServerUnavailable(spawnError ? `Codex app-server did not start: ${(spawnError as Error).message}` : `Codex app-server ended before ${before}: ${stderr.trim().slice(-500).replace(/^[\uDC00-\uDFFF]/, '')}`);
+      if (m === 'end') throw new AppServerUnavailable(spawnError ? `Codex app-server did not start: ${(spawnError as Error).message}` : `Codex app-server ended before ${before}: ${clipEnd(stderr.trim(), 500)}`);
       if (opts.auth && isTokenRefresh(m)) {
         void tokenRefreshAnswer(m, opts.auth).then(write);
         continue;
@@ -526,8 +532,8 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
     write({ method: 'initialized' });
     if (opts.auth) {
       // The owner's current token (renewed first when it is about to expire); a failure is the turn's: the sign-in is gone.
-      const tokens = await opts.auth.tokens(signal);
-      const login = yield* answer(request('account/login/start', loginParams(tokens)), 60_000, 'account/login/start');
+      const params = await codexLoginParams(opts.auth, signal);
+      const login = yield* answer(request('account/login/start', params), 60_000, 'account/login/start');
       if (login.error?.code === -32601) throw new AppServerUnavailable('Codex app-server has no external sign-in');
       if (login.error) throw new Error(`Codex did not take the shared sign-in: ${login.error.message ?? ''}`);
     }
@@ -561,6 +567,7 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
       throw new Error(t.error.message || 'Codex could not open the thread.');
     }
     yield* mapper.feed(t);
+    state.threadId = mapper.threadId;
     if (own.length) {
       // Dreamshift's hooks check a Bot's level: a turn without them would run unchecked. The thread must list each one as
       // trusted, else the turn runs through exec (its flag trusts them).
@@ -596,6 +603,11 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
     };
 
     while (currentInput !== null) {
+      // A stop while the next queued turn was being taken: that turn does not start.
+      if (signal?.aborted) {
+        await stop(true);
+        throw new Error('aborted');
+      }
       if (!firstTurn) mapper.resetTurn();
       const turn = yield* answer(request('turn/start', { threadId: mapper.threadId, input: [{ type: 'text', text: currentInput, text_elements: [] }] }), 120_000, 'turn/start');
       if (turn.error) {

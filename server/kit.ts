@@ -157,6 +157,8 @@ export type GatewayStatus = {
     keys?: string[];
     /** The Google/Microsoft account it signs in to. */
     email?: string;
+    /** Its account name (linear-work → work; kit `add --account`, `rename --account`). */
+    account?: string;
     /** Its sign-in lives on the person's iPhone (the provider, e.g. google). */
     protected?: string;
     /** "Never for agents" (turned off for agents) or "Asks you" (kit/lib/connectors.mjs setLevel). */
@@ -221,9 +223,11 @@ export async function gatewayStatus(person: KitPerson): Promise<GatewayStatus> {
       ...(str(c.refreshedAt) ? { refreshedAt: str(c.refreshedAt) } : {}),
       ...(Array.isArray(c.keys) ? { keys: c.keys.filter((k): k is string => typeof k === 'string' && KEY_NAME.test(k)) } : {}),
       ...(str(c.email) ? { email: str(c.email)!.slice(0, 200) } : {}),
+      ...(str(c.account) && /^[a-z0-9][a-z0-9-]{0,79}$/.test(str(c.account)!) ? { account: str(c.account) } : {}),
       ...(c.protected ? { protected: typeof c.protected === 'string' ? c.protected : 'yes' } : {}),
       ...(c.level === 'never' || c.level === 'approval' ? { level: c.level as 'never' | 'approval' } : {}),
       ...(c.loginable === true ? { loginable: true } : {}),
+      ...(c.codeLogin === true ? { codeLogin: true } : {}),
       ...(str(c.signedInAt) ? { signedInAt: str(c.signedInAt) } : {}),
       ...(typeof c.maxAgeDays === 'number' && c.maxAgeDays > 0 ? { maxAgeDays: c.maxAgeDays } : {}),
       ...(c.sealed === true ? { sealed: true } : {}),
@@ -331,19 +335,43 @@ export async function removeConnector(person: KitPerson, name: string): Promise<
   return kitText(person, ['remove', name]);
 }
 
+/**
+ * Gives a connector its account name, the same for every connector (kit `rename <name> --account <short name>`):
+ * linear → linear-work, "" back to the plain service name. Its sign-in, keys and level stay. Returns the new name.
+ */
+export async function renameConnector(person: KitPerson, name: string, account: string): Promise<string> {
+  if (!CONNECTOR_NAME.test(name)) throw new KitError('No such connector.', null);
+  if (typeof account !== 'string' || account.length > 80 || /[\0\r\n]/.test(account)) throw new KitError('Give it a short account name, like work.', null);
+  const out = await kitText(person, ['rename', name, '--account', account.trim()]);
+  const to = /→\s*(\S+)/.exec(out)?.[1];
+  if (!to || !NEW_CONNECTOR_NAME.test(to)) throw new KitError(out.trim() || 'It was not renamed.', null);
+  return to;
+}
+
 /** Names of the person's keys (never values). */
 export async function keyNames(person: KitPerson): Promise<{ backend: string; names: string[] }> {
   const j = (await kitJson(person, ['secret', 'list'])) as { backend?: unknown; names?: unknown };
   return { backend: str(j?.backend) ?? 'file', names: Array.isArray(j?.names) ? j.names.filter((n): n is string => typeof n === 'string') : [] };
 }
 
+/** What is wrong with a key's value before it is stored (trimmed): empty, or no key at all (over 64 KiB, a NUL byte);
+ *  null when it is fine. The one check for every way a key is stored (setKey, setSecretItem, Connect's form). */
+export function keyValueProblem(value: unknown): 'empty' | 'not-a-key' | null {
+  if (typeof value !== 'string' || !value.trim()) return 'empty';
+  return value.length > 64 * 1024 || value.includes('\0') ? 'not-a-key' : null;
+}
+
+function checkValue(value: unknown) {
+  const problem = keyValueProblem(value);
+  if (problem) throw new KitError(problem === 'empty' ? 'The key is empty.' : 'That is not a key.', null);
+}
+
 /** Stores a key (value on stdin), then registers the connectors that waited for it. */
 export async function setKey(person: KitPerson | null, name: string, value: string): Promise<void> {
   if (!KEY_NAME.test(name)) throw new KitError('A key name has upper-case letters, digits and underscores only.', null);
   if (name === GATEWAY_KEY) throw new KitError(`${GATEWAY_KEY} is your gateway key; change it with taskdesk export-to from your Mac.`, null);
-  if (typeof value !== 'string' || !value.trim()) throw new KitError('The key is empty.', null);
-  if (value.length > 64 * 1024 || value.includes('\0')) throw new KitError('That is not a key.', null);
-  await kitText(person, ['secret', 'set', name, '--stdin'], { stdin: value });
+  checkValue(value);
+  await kitText(person, ['secret', 'set', name, '--stdin'], { stdin: value.trim() });
   await kitText(person, ['apply']).catch(() => '');
 }
 
@@ -431,9 +459,8 @@ export async function secretItems(person: KitPerson): Promise<SecretItem[]> {
 export async function setSecretItem(person: KitPerson, service: string, name: string, value: string): Promise<void> {
   if (service === KIT_SERVICE) return setKey(person, name, value);
   if (!SERVICE_NAME.test(service) || !ITEM_NAME.test(name)) throw new KitError('No such key.', null);
-  if (typeof value !== 'string' || !value.trim()) throw new KitError('The key is empty.', null);
-  if (value.length > 64 * 1024 || value.includes('\0')) throw new KitError('That is not a key.', null);
-  await kitText(person, ['secret', 'set', name, '--service', service, '--stdin'], { stdin: value });
+  checkValue(value);
+  await kitText(person, ['secret', 'set', name, '--service', service, '--stdin'], { stdin: value.trim() });
 }
 
 /** One cheap request with the key (the kit knows how); ok null: no check known or the service was not reachable. */

@@ -6,6 +6,7 @@ import { type ComputerPlatform, computerName } from '../web/device.ts';
 import { browserExits, carefulSites } from './browsernet.ts';
 import { loadSensitive } from './sensitive.ts';
 import { meshConfig } from './mesh.ts';
+import { clip } from '../shared/text/clip.ts';
 
 const S = isServer();
 
@@ -18,7 +19,7 @@ export function browserNetNote(n: string, env: NodeJS.ProcessEnv = process.env):
   const name = env.TASKDESK_BROWSER_PROXY_NAME?.trim() || 'a VPN exit';
   const exits = Object.keys(browserExits(env));
   const others = exits.filter((x) => x !== 'careful');
-  let out = ` The server browser goes out through ${name}; a site that needs another country gets its own exit${others.length ? ` (exits now: ${others.join(', ')}; \`api\` POST /api/browser/routes {site, exit})` : ''}; a missing country is set up by ${n} or an admin (ask on a card).`;
+  let out = ` The server browser goes out through ${name}; a site that needs another country goes through another exit${others.length ? ` (exits now: ${others.join(', ')})` : ''}: ${n} or an admin moves it there or sets up a missing country (ask on a card).`;
   if (exits.includes('careful')) {
     const sites = carefulSites(env);
     out += ` Careful mode (residential IP, paced like a person) is for sites with hard bot checks; now: ${sites.length ? sites.join(', ') : 'none'}. When a site shows Cloudflare or a similar check, move it there at once (\`api\` POST /api/browser/routes {site, exit: "careful"}, applies without a restart), reload its tab and tell ${n}. On careful sites: one tab, no reload loops, no long page runs, no data pulls through evaluate_script or fetch.`;
@@ -271,8 +272,8 @@ D. At the end: POST /api/care/nightly {"summary": "<one or two lines: updated or
 /** The first message of an immediate repair (care.ts, startRepairs in runner.ts): a scheduled job of this task failed. */
 export const careRepairPrompt = (o: { n: string; id: string; kind: string; text: string; cron?: string; jobId?: string; gate?: string; prompt?: string; paused: boolean }) => `[Dreamshift care: a scheduled job of this chat just failed. Repair it now, by yourself; ask ${o.n} only when only ${o.n} can fix it.]
 
-What failed (${o.kind}): ${o.text.slice(0, 1500)}
-${o.cron ? `The job${o.jobId ? ` ${o.jobId}` : ''}: cron \`${o.cron}\`${o.paused ? ' (Dreamshift paused it after failed runs in a row)' : ''}${o.gate ? `, gate \`${o.gate.slice(0, 500)}\`` : ', no gate'}. Its prompt:\n> ${(o.prompt ?? '').slice(0, 2500).replace(/\n/g, '\n> ')}\n` : ''}
+What failed (${o.kind}): ${clip(o.text, 1500)}
+${o.cron ? `The job${o.jobId ? ` ${o.jobId}` : ''}: cron \`${o.cron}\`${o.paused ? ' (Dreamshift paused it after failed runs in a row)' : ''}${o.gate ? `, gate \`${clip(o.gate, 500)}\`` : ', no gate'}. Its prompt:\n> ${clip(o.prompt ?? '', 2500).replace(/\n/g, '\n> ')}\n` : ''}
 1. Find the cause: the job's prompt and its state file, the gate (run it yourself in this chat's folder and read its output and exit code), the script or tool that failed, its log.
 2. Fix it within this chat's level on this machine: its folder, its scripts, its gate and schedule, ${o.n}'s own installed Dreamshift. Never other people's things, production, money or messages to other people; never loosen a limit.
 3. Run the job's work once more now (or the gate) and check that it works.
@@ -363,8 +364,11 @@ export function sideChatNote(main: { id: string; title: string }, conversation: 
 /** A finished blocker of a to-do (issues.ts `doneBlockers`). */
 export type DoneBlocker = { key: string; text: string; task?: string; summary?: string };
 
-export function todoTaskPrompt(n: string, todo: { text: string; notes?: string; due?: string; key?: string; after?: DoneBlocker[] }, tick: { path: string; body: string }, from?: { id: string; title: string }, note?: string): string {
+export function todoTaskPrompt(n: string, todo: { text: string; url?: string; notes?: string; due?: string; key?: string; after?: DoneBlocker[] }, tick: { path: string; body: string }, from?: { id: string; title: string }, note?: string): string {
   const lines = [`${n} handed you this to-do from their list: do it yourself, as far as an agent can.`, '', todo.key ? `To-do ${todo.key}: ${todo.text}` : `To-do: ${todo.text}`];
+  // An imported to-do's link (issueimport.ts `ext.url`), above the notes: long notes never push it out of the part of the
+  // message that picks where the chat runs (`choosePlace`).
+  if (todo.url) lines.push(`Link: ${todo.url}`);
   if (todo.notes) lines.push(`Notes: ${todo.notes}`);
   if (todo.due) lines.push(`Due: ${todo.due}`);
   if (todo.after?.length) {
@@ -424,13 +428,13 @@ export function inboxManagerNote(
     `4. A message that needs an answer from ${n} and where a draft makes sense (a real person, a question, an invitation, a request): research what you need (more history with the channel's connector, calendar, other mail, CRM, docs, memory, the repositories and docs in ~/Source; check facts, never guess prices, dates or promises), then write the reply draft on the same call: {"draft": {"text": "<exactly as it would be sent, no subject line, no placeholders>", "note": "<what you used, one line>"}}. A reply that only turns on ${n}'s choice (accept or decline, which date, yes or no) gets the draft for the most likely answer, with the other answer in "note". When you cannot answer alone (a fact only ${n} knows, a price, a contract or legal promise, missing access): {"waits": "<what you need from ${n}, one or two short lines>"} instead. No draft for FYI, notifications, newsletters or a conversation where ${n} is only in copy.`,
     `- Keep each conversation short: a quick sort for automatic mail, research only where a draft needs it. Do every conversation of the round; one you cannot finish still gets its state and summary.`,
     `- Keep every turn short (a few minutes): Dreamshift sends no new round while you work, so a long turn leaves the whole Inbox unsorted. Work that takes longer (collecting receipts or documents, a booking, research across many sources, anything ${n} asks you here that is more than a quick answer or a quick change) goes to a chat of its own: api POST /api/tasks {"prompt": "<the whole brief: what, why, the conversation ids and facts it needs, what done means>", "cwd": "<your folder>"}, then one line here what you started. That chat reports to ${n} itself; you go on with the Inbox.`,
-    `- Scope: only the conversations of the round, or what ${n} asks you in this chat. Never change a draft ${n} edited (it stays, unless ${n} asks). A conversation ${n} opened their own chat on still gets your sorting and summary, but no new draft while that chat works on it.`,
+    `- Scope: only the conversations of the round, or what ${n} asks you in this chat. Never change a draft ${n} edited (it stays, unless ${n} asks; then send the new text with "replace": true in the draft, without it Dreamshift keeps ${n}'s text). A conversation ${n} opened their own chat on still gets your sorting and summary, but no new draft while that chat works on it.`,
     `- Send: never on your own, unless a channel's level below allows it or Dreamshift tells you ${n} pressed Send (then send exactly that text in that conversation and report it with api POST /api/inbox/threads/<id>/sent). Gmail and Slack drafts are sent by Dreamshift itself when ${n} presses Send. A message you send yourself: right after it, POST /api/inbox/threads/<id>/sent {"text": "<exactly what you sent>", "messageId": "<its id>"}. Slack: always a thread reply, never a new top-level message. Never write to anyone else, never reveal that an assistant writes.`,
     `- When ${n} moves a conversation you sorted (back from Done, a draft discarded) or corrects you here, remember it as a lesson (your memory), so the next round sorts it right. ${n} may also ask you here to change the sorting rules (POST /api/inbox/rules {"rules": "<the whole text>"}).`,
     `- End each round with one short line per conversation in this chat (what you did and why). No cards and no report_done: the Inbox shows the result. ${n} reads this chat only when they want to.`,
     '',
     `### ${n}'s sorting rules`,
-    rules?.trim() ? rules.trim().slice(0, 20000) : `None written yet (${n} can add them in Inbox › Channels and style). Use your judgement and your memory.`,
+    rules?.trim() ? clip(rules.trim(), 20000) : `None written yet (${n} can add them in Inbox › Channels and style). Use your judgement and your memory.`,
     '',
     '### Channels and their writing style',
     'Every draft follows its channel\'s profile exactly: language, address, greeting, sign-off, length, punctuation, typical phrases.',
@@ -438,7 +442,7 @@ export function inboxManagerNote(
   for (const s of sources) {
     const lvl = s.level === 0 ? 'read only: sort, no drafts' : s.level === 1 ? 'drafts only' : s.level === 2 ? 'you may send routine replies yourself (confirmations, scheduling, thanks)' : 'you may send replies you are sure of yourself';
     lines.push('', `#### ${s.label || `${s.channel} · ${s.account}`} (channel id ${s.id}, ${s.channel}${s.connector ? `, connector ${s.connector}` : ''}; level ${s.level}: ${lvl})`);
-    lines.push(s.styleState === 'ready' && s.style ? s.style.text.slice(0, 4000) : `Style not studied yet: read ${n}'s own sent messages in this channel first and write like them.`);
+    lines.push(s.styleState === 'ready' && s.style ? clip(s.style.text, 4000) : `Style not studied yet: read ${n}'s own sent messages in this channel first and write like them.`);
   }
   return lines.join('\n');
 }
@@ -462,7 +466,7 @@ export function inboxThreadNote(
     `- Sorting: you decide where the conversation belongs, every time you work on it, from the conversation, ${n}'s sorting rules (below), your memory and what ${n} corrected before. Set it with "state" on the same call: "needs" (${n} must act or decide; say what in "waits"), "draft" (your draft answers it; set by the draft itself), "handled" (answered or done already, by ${n} or someone else), "fyi" (only to know, nothing to do), "done" (nothing to do and not worth keeping: newsletters, notifications, codes, noise; Dreamshift then archives it in the channel, e.g. out of the Gmail inbox; ${n} finds it under Done). Add "researching": false when you only sort. In doubt between "fyi" and "done": "fyi"; never "done" for a real person who waits for an answer.`,
     `- When ${n} moves a conversation you sorted (back from Done, a draft discarded) or writes a correction here, remember it as a lesson (your memory) so the next conversation is sorted right.`,
     `- End every turn with your reasoning in this chat, short and plain, about this conversation only: what you checked, what you found, why the draft says what it says (or what you need). ${n} reads it next to the draft. No report_done: the Inbox shows the state. Cards only with ask_user for a decision (above).`,
-    `- ${n} may write here (change the draft, ask about the conversation): answer, and update the draft in the thread. A draft ${n} edited stays unless ${n} asks you to rewrite it.`,
+    `- ${n} may write here (change the draft, ask about the conversation): answer, and update the draft in the thread. A draft ${n} edited stays unless ${n} asks you to rewrite it; then send the new text with "replace": true in the draft (without it Dreamshift keeps ${n}'s text).`,
     (s && s.connector && (s.channel === 'email' || s.channel === 'slack')
       ? `- Send: when ${n} presses Send, Dreamshift sends the draft itself, exactly as it stands, in this conversation (you do nothing; the sent message shows in the thread)`
       : `- Send: only when Dreamshift says ${n} pressed Send (then send exactly that text in this conversation and report it with /sent)`) + (s && s.level >= 2 ? `. This channel's level ${s.level} lets you send ${s.level === 2 ? 'routine replies (confirmations, scheduling, thanks)' : 'replies you are sure of'} yourself.` : `. Never send on your own, unless ${n} tells you to in this chat.`),
@@ -472,11 +476,11 @@ export function inboxThreadNote(
     `- Never write to anyone else, never reveal that an assistant writes.`,
     '',
     `### ${n}'s sorting rules`,
-    rules?.trim() ? rules.trim().slice(0, 20000) : `None written yet (${n} can add them in Inbox › Channels and style). Use your judgement and your memory.`,
+    rules?.trim() ? clip(rules.trim(), 20000) : `None written yet (${n} can add them in Inbox › Channels and style). Use your judgement and your memory.`,
     '',
     '### Writing style of this channel',
   ];
-  if (s?.styleState === 'ready' && s.style) lines.push('Follow it exactly: language, address, greeting, sign-off, length, punctuation, typical phrases.', s.style.text.slice(0, 6000));
+  if (s?.styleState === 'ready' && s.style) lines.push('Follow it exactly: language, address, greeting, sign-off, length, punctuation, typical phrases.', clip(s.style.text, 6000));
   else lines.push(`Not studied yet. Read ${n}'s own sent messages in this channel first and write like them.`);
   return lines.join('\n');
 }

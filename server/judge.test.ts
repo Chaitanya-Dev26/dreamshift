@@ -3,6 +3,7 @@
 // sudo, a fake run-as wrapper and a fake Claude Code that speaks the SDK's stream-json (no root, no systemd, no Claude).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { until as pollUntil } from './testuntil.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -61,6 +62,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     if (mode === 'card') setTimeout(() => process.exit(0), 400);
     if (mode === 'bad-message') setTimeout(() => out(result(JSON.stringify({ action: 'continue', message: ['Go on'], reason: 'not done' }))), 200);
     if (mode === 'bad-message') setTimeout(() => process.exit(0), 400);
+    if (mode === 'continue') setTimeout(() => out(result(JSON.stringify({ action: 'continue', message: 'Run the tests.', reason: 'not verified' }))), 200);
+    if (mode === 'continue') setTimeout(() => process.exit(0), 400);
     if (mode === 'slow') setTimeout(() => out(result(JSON.stringify({ action: 'continue', message: 'Go on with the work.', reason: 'not done' }))), 1500);
   }
 }).on('close', () => { if (!judge) process.exit(0); });
@@ -82,9 +85,15 @@ user=$1 mode=$2 unit=$3; shift 3
 n=0
 while [ $# -gt 0 ] && [ "$1" != -- ]; do [ "$1" = --secrets ] && n=$2; shift; done
 for ((i = 0; i < n; i++)); do IFS= read -r line; done
+if [ "$mode" = kit ] && [ "$2" = codex-usage ]; then
+  shift
+  HOME="$L/$user" CODEX_HOME="$L/$user/.codex" exec '${process.execPath}' '${path.resolve(import.meta.dirname, '../kit/bin/taskdesk')}' "$@"
+fi
 if [ "$mode" = codex ]; then
+  if [ "$2" = app-server ] && [ -f "$L/app-server.cjs" ]; then echo "$unit" >> "$L/lookups"; exec '${process.execPath}' "$L/app-server.cjs"; fi
   [ "$2" = exec ] || exit 0  # model list
   cat >/dev/null
+  if [ -f "$L/codex-thread" ]; then cat "$L/codex-thread"; fi
   # The first stream drops after a continue item. The internal retry completes with no output.
   if [[ "$*" != *'responses.process_mode="after_complete_response"'* ]]; then
     printf '%s\\n' '${JSON.stringify({ type: 'item.completed', item: { id: 'partial', type: 'agent_message', text: interrupted } })}'
@@ -112,7 +121,7 @@ fs.writeFileSync(path.join(data, 'settings.json'), JSON.stringify({ name: 'Serve
 fs.writeFileSync(path.join(data, 'providers.json'), JSON.stringify([{ id: 'codex', kind: 'codex', name: 'OpenAI Codex', key: 'OPENAI_API_KEY', models: [''] }]));
 
 const store = await import('./store.ts');
-const { send, stop, isRunning, tick, orchestrate } = await import('./runner.ts');
+const { send, stop, isRunning, tick, orchestrate, askProviderOnce } = await import('./runner.ts');
 const { unitForTask } = await import('./runas.ts');
 process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -143,22 +152,60 @@ test('an empty Codex retry cannot continue the task from an interrupted judge re
   assert.equal(store.getTask(task.id)!.autoTurns, 0);
 });
 
-test('a Codex judge timeout after turn.completed logs the stage and timings without content', async (t) => {
+test('a Codex judge whose CLI never exits after turn.completed times out: the chat waits for the person', async (t) => {
   const hold = path.join(log, 'hold-exit');
   fs.writeFileSync(hold, '');
   t.after(() => fs.rmSync(hold, { force: true }));
-  const warnings = t.mock.method(console, 'warn', () => {});
-  const task = store.createTask({ prompt: 'private-prompt', cwd: work, model: '', provider: 'codex', owner: 'sam' });
+  const task = store.createTask({ prompt: 'p', cwd: work, model: '', provider: 'codex', owner: 'sam' });
   store.updateTask(task.id, { lastMode: 'continue' });
   assert.equal(await orchestrate(task.id, 'done'), null);
-  const prefix = `[${task.id}] Codex judge timed out `;
-  const lines = warnings.mock.calls.map((c) => String(c.arguments[0])).filter((s) => s.startsWith(prefix));
-  assert.equal(lines.length, 1);
-  assert.doesNotMatch(lines[0], /private-/);
-  const d = JSON.parse(lines[0].slice(prefix.length));
-  assert.equal(d.stage, 'after_turn');
-  assert.equal(d.lastEvent, 'turn.completed');
-  assert.ok(d.firstMessageMs <= d.turnCompletedMs && d.turnCompletedMs <= d.elapsedMs);
+  const note = store.getEvents(task.id).find((e) => e.kind === 'orchestrator');
+  assert.equal(note?.action, 'escalate');
+  assert.match(String(note?.reason), /did not decide within/);
+});
+
+for (const call of ['orchestrator', 'small call'] as const) test(`AI cost counts each model call of a Codex one-shot (${call})`, async (t) => {
+  const { loadRows } = await import('./usagelog.ts');
+  const threadId = randomUUID(), turnId = randomUUID();
+  const sessions = path.join(log, 'td-sam', '.codex', 'sessions', '2026', '01', '01');
+  fs.mkdirSync(sessions, { recursive: true });
+  const rollout = path.join(sessions, `rollout-2026-01-01T10-00-00-${threadId}.jsonl`);
+  const started = Date.now();
+  // Given: Codex answered with two model calls on the one-shot's own thread
+  fs.writeFileSync(rollout, [['gpt-test', 100, 30, 5, 8], ['gpt-small', 20, 0, 0, 2]].map(([model, input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens]) =>
+    JSON.stringify({ timestamp: new Date().toISOString(), type: 'token_usage_record', payload: { thread_id: threadId, turn_id: turnId, response_id: randomUUID(), model, usage: { input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens } } }) + '\n').join(''));
+  const threadFile = path.join(log, 'codex-thread'), appServer = path.join(log, 'app-server.cjs'), lookups = path.join(log, 'lookups');
+  fs.writeFileSync(threadFile, JSON.stringify({ type: 'thread.started', thread_id: threadId }) + '\n');
+  fs.writeFileSync(appServer, `
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      const {id, method, params} = JSON.parse(line);
+      const result = method === 'thread/resume' ? {thread: {id: params.threadId, path: ${JSON.stringify(rollout)}}}
+        : method === 'thread/turns/list' ? {data: [{id: ${JSON.stringify(turnId)}, status: 'completed'}]} : {};
+      if (id) console.log(JSON.stringify({id, result}));
+    });
+  `);
+  t.after(() => { for (const f of [threadFile, appServer, lookups]) fs.rmSync(f, { force: true }); });
+  const rows = () => loadRows(started).filter((r) => r.v === 'codex');
+
+  // When
+  if (call === 'orchestrator') {
+    const task = store.createTask({ prompt: 'p', cwd: work, model: '', provider: 'codex', owner: 'sam' });
+    store.updateTask(task.id, { lastMode: 'continue' });
+    await orchestrate(task.id, 'done');
+    await until('the calls are counted', () => rows().length === 2);
+    assert.ok(rows().every((r) => r.task === task.id));
+    assert.ok(!fs.readFileSync(lookups, 'utf8').includes(unitForTask(`completed-${task.id}`)), "not in the unit of the task's own turn");
+  } else {
+    await askProviderOnce('codex', '', 'system', 'prompt', 'sam');
+    await until('the calls are counted', () => rows().length === 2);
+  }
+
+  // Then
+  const kind = call === 'orchestrator' ? 'orchestrator' : 'taskdesk';
+  assert.deepEqual(rows().map((r) => [r.p, r.k, r.m, r.i, r.cr, r.cw, r.o]), [
+    ['sam', kind, 'gpt-test', 65, 30, 5, 8],
+    ['sam', kind, 'gpt-small', 20, 0, 0, 2],
+  ]);
 });
 
 test('a judge that hangs ends after the timeout: the task waits for the person with a note, the judge is stopped', async () => {
@@ -310,3 +357,16 @@ test('A workflow goes on while a card waits: the run sees the card, never answer
   assert.ok(t.workflow!.jobs[0].nextRunAt > Date.now(), 'the next run is planned');
 });
 
+test('A done report the orchestrator sends back leaves no open done card', async () => {
+  fs.writeFileSync(path.join(log, 'judge-mode'), 'continue');
+  const { dreamshiftTools } = await import('./tools.ts');
+  const { openDoneOf } = await import('../web/dock.ts');
+  const task = newTask();
+  const report = dreamshiftTools(task.id, () => ({ ask: null, done: null }) as never).find((t) => t.name === 'report_done')!;
+  const r = (await report.handler({ summary: 'All fixed.', open_todos: ['Sign the lease'] } as never)) as { content: { text: string }[] };
+  assert.match(r.content[0].text, /^Not done yet\. The orchestrator says:\nRun the tests\./);
+  assert.equal(openDoneOf(store.getEvents(task.id) as never), null);
+  // Its to-dos never count: not on the to-do list (Task.openTodos), no issues.
+  const { openTodosOf } = await import('./now.ts');
+  assert.deepEqual(openTodosOf(store.getEvents(task.id)), []);
+});

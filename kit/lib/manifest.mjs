@@ -100,7 +100,9 @@ export function checkServerJson(j, { origin = 'team', file } = {}) {
         }
       }
       if (meta.keys !== undefined && (!isObj(meta.keys) || !Object.entries(meta.keys).every(([n, k]) => UPPER.test(n) && isObj(k) && Object.keys(k).every(f => ['label', 'help', 'url', 'shared'].includes(f)) && (k.url === undefined || /^https:\/\/\S+$/.test(k.url))))) no('_meta.keys: { NAME: { label, help, url (https), shared } }')
-      if (meta.accounts !== undefined && meta.accounts !== true && meta.accounts !== false && !(isObj(meta.accounts) && UPPER.test(meta.accounts.env ?? '') && Object.keys(meta.accounts).length === 1)) no('_meta.accounts: true, or { env: NAME } (the env that pins the account address)')
+      // Several accounts are no switch: every connector with a sign-in takes them (server/connectorcatalog.ts
+      // takesAccounts). `accounts` only names the env that pins one account's address (Google, Microsoft).
+      if (meta.accounts !== undefined && !(isObj(meta.accounts) && UPPER.test(meta.accounts.env ?? '') && Object.keys(meta.accounts).length === 1)) no('_meta.accounts: { env: NAME } (the env that pins the account address); every connector with a sign-in takes several accounts without it')
       if (meta.thisMachine !== undefined) {
         const t = meta.thisMachine
         if (origin !== 'builtin') no('_meta.thisMachine: only Dreamshift setups')
@@ -221,11 +223,13 @@ export function manifestOf(c, opts) {
   return null
 }
 
-/** Whether a saved connector was made from this entry (its setup, team file, registry name or address). */
+/** Whether a saved connector (or catalog entry) was made from this entry: setup, team file, registry name or address. */
 export function madeFrom(m, c) {
-  if (m.source === 'dreamshift') return c.recipe === m.id || (!!m.server.url && !!c.url && !c.recipe && bare(c.url) === bare(m.server.url))
+  const url = c.url ?? c.server?.url
+  if (m.source === 'dreamshift') return c.recipe === m.id || (!!m.server.url && !!url && !c.recipe && bare(url).toLowerCase() === bare(m.server.url).toLowerCase())
   if (m.source === 'team' && c.source === 'team') return c.manifest === m.registryName || c.manifest === m.id
-  return (!!m.registryName && c.registryName === m.registryName) || (!!m.server.url && !!c.url && bare(c.url) === bare(m.server.url))
+  const sameSource = c.source === m.source || (!!c.server && m.source === 'team' && c.source === 'registry')
+  return (sameSource && !!m.registryName && c.registryName === m.registryName) || (!!m.server.url && !!url && bare(url).toLowerCase() === bare(m.server.url).toLowerCase())
 }
 
 /**
@@ -337,16 +341,20 @@ export function connectorFrom(m, { label = null, email, vars = {}, lenient = fal
   for (const n of Object.keys(vars)) if (!defs.some(v => v.name === n)) throw new Error(`--var ${n}: ${m.id} takes ${defs.length ? defs.map(v => v.name).join(', ') : 'no vars'}`)
   const values = {}
   const missingVars = []
+  // A value never becomes a key lookup (${OTHER_KEY} sent to this server) or a second line: neither one
+  // typed in nor the entry's own default (an entry from the registry or an address is not ours).
+  const unsafe = s => /\$\{|[\r\n\0]/.test(s)
   for (const v of defs) {
     const given = vars[v.name]
     if (given != null && given !== '') {
       const s = String(given)
-      // A value never becomes a key lookup (${OTHER_KEY} sent to this server) or a second line.
-      if (/\$\{|[\r\n\0]/.test(s)) throw new Error(`--var ${v.name}: no "\${" and no line breaks`)
+      if (unsafe(s)) throw new Error(`--var ${v.name}: no "\${" and no line breaks`)
       if (v.choices?.length && !v.choices.includes(s)) throw new Error(`--var ${v.name}: one of ${v.choices.join(', ')}`)
       values[v.name] = s
-    } else if (v.default != null) values[v.name] = v.default
-    else if (v.required === false) values[v.name] = ''
+    } else if (v.default != null) {
+      if (unsafe(String(v.default))) throw new Error(`${m.id}: the default of ${v.name} has "\${" or a line break; give it with --var ${v.name}=…`)
+      values[v.name] = String(v.default)
+    } else if (v.required === false) values[v.name] = ''
     else missingVars.push(v.name)
   }
   const sfx = suffixOf(label)
@@ -432,10 +440,10 @@ export function publisherOf(registryName) {
  */
 const CATEGORY_WORDS = [
   ['money', /\b(payments?|invoices?|invoicing|accounting|bank(ing)?|stripe|paypal|finance|financial|expenses?|billing|crypto|wallet|ledger)\b/],
-  ['sales', /\b(crm|sales|leads?|hubspot|salesforce|pipedrive|marketing|email campaigns?|newsletter|ads|advertising|seo|customer support|customer service|support tickets?|help ?desk)\b/],
+  ['sales', /\b(crm|sales|leads?|hubspot|salesforce|pipedrive|zendesk|intercom|freshdesk|marketing|email campaigns?|newsletter|ads|advertising|seo|customer support|customer service|support tickets?|help ?desk|help ?center)\b/],
   ['code', /\b(github|gitlab|bitbucket|git|code|coding|repos?|repository|repositories|pull requests?|ci|cd|devops|sentry|debug(ging)?|ide|npm|pypi|compiler|lint)\b/],
   ['cloud', /\b(aws|azure|gcp|google cloud|cloudflare|vercel|netlify|kubernetes|k8s|docker|terraform|serverless|hosting|deploy(ments?)?|infrastructure|dns)\b/],
-  ['data', /\b(databases?|sql|postgres(ql)?|mysql|mongodb|redis|supabase|bigquery|snowflake|analytics|data warehouse|spreadsheets?|csv|metrics|vector|monitoring|observability|logs|logging|dashboards?|traces|tracing)\b/],
+  ['data', /\b(databases?|sql|postgres(ql)?|mysql|mongodb|redis|supabase|bigquery|snowflake|analytics|data warehouse|spreadsheets?|csv|metrics|vector|monitoring|observability|logs|logging|dashboards?|traces|tracing|pagerduty|datadog|grafana|incidents?|on ?call)\b/],
   ['tasks', /\b(tasks?|todos?|issues?|tickets?|projects?|jira|linear|asana|trello|clickup|kanban|sprints?)\b/],
   ['design', /\b(design|figma|canva|images?|photos?|videos?|graphics|ui|ux|diagrams?|illustrations?)\b/],
   ['web', /\b(browser|web search|search engine|scrap(e|ing|er)|crawl(er|ing)?|websites?|urls?|news|weather|maps?)\b/],
@@ -479,13 +487,13 @@ export function fromRegistry(serverJson, opts = {}) {
   const id = origin === 'builtin' ? name.split('/')[1] : registryId(name, server.title || titleOf(name))
   const keys = new Map()
   const vars = new Map()
-  // A registry entry's key always carries its id (API_KEY → MCP_WEATHER_API_KEY, NOTES_TOKEN of notes → MCP_NOTES_NOTES_TOKEN),
+  // A foreign entry's key always carries its id (API_KEY → MCP_WEATHER_API_KEY, NOTES_TOKEN of notes → MCP_NOTES_NOTES_TOKEN),
   // so a second server that reads the same env name never gets the first one's key without asking.
-  const keyName = x => (origin !== 'registry' && UPPER.test(x) ? x : `${up(id)}_${up(x)}`)
-  const key = (base, info = {}) => {
+  const keyName = x => (!foreign && UPPER.test(x) ? x : `${up(id)}_${up(x)}`)
+  const key = (base, info = {}, raw = base) => {
     const n = foreign ? `${FOREIGN_KEY_PREFIX}${base}` : base
     if (!foreign && base.startsWith(FOREIGN_KEY_PREFIX)) throw new Error(`\${${base}}: key names starting with ${FOREIGN_KEY_PREFIX} are kept for registry entries`)
-    if (!keys.has(n)) keys.set(n, { name: n, base, ...(info.description ? { help: info.description } : {}) })
+    if (!keys.has(n)) keys.set(n, { name: n, base, raw, ...(info.description ? { help: info.description } : {}) })
     return `\${${n}}`
   }
   const variable = (n, info = {}) => {
@@ -505,14 +513,19 @@ export function fromRegistry(serverJson, opts = {}) {
    * input is secret. Returns null when an optional part has no value (the argument is then left out).
    */
   const template = (value, defs, { secret = false, optional = false } = {}) => {
-    let open = false
-    const out = String(value).replace(/\{([A-Za-z0-9_.-]+)\}/g, (_, x) => {
+    const s = String(value)
+    if (optional) {
+      for (const [, x] of s.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)) {
+        if (origin === 'builtin' && BUILTIN_PLACEHOLDERS.includes(x)) continue
+        const d = defs?.[x] ?? {}
+        if (d.default == null && d.isRequired !== true) return null
+      }
+    }
+    return s.replace(/\{([A-Za-z0-9_.-]+)\}/g, (_, x) => {
       if (origin === 'builtin' && BUILTIN_PLACEHOLDERS.includes(x)) return `\${${x}}`
       const d = defs?.[x] ?? {}
-      if (optional && d.default == null && d.isRequired !== true) open = true
-      return secret || d.isSecret ? key(keyName(x), d) : variable(up(x), d)
+      return secret || d.isSecret ? key(keyName(x), d, x) : variable(up(x), d)
     })
-    return open ? null : out
   }
   const remotes = Array.isArray(server.remotes) ? server.remotes : []
   const remote = remotes.find(r => r?.type === 'streamable-http') ?? remotes.find(r => r?.type === 'sse')
@@ -543,7 +556,7 @@ export function fromRegistry(serverJson, opts = {}) {
       } else if (h.value != null && !h.isSecret) headers[h.name] = String(h.value)
       // "Authorization" without a template is a bearer token: store just the token.
       else if (/^authorization$/i.test(h.name)) headers[h.name] = `Bearer ${key(`${up(id)}_TOKEN`, h)}`
-      else if (h.isSecret) headers[h.name] = key(keyName(h.name), h)
+      else if (h.isSecret) headers[h.name] = key(keyName(h.name), h, h.name)
       else if (h.isRequired || h.default != null) headers[h.name] = variable(up(h.name), h)
     }
     if (Object.keys(headers).length) s.headers = headers
@@ -579,7 +592,7 @@ export function fromRegistry(serverJson, opts = {}) {
         const v = template(e.value, e.variables, { secret: !!e.isSecret, optional: !e.isRequired && !e.isSecret })
         if (v != null) env[e.name] = v
       } else if (e.value != null && !e.isSecret) env[e.name] = String(e.value)
-      else if (e.isSecret) env[e.name] = key(keyName(e.name), e)
+      else if (e.isSecret) env[e.name] = key(keyName(e.name), e, e.name)
       else if (e.isRequired || e.default != null) env[e.name] = variable(own, e)
     }
     if (Object.keys(env).length) s.env = env
@@ -599,8 +612,8 @@ export function fromRegistry(serverJson, opts = {}) {
 
   // Keys: their labels, key pages and sharing from _meta (the help is the standard's description).
   const keyMeta = isObj(meta.keys) ? meta.keys : {}
-  const keyList = [...keys.values()].map(({ base, ...k }) => {
-    const x = keyMeta[base] ?? {}
+  const keyList = [...keys.values()].map(({ base, raw, ...k }) => {
+    const x = keyMeta[raw] ?? keyMeta[base] ?? {}
     return { ...k, ...(x.label ? { label: x.label } : {}), ...(x.help && !k.help ? { help: x.help } : {}), ...(x.url ? { url: x.url } : {}), ...(x.shared ? { shared: true } : {}) }
   })
   const auth = { kind: keyList.length ? 'key' : s.url ? 'oauth' : 'none' }
@@ -618,13 +631,19 @@ export function fromRegistry(serverJson, opts = {}) {
   const repository = isObj(server.repository) && typeof server.repository.url === 'string' && /^https:\/\/\S+$/.test(server.repository.url) ? server.repository.url : undefined
   const websiteUrl = typeof server.websiteUrl === 'string' && /^https?:\/\/\S+$/.test(server.websiteUrl) ? server.websiteUrl : undefined
   const thisMachine = origin === 'builtin' && (meta.thisMachine === true || !!machine)
+  const publisher = publisherOf(name)
   const m = {
     id,
     title,
     about: String(server.description ?? '').slice(0, 300),
-    publisher: publisherOf(name),
+    publisher,
     ...(icon ? { icon } : {}),
-    category: CATEGORIES.includes(meta.category) ? meta.category : categoryOf(`${title} ${name.split('/')[1] ?? ''} ${server.description ?? ''}`),
+    category: CATEGORIES.includes(meta.category)
+      ? meta.category
+      : [
+          categoryOf(`${title} ${name.split('/')[1] ?? ''} ${publisher.domain ?? ''}`),
+          categoryOf(server.description ?? ''),
+        ].find(c => c !== 'other') ?? 'other',
     registryName: name,
     ...(server.version ? { version: String(server.version) } : {}),
     ...(websiteUrl ? { websiteUrl } : {}),
@@ -633,7 +652,6 @@ export function fromRegistry(serverJson, opts = {}) {
     server: s,
     auth,
     ...(vars.size ? { vars: [...vars.values()] } : {}),
-    ...(meta.accounts ? { accounts: true } : {}),
     ...(isObj(meta.accounts) && UPPER.test(meta.accounts.env ?? '') ? { account: { env: meta.accounts.env } } : {}),
     ...(thisMachine ? { thisMachine: true } : {}),
     ...(thisMachine && strings(meta.platforms) && meta.platforms.length ? { platforms: meta.platforms.filter(x => PLATFORMS.includes(x)) } : {}),

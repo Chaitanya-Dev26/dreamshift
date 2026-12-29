@@ -7,9 +7,10 @@
 // vX.Y.Z tag, on beta the newest vX.Y.Z-beta.N or vX.Y.Z tag. GitHub's public API, at most twice an hour, without any name or host in the request.
 // `TASKDESK_VERSION_CHECK=off` turns it off. GET /api/version and GET /api/server-update carry the result.
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { homeData } from './datahome.ts';
 import { STAR_REPO } from './githubstar.ts';
 import type { Channel } from './serverupdate.ts';
 
@@ -67,7 +68,7 @@ export function newestRelease(tags: string[]): string | null {
  * The newest tag the beta channel installs: vX.Y.Z-beta.N or vX.Y.Z, compared as versions (X.Y.Z is newer than every
  * X.Y.Z-beta.N; betas by their number). The same rule as td_newest_beta in scripts/update-channel.sh. Else null.
  */
-export function newestBeta(tags: string[]): string | null {
+export function betaChannelTag(tags: string[]): string | null {
   let best: { tag: string; v: number[] } | null = null;
   for (const tag of tags) {
     const m = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.(0|[1-9]\d*))?$/.exec(tag);
@@ -101,14 +102,18 @@ export function pkgVersion(): string | null {
   return pkgCache;
 }
 
-let runningCache: Running | null | undefined;
-/** The commit this service runs and its commit time (read once: a new version restarts the service). */
-export function running(): Running | null {
-  if (runningCache !== undefined) return runningCache;
+let runningCache: { at: number; value: Running | null } | undefined;
+/**
+ * The commit this service runs and its commit time, read again after a minute: an update without service code installs
+ * a new commit and restarts nothing. While an install on this computer is unfinished (scripts/update-mac.sh) the copy
+ * is already on the new commit and the old code still runs: the commit read before stays.
+ */
+export function running(now = Date.now()): Running | null {
+  if (runningCache && (now - runningCache.at < 60_000 || existsSync(path.join(homeData(), 'update-unfinished')))) return runningCache.value;
   const out = git('log', '-1', '--format=%H %ct');
   const m = out ? /^([0-9a-f]{40}) (\d+)$/.exec(out) : null;
-  runningCache = m ? { commit: m[1], at: Number(m[2]) * 1000 } : null;
-  return runningCache;
+  runningCache = { at: now, value: m ? { commit: m[1], at: Number(m[2]) * 1000 } : null };
+  return runningCache.value;
 }
 
 type Fetch = typeof fetch;
@@ -147,7 +152,7 @@ export async function checkBehind(run: Running, repo: string, channel: Channel |
   let target = 'HEAD';
   if (channel === 'stable' || channel === 'beta') {
     const tags = await tagsOf(repo, fetcher);
-    const tag = channel === 'beta' ? newestBeta(tags) : newestRelease(tags);
+    const tag = channel === 'beta' ? betaChannelTag(tags) : newestRelease(tags);
     if (!tag) return null; // no release yet: the channel stays where it is
     target = tag;
   }

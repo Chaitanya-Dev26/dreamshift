@@ -1,8 +1,7 @@
-// The kit's small shared helpers (lib/util.mjs): slug, fill and placeholders, readJson's fallback and writeJson's
-// atomic write. HOME / TASKDESK_KIT_HOME are temp folders, set before the import (util.mjs reads them at import time).
+// The kit's small shared helpers (lib/util.mjs): slug, fill and placeholders, readJson's fallback and writeJson's mode
+// (the whole-file write itself: writeatomic.test.mjs). HOME / TASKDESK_KIT_HOME are temp folders, set before the
+// import (util.mjs reads them at import time).
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,7 +10,7 @@ import { test } from 'node:test'
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ckutil-')))
 process.env.HOME = root
 process.env.TASKDESK_KIT_HOME = path.join(root, 'kit')
-const { CONFIG_DIR, HOME, fill, placeholders, readJson, slug, writeJson } = await import('../lib/util.mjs')
+const { CONFIG_DIR, HOME, expandKitPath, fill, placeholders, readJson, slug, writeJson } = await import('../lib/util.mjs')
 
 test('HOME and the config folder come from the environment at import time', () => {
   assert.equal(HOME, root)
@@ -41,7 +40,7 @@ test('slug: accented letters lose the mark and keep the letter (#1157)', () => {
   assert.equal(slug('José Müller'), 'jose-muller')
 })
 
-test('slug: ß becomes ss, like the server\'s slug (server/folderpick.ts)', () => {
+test('slug: ß becomes ss, like the server\'s folderSlug (server/folderpick.ts)', () => {
   assert.equal(slug('Größe Über Ärger'), 'grosse-uber-arger')
   assert.equal(slug('STRASSE ẞ'), 'strasse-ss')
 })
@@ -54,6 +53,13 @@ test('fill: ${HOME} and ${TASKDESK_KIT_HOME} are paths, other names come from th
   assert.equal(fill('Bearer ${API_KEY}', lookup), 'Bearer k-123')
   assert.equal(fill('${HOME}:${API_KEY}:${MISSING}', lookup), `${root}:k-123:`)
   assert.equal(fill('no placeholders here', lookup), 'no placeholders here')
+})
+
+test('expandKitPath: ${HOME} and ${TASKDESK_KIT_HOME} (the config folder, or the one given) filled in, nothing else', () => {
+  assert.equal(expandKitPath('${TASKDESK_KIT_HOME}/ms365/a.json'), path.join(root, 'kit', 'ms365/a.json'))
+  assert.equal(expandKitPath('${HOME}/x/${TASKDESK_KIT_HOME}', '/other'), `${root}/x//other`)
+  assert.equal(expandKitPath('${OTHER}/y'), '${OTHER}/y')
+  assert.equal(expandKitPath(undefined), '')
 })
 
 test('placeholders: the key names a value needs, never HOME or TASKDESK_KIT_HOME', () => {
@@ -84,45 +90,4 @@ test('writeJson: makes the folders, writes mode 600 and leaves no temp file behi
   assert.equal(fs.readFileSync(file, 'utf8'), '{"b":2}\n')
   assert.deepEqual(readJson(file, null), { b: 2 })
   assert.deepEqual(fs.readdirSync(path.dirname(file)), ['data.json'])
-})
-
-test('writeJson: removes its temp file if the rename fails', () => {
-  const dir = fs.mkdtempSync(path.join(root, 'write-err-'))
-  const targetDir = path.join(dir, 'occupied.json')
-  fs.mkdirSync(targetDir)
-  assert.throws(() => writeJson(targetDir, { ok: true }))
-  assert.deepEqual(fs.readdirSync(dir), ['occupied.json'])
-})
-
-test('writeJson: concurrent writers across processes do not collide or leave temp files', async t => {
-  const dir = fs.mkdtempSync(path.join(root, 'write-concurrent-'))
-  const file = path.join(dir, 'shared.json')
-  const moduleUrl = new URL('../lib/util.mjs', import.meta.url).href
-  const steps = 25
-
-  const startWorker = async i => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', `
-      import { writeJson } from ${JSON.stringify(moduleUrl)}
-      process.send('ready')
-      process.once('message', () => {
-        for (let step = 0; step < ${steps}; step++) {
-          writeJson(${JSON.stringify(file)}, { worker: ${i}, step })
-        }
-        process.disconnect()
-      })
-    `], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
-    t.after(() => child.kill())
-    const exit = once(child, 'exit')
-    await Promise.race([once(child, 'message'), exit.then(() => { throw new Error('child exited before ready') })])
-    return { child, exit }
-  }
-
-  const workers = await Promise.all(Array.from({ length: 8 }, (_, i) => startWorker(i)))
-  for (const { child } of workers) child.send('go')
-  for (const { exit } of workers) assert.deepEqual(await exit, [0, null])
-
-  assert.deepEqual(fs.readdirSync(dir), ['shared.json'])
-  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
-  assert.equal(typeof parsed.worker, 'number')
-  assert.equal(typeof parsed.step, 'number')
 })
