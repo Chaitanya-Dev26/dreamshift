@@ -173,7 +173,7 @@ export const YourTodos = memo(function YourTodos({ tasks, all, onOpen, onTick, o
   const flip = (r: Row, done: boolean) => {
     setFlipped((m) => new Map(m).set(r.key, done));
     const own = r.own;
-    const call = undoable(tr(done ? "Ticked “{text}”" : "Unticked “{text}”", { text: own.text.slice(0, 40) }), () => api.editTodo(own.id, { done }), () => api.editTodo(own.id, { done: !done }).then(reload));
+    const call = undoable(tr(done ? "Ticked “{text}”" : "Unticked “{text}”", { text: own.text.slice(0, 40) }), () => api.editTodo(own.id, { done }), () => api.editIssue(own.id, { status: own.status }).then(reload));
     Promise.resolve(call)
       .then(() => load())
       .catch((e: Error) => {

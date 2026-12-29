@@ -425,7 +425,7 @@ export type Todo = { text: string; done?: boolean; doneAt?: number; due?: string
 /** The person's own to-dos and groups (server/todos.ts). `due`: "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM", local time;
  *  `remind`: minutes before the due time (the due time itself always reminds). */
 export type TodoGroup = { id: string; name: string; color: string };
-export type OwnTodo = { id: string; text: string; notes?: string; group?: string; due?: string; /** 0 none, 1 urgent … 4 low (the issue's) */ priority?: number; remind?: number[]; done?: boolean; doneAt?: number; taskId?: string; agentTask?: string; /** from a done card: its task, the card and its place on it */ card?: IssueCard; at: number; updatedAt: number };
+export type OwnTodo = { id: string; text: string; status: IssueStatus; notes?: string; group?: string; due?: string; /** 0 none, 1 urgent … 4 low (the issue's) */ priority?: number; remind?: number[]; done?: boolean; doneAt?: number; taskId?: string; agentTask?: string; /** from a done card: its task, the card and its place on it */ card?: IssueCard; at: number; updatedAt: number };
 /** A to-do of a done card (server/issues.ts `syncCardTodos`). */
 export type IssueCard = { task: string; event: string; i: number };
 /** Issues (server/issues.ts, docs/todos.md): the to-dos grown into an issue tracker, shared with the team. */
