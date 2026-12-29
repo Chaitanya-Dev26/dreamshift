@@ -560,7 +560,7 @@ export function ModelsPage({ onClose, onSaved, onSignIn }: { onClose: () => void
     setBusy(true);
     api
       .setProviderKey(p.id, keyValue.trim())
-      .then((st) => (setKeyFor(null), setKeyValue(''), st.ready ? onSaved(tr('{name}: key saved.', { name: st.name })) : setError(`${st.name}: ${st.status}`), providersChanged()))
+      .then((st) => (setKeyFor(null), setKeyValue(''), setError(st.ready ? '' : `${st.name}: ${st.status}`), st.ready && onSaved(tr('{name}: key saved.', { name: st.name })), providersChanged()))
       .catch(fail)
       .finally(() => setBusy(false));
   };
