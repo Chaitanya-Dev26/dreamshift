@@ -260,6 +260,14 @@ test('a task that waits at a limit goes on once, though both ways on find the sa
   assert.equal(store.getEvents(id).filter((e) => e.kind === 'activity' && e.act === 'provider').length, 1);
 });
 
+test('Automatic picked at a limit: the chat goes on at once, as on a model picked by hand', async (t) => {
+  const { baseUrl } = await localServer(t);
+  const { id } = belowLocal(t, ollama(baseUrl));
+  store.updateTask(id, { pending: 'limit' });
+  await move(id, 'auto', 'auto');
+  await until('the chat goes on', () => store.getEvents(id).some((e) => e.kind === 'user'));
+});
+
 test('a chat on Automatic that moved up to the strong model at a limit goes back on the strong one', async () => {
   const id = taskOn('codex', 'gpt-test', { pending: 'reply', route: { pick: 'opus', up: true }, limitFrom: { provider: 'claude', model: 'sonnet', until: Date.now() - 1000 } });
   await returnFromLimit();

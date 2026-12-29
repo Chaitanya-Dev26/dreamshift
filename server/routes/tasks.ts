@@ -1756,6 +1756,12 @@ export function register(router: Router) {
           return json(res, 200, { ok: true });
         }
         if (action === 'model') {
+          // A task that waits for a usage limit goes on at once on the new model.
+          const goOn = (to: string) => {
+            if (task.pending !== 'limit' || isRunning(task.id)) return;
+            updateTask(task.id, { limitResetsAt: null });
+            void send(task.id, `${userName()} moved this chat to ${to}${task.limitNoModel ? '' : ' after the usage limit'}. Continue where you stopped.`, 'continue', 'system', undefined, { resume: true });
+          };
           // Automatic again: the router picks the subscription and its model before the next turn.
           if (isAuto(body)) {
             if (task.route) return json(res, 200, { ok: true });
@@ -1768,6 +1774,7 @@ export function register(router: Router) {
               ...(!isRunning(task.id) ? { liveMessages: engineCan(engineOf(getProvider(start.provider)), 'liveMessages') } : {}),
             });
             activity(task.id, 'provider', 'Model: Automatic', { by: byOf(ctx, task.id) });
+            goOn('Automatic');
             return json(res, 200, { ok: true });
           }
           const current = task.provider ?? 'claude';
@@ -1792,11 +1799,7 @@ export function register(router: Router) {
           const from = task.pending === 'limit' && leaving.id === current ? backOf(task, leaving, p) : null;
           setTaskModel(ctx, task, p.id, model, from ? getProvider(from.provider).name : undefined);
           updateTask(task.id, { limitFrom: from });
-          // A task that waits for a usage limit goes on at once on the new model.
-          if (task.pending === 'limit' && !isRunning(task.id)) {
-            updateTask(task.id, { limitResetsAt: null });
-            void send(task.id, `${userName()} moved this chat to ${modelLabel(p, model)}${task.limitNoModel ? '' : ' after the usage limit'}. Continue where you stopped.`, 'continue', 'system', undefined, { resume: true });
-          }
+          goOn(modelLabel(p, model));
           return json(res, 200, { ok: true });
         }
         if (action === 'priority') {
