@@ -1,6 +1,6 @@
 # Incoming webhooks
 
-An incoming webhook gives each person a secret URL that external tools (a failing CI run, a Sentry alert, a form) can `POST` to in order to start a chat — or, when explicitly enabled on that webhook, send a message to an existing chat.
+An incoming webhook gives each person a secret URL that external tools (a failing CI run, a Sentry alert) can `POST` to in order to start a chat — or, when explicitly enabled on that webhook, send a message to an existing chat.
 
 Incoming webhooks are **off by default**: no tokens exist until you create one in **Settings › Webhooks**, and requests to `/webhook/*` return `404` until a valid token matches.
 
@@ -13,7 +13,7 @@ Incoming webhooks are **off by default**: no tokens exist until you create one i
 
 ## Create a webhook
 
-1. Open **Settings › Webhooks** (under **Access**).
+1. Open **Settings › Webhooks** (under **Connections**).
 2. Give the webhook a name (for example `GitHub CI` or `Sentry alerts`), and optionally a default folder and whether it may reply to existing chats.
 3. Click **Create webhook** and copy the one-time URL (or the ready-to-run `curl` command).
 
@@ -33,17 +33,11 @@ curl -X POST 'https://your-host.example/webhook/tdwh_...' \
   }'
 ```
 
-`links` names what the delivery is about: one `https://` link or a list of them (at most 50; a form sends the field once per link). The chat sees them under its title, and with **May reply to existing chats** they pick the chat (below) before any link in `text`.
+`links` names what the delivery is about: one `https://` link or a list of them (at most 50). The chat sees them under its title, and with **May reply to existing chats** they pick the chat (below) before any link in `text`.
 
 A sender that may deliver the same thing twice (a retry after a timeout or a `5xx`) sends an `Idempotency-Key` header, the same for every try of one delivery: within 15 minutes a repeat gets the first answer again, with `Idempotent-Replay: true`, instead of starting a second chat.
 
-Plain text (`Content-Type: text/plain`) is also accepted, using the raw body as `text`. So is a form (`Content-Type: application/x-www-form-urlencoded`, what an HTML form or a form service posts) with the same fields:
-
-```bash
-curl -X POST 'https://your-host.example/webhook/tdwh_...' \
-  --data-urlencode 'title=New signup' \
-  --data-urlencode 'text=Ann wants a demo'
-```
+Plain text (`Content-Type: text/plain`) is also accepted, using the raw body as `text`.
 
 If you prefer not to put the secret token in the URL path, send it in the `Authorization` header to `/webhook`:
 
@@ -66,7 +60,7 @@ curl -X POST 'https://your-host.example/webhook/tdwh_...' \
 
 With **May reply to existing chats** on, a delivery without `taskId` that names a link one of your open chats produced goes into that chat as a message instead of starting a new one. "Produced" means the chat's agent printed the link: in a command's output (`gh pr create`, a deploy), its own text or its done card. So a review or a comment on the pull request a chat opened, or an alert about the deploy it made, reaches the agent that knows the change.
 
-- Dreamshift reads the delivery's `links` first, then the `https://` links of its text (at most 50 each) and compares them exactly, without `#fragment` and letter case: `/pull/12` never matches `/pull/123`. A link that another link of the delivery extends (the repository of a pull request) does not count. Neither does who sent it: a GitHub delivery's text has no account page (below).
+- Dreamshift reads the delivery's `links` first, then the `https://` links of its text (at most 50 each) and compares them exactly, without `#fragment` and letter case: `/pull/12` never matches `/pull/123`. A link that another link of the delivery extends (the repository of a pull request) does not count. Neither does who sent it: a GitHub delivery's text has no account page (below). A GitHub, Sentry or Linear delivery is matched only by its own link fields (the issue, pull request, run or alert it is about), never by a link in a comment's, review's or issue's body: anyone who may comment on a public repository writes those.
 - Several chats produced it: the most specific link first, then your newest open chat. A side chat counts for its main chat. Only your own chats; archived and incognito chats never.
 - The message goes in as Dreamshift, not as you, framed as untrusted input like any webhook text, with the link it matched. It answers no card you have open.
 - No chat produced any of the links: a new chat starts as before. A webhook without **May reply to existing chats** works as before.
@@ -77,7 +71,7 @@ These services post their own JSON, without a `text` field. Paste the webhook UR
 
 - The chat's title says what happened, for example `GitHub workflow_run completed: CI` or `Sentry issue created: TypeError …`. The text is the delivery's JSON (GitHub's API links and account pages left out — with PR references in CI payloads turned into their web links so replies route back to the PR's chat — cut to 32,000 characters), framed as untrusted input like any other webhook text.
 - GitHub: either content type works (`application/json`, or the default `application/x-www-form-urlencoded`). GitHub's `ping`, sent when you add the hook, gets `200 OK` and starts no chat.
-- A redelivery (a timeout, a `5xx`, or **Redeliver** in GitHub) within 15 minutes gets the first answer again, with `Idempotent-Replay: true`, instead of starting a second chat. Dreamshift matches it by the delivery's id (`X-GitHub-Delivery`, Sentry's `Request-ID`, `Linear-Delivery`). Any other caller can do the same with an `Idempotency-Key` header.
+- A redelivery (a timeout, a `5xx`, or **Redeliver** in GitHub) within 15 minutes gets the first answer again, with `Idempotent-Replay: true`, instead of starting a second chat. One that was refused (a `4xx`) is tried again. Dreamshift matches it by the delivery's id (`X-GitHub-Delivery`, Sentry's `Request-ID`, `Linear-Delivery`). Any other caller can do the same with an `Idempotency-Key` header.
 - Pick only the events you want a chat for: every delivery starts a chat, and the 10-per-minute limit below still holds. Deliveries over 1 MiB (a push with very many commits, for example) are refused with `413`.
 
 ## From any other service (GitLab, Bitbucket, Jenkins, …)

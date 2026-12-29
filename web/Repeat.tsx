@@ -1,6 +1,7 @@
 // The Repeat picker (web/repeat.ts has the rules): New task's Repeat chip (⇧⌘E) and the Scheduled page's Edit
 // schedule (S) use it. A small popover: how often (↑/↓ or 1-6), then the time, the weekday or the day of the month,
 // or a cron of the person's own. ↵ or Done takes it, esc closes.
+import { escUsed } from "./typing.ts";
 import { ariaKeys } from "./keys.ts";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { I } from "./icons.tsx";
@@ -10,6 +11,7 @@ import { Label } from "./components/ui/label.tsx";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "./components/ui/popover.tsx";
 import { TimePick } from "./DatePick.tsx";
 import { useT } from "./i18n.ts";
+import { ownEnter } from "./typing.ts";
 import { KIND_LABEL, WEEKDAYS, cronProblem, repeatWords, toCron, type Repeat, type RepeatKind } from "./repeat.ts";
 
 /** A picker of New task or the Scheduled page (Repeat, folder, place, model) in shadcn's Popover: `trigger` is its
@@ -57,10 +59,9 @@ export function RepeatPicker({ value, onDone, onClose, edit = false, className =
         if (!e.currentTarget.contains(t) || (t.closest?.("[role=combobox]") && ["Enter", " ", "ArrowDown", "ArrowUp"].includes(e.key))) return void e.stopPropagation();
         const typing = e.target instanceof HTMLInputElement;
         if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
+          escUsed(e);
           onClose();
-        } else if (e.key === "Enter") {
+        } else if (e.key === "Enter" && !ownEnter(e.nativeEvent)) {
           e.preventDefault();
           e.stopPropagation();
           done();

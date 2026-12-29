@@ -16,6 +16,15 @@ object Stacks {
     const val GRACE_MS = 5_000.0
     const val BUNDLE_MAX_MS = 15_000.0
 
+    /** The card on screen and its revision (id null: none, the monitor view). */
+    data class Shown(val id: String?, val rev: Int)
+    enum class ShownReset { NONE, ITEMS, ALL }
+    /** What a change of the card on screen clears (web/stack.ts shownReset): another card starts clean (ALL: every item
+     *  ticked, no error), a newer revision of the same card ticks every item again (ITEMS). A failed pick hands its own
+     *  card as `seen` before it returns there, so the way back is a retry that keeps both (NONE). */
+    fun shownReset(seen: Shown, now: Shown): ShownReset =
+        if (seen.id != now.id) ShownReset.ALL else if (seen.rev != now.rev) ShownReset.ITEMS else ShownReset.NONE
+
     data class Counts(val total: Int, val waiting: Int, val decided: Int, val running: Int, val done: Int, val failed: Int, val withdrawn: Int)
     data class FilterCounts(val all: Int, val open: Int, val active: Int, val done: Int)
 
@@ -55,12 +64,13 @@ object Stacks {
         events.lastOrNull { it.kind == "stack" && it.hidden == null && it.closed.isNullOrEmpty() && it.cards.orEmpty().any(::waiting) }
 
     /** A stack whose cards are all decided yet still in flight (queued in grace, sent, or running) and not superseded
-     *  by a newer done card: stays in the dock as a live progress monitor (web/stack.ts `monitorStackOf`). */
+     *  by a newer done report (`Cards.doneStands`): stays in the dock as a live progress monitor (web/stack.ts
+     *  `monitorStackOf`). */
     fun monitorStack(events: List<ChatEvent>): ChatEvent? {
         for (i in events.lastIndex downTo 0) {
             val e = events[i]
             if (e.hidden != null) continue
-            if (e.kind == "done") return null
+            if (Cards.doneStands(e)) return null
             if (e.kind == "stack" && e.closed.isNullOrEmpty()) {
                 val cards = e.cards.orEmpty()
                 if (cards.any(::waiting)) return null
@@ -69,6 +79,10 @@ object Stacks {
         }
         return null
     }
+
+    /** A card that keeps its stack from being finished: still waiting, running, or picked and not sent to the agent yet
+     *  (web/stack.ts unfinishedCard). */
+    fun unfinished(c: StackCard): Boolean = waiting(c) || c.state == "running" || (c.state == "decided" && c.decision?.sent != true)
 
     /** Decided cards still inside the 5 s grace window (not yet handed to the agent). */
     fun unsent(cards: List<StackCard>): List<StackCard> =
@@ -143,7 +157,7 @@ object Stacks {
         if (q.isEmpty()) return null
         val order = shown(cards).map { it.id }
         val at = if (from == null) -1 else order.indexOf(from)
-        return q.firstOrNull { order.indexOf(it) > at && it !in skipped } ?: q[0]
+        return q.firstOrNull { id -> order.indexOf(id) > at && id !in skipped && cards.none { it.id == id && asking(it) } } ?: q[0]
     }
 
     fun previous(cards: List<StackCard>, from: String?): String? {

@@ -10,9 +10,11 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-gate-'));
 process.env.TASKDESK_DATA = path.join(dir, 'data');
 fs.mkdirSync(process.env.TASKDESK_DATA, { recursive: true });
 
-const { gateDecision, runGate, gateFailure, isQuietEnd, workflowEnd, quietNote, doneBackToWorkflows, quietLineToHide } = await import('./schedgate.ts');
+const { gateDecision, runGate, gateFailure, isFailedEnd, isQuietEnd, workflowEnd, quietNote, doneBackToWorkflows, quietLineToHide } = await import('./schedgate.ts');
 const store = await import('./store.ts');
-const { tick } = await import('./runner.ts');
+const { tick, runJobNow } = await import('./runner.ts');
+const { cleanEnv } = await import('./env.ts');
+const { isServer } = await import('./mode.ts');
 
 const r = (code: number | null, out = '', err = '', timedOut = false) => ({ code, out, err, timedOut });
 
@@ -55,9 +57,29 @@ test('runGate runs the command in a shell with its exit code and output', async 
   assert.equal((await runGate('pwd', path.join(dir, 'gone'), null, 't1')).out.trim(), os.homedir());
 });
 
+test('runGate gives the gate the PATH of an agent session, with the tools Dreamshift installed', async () => {
+  const tools = path.join(dir, 'tools');
+  fs.mkdirSync(tools, { recursive: true });
+  // A name no computer has, in place of the gh the welcome tour puts there.
+  fs.writeFileSync(path.join(tools, 'td-gate-tool'), '#!/bin/sh\necho found\n', { mode: 0o755 });
+  const before = process.env.TASKDESK_TOOLS;
+  process.env.TASKDESK_TOOLS = tools;
+  try {
+    assert.equal((await runGate('printf %s "$PATH"', dir, null, 't1')).out, cleanEnv().PATH);
+    // A server's sessions have no tools folder on their PATH (env.ts), so its gates have none either.
+    if (!isServer()) assert.deepEqual(await runGate('td-gate-tool', dir, null, 't1'), { code: 0, out: 'found\n', err: '', timedOut: false });
+  } finally {
+    if (before === undefined) delete process.env.TASKDESK_TOOLS;
+    else process.env.TASKDESK_TOOLS = before;
+  }
+});
+
 test('runGate: a TASKDESK_SKIP line survives a log longer than the output limit', async () => {
   const skipped = await runGate(`printf 'TASKDESK_SKIP\\n%300000s' x`, dir, null, 't1');
   assert.deepEqual(gateDecision(skipped), { run: false });
+  // The kept output is the real end of the log, without a line Dreamshift made up.
+  assert.ok(!skipped.out.includes('TASKDESK_SKIP'));
+  assert.equal(gateFailure({ ...skipped, code: null, timedOut: true }), null);
 });
 
 test('a due run whose gate says skip starts no turn and shows nothing', async () => {
@@ -100,6 +122,20 @@ test('quiet end: one line that starts with "Quiet:", or no text', () => {
   assert.equal(isQuietEnd('Nothing new: the listings are unchanged.'), false);
   assert.equal(isQuietEnd('Quiet: nothing new.\nBut should I also watch the other repo?'), false);
   assert.equal(isQuietEnd('Alice asked whether Tuesday works. Should I answer yes?'), false);
+});
+
+test('quiet and failed ends count in bold, italics or code too', () => {
+  for (const t of ['**Quiet:** nothing new.', '**Quiet**: nothing new.', '**Quiet: nothing new.**', '_Quiet: nothing new._', '`Quiet: nothing new.`']) {
+    assert.equal(isQuietEnd(t), true, t);
+    assert.equal(workflowEnd(t, 0), null, t);
+    assert.equal(quietLineToHide([{ id: 'a', kind: 'assistant', text: t }], t), 'a', t);
+  }
+  for (const t of ['**Failed:** no login.', '**Failed**: no login.', '**Failed: no login.**']) assert.equal(isFailedEnd(t), true, t);
+  assert.equal(isQuietEnd('Merged #12.\n\n**Quiet:** #12 merged.', true), true);
+  // A text that only has the word in it, or more lines, is a report as before.
+  assert.equal(isQuietEnd('**Quiet** week: three mails need you.'), false);
+  assert.equal(isQuietEnd('**Quiet:** nothing new.\nShould I watch the other repo?'), false);
+  assert.equal(isFailedEnd('The deploy **failed:** please look.'), false);
 });
 
 test('a run with something for the person surfaces; only the quiet end stays in Workflows', () => {
@@ -246,6 +282,80 @@ test('two jobs due at the same time both run: the second waits for the next free
   assert.equal(job('a').tally?.runs ?? 0, 0, 'a skipped check is no run');
 });
 
+test('routines a sleeping computer left hours overdue wait their turn instead of being skipped', async () => {
+  const t = store.createTask({ prompt: 'x', cwd: dir, model: 'opus', title: 'Morning routines' });
+  const due = Date.now() - 3 * 3_600_000;
+  store.updateTask(t.id, { status: 'input', pending: null, workflow: { jobs: [{ id: 'a', cron: '0 7 * * *', prompt: 'a', nextRunAt: due, gate: 'exit 1', fresh: true }, { id: 'b', cron: '30 7 * * *', prompt: 'b', nextRunAt: due, gate: 'exit 1', fresh: true }] } });
+  const job = (id: string) => store.getTask(t.id)!.workflow!.jobs.find((j) => j.id === id)!;
+  tick();
+  await until("a's gate answered", () => job('a').lastCheckAt);
+  tick();
+  await until("b's gate answered", () => job('b').lastCheckAt);
+  assert.equal(job('b').tally?.checks, 1, 'the second was checked too, not planned for tomorrow');
+});
+
+test('a run its gate said yes to waits while the person writes, and starts with what the gate found', async () => {
+  // A gate with its own cursor: it reports the news once.
+  const news = path.join(dir, 'news');
+  fs.writeFileSync(news, 'one new mail');
+  const t = store.createTask({ prompt: 'x', cwd: dir, model: 'opus', title: 'Mail watch' });
+  store.updateTask(t.id, { status: 'input', pending: null, workflow: { jobs: [{ id: 'a', cron: '0 9 * * *', prompt: 'mail', nextRunAt: Date.now() - 1000, gate: `test -s ${news} && cat ${news} && : > ${news}`, fresh: true }] } });
+  const job = () => store.getTask(t.id)!.workflow!.jobs[0];
+  tick();
+  store.updateTask(t.id, { busy: true });
+  await until('the gate answered', () => job().tally?.checks);
+  tick();
+  assert.equal(job().tally?.runs ?? 0, 0, 'no run while the chat is busy');
+  store.updateTask(t.id, { busy: false });
+  tick();
+  const ran = store.getTask(t.id)!;
+  store.deleteTask(t.id); // before the run's turn starts
+  assert.equal(ran.workflow!.jobs[0].tally?.runs, 1);
+  assert.match(ran.freshRun?.input ?? '', /one new mail/);
+  assert.ok(ran.workflow!.jobs[0].nextRunAt > Date.now(), 'then its next time as usual');
+  assert.equal(ran.workflow!.jobs[0].tally?.checks, 1, 'the gate was asked once');
+});
+
+test('Run now on a run its gate said yes to: the run takes the output, the next time moves on, the gate is not asked again', async () => {
+  const news = path.join(dir, 'news-now');
+  fs.writeFileSync(news, 'two new mails');
+  const t = store.createTask({ prompt: 'x', cwd: dir, model: 'opus', title: 'Mail watch, by hand' });
+  store.updateTask(t.id, { status: 'input', pending: null, workflow: { jobs: [{ id: 'a', cron: '* * * * *', prompt: 'mail', nextRunAt: Date.now() - 1000, gate: `test -s ${news} && cat ${news} && : > ${news}`, fresh: true }] } });
+  const job = () => store.getTask(t.id)!.workflow!.jobs[0];
+  tick();
+  store.updateTask(t.id, { busy: true });
+  await until('the gate answered', () => job().tally?.checks);
+  tick();
+  store.updateTask(t.id, { busy: false });
+  const at = Date.now();
+  assert.equal(runJobNow(t.id, 'a'), null);
+  const ran = store.getTask(t.id)!;
+  assert.match(ran.freshRun?.input ?? '', /two new mails/, 'the output goes along');
+  assert.match(ran.freshRun?.input ?? '', /Run now/);
+  // tick's rule (nextTime): the cron's next time at least MIN_GAP away, not the next minute (an hourly run started at
+  // 09:59:30 goes on at 11:00, not 30 s later).
+  assert.ok(ran.workflow!.jobs[0].nextRunAt >= at + 4 * 60_000, 'its next time at least MIN_GAP away');
+  tick();
+  const after = store.getTask(t.id)!.workflow!.jobs[0];
+  store.deleteTask(t.id);
+  assert.equal(after.tally?.runs, 1, 'no second run');
+  assert.equal(after.tally?.checks, 1, 'the gate was asked once');
+});
+
+test('after a restart a run its gate said yes to starts once the chat is free, without its output and without the gate', () => {
+  // As stored before the restart: the check marked at the due time, no run since; the output was only in memory.
+  const due = Date.now() - 60_000;
+  const t = store.createTask({ prompt: 'x', cwd: dir, model: 'opus', title: 'Mail watch, restarted' });
+  store.updateTask(t.id, { status: 'input', pending: null, workflow: { jobs: [{ id: 'a', cron: '0 9 * * *', prompt: 'mail', nextRunAt: due, lastCheckAt: due, gate: 'exit 1', fresh: true }] } });
+  tick();
+  const ran = store.getTask(t.id)!;
+  store.deleteTask(t.id);
+  assert.equal(ran.workflow!.jobs[0].tally?.runs, 1, 'the run starts');
+  assert.equal(ran.workflow!.jobs[0].tally?.checks ?? 0, 0, 'the gate is not asked');
+  assert.match(ran.freshRun?.input ?? '', /output was lost in a restart/);
+  assert.ok(ran.workflow!.jobs[0].nextRunAt > Date.now(), 'then its next time as usual');
+});
+
 test('a workflow done card with nothing to decide goes back to Workflows by itself', () => {
   assert.equal(doneBackToWorkflows(1, {}), true);
   assert.equal(doneBackToWorkflows(2, { nextSteps: [], todos: [] }), true);
@@ -273,7 +383,7 @@ test('runGate: a timed-out pipeline ends as a whole and does not keep the caller
   assert.ok(Date.now() - t0 < 5_000);
 });
 
-test('a pending gate cannot start a paused, deleted or reconfigured routine', async () => {
+test('a pending gate cannot start a paused or deleted routine, or one with a new gate; other edits start it as it is now', async () => {
   const { gated } = await import('./runner.ts');
   const job = { id: 'one', cron: '0 9 * * *', prompt: 'check', gate: 'true', nextRunAt: 1 };
   for (const edit of [null, { paused: 1 }, { prompt: 'changed' }, { gate: 'false' }, { cron: '0 10 * * *' }, { title: 'renamed' }, {}]) {
@@ -286,9 +396,19 @@ test('a pending gate cannot start a paused, deleted or reconfigured routine', as
     store.updateTask(task.id, { workflow: { jobs: edit ? [{ ...job, ...edit }] : [] } });
     finish(r(0));
     await checking;
-    const shouldLaunch = edit !== null && Object.keys(edit).every((key) => key === 'title');
+    const shouldLaunch = edit !== null && !('paused' in edit) && !('gate' in edit);
     assert.equal(launches.length, shouldLaunch ? 1 : 0, JSON.stringify(edit));
-    if (shouldLaunch) assert.equal(launches[0].title, edit?.title);
+    if (shouldLaunch) assert.deepEqual(launches[0], { ...job, ...edit }, 'it starts as the job is now');
     store.deleteTask(task.id);
   }
+});
+
+test('a gate\'s output and error tails never start with half an emoji', () => {
+  // An odd number of units after the cut point: a plain slice of the last 4000 (1000) starts with a pair's low half.
+  const out = `${'😀'.repeat(2500)}z`;
+  const err = `${'😀'.repeat(600)}z`;
+  const d = gateDecision(r(2, out, err));
+  assert.equal(d.run, true);
+  const note = d.run ? d.note : '';
+  assert.ok(!/(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(note), 'no lone low surrogate');
 });

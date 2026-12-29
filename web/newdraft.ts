@@ -6,7 +6,9 @@ import { type Repeat } from './repeat.ts';
 // `files`: its uploaded files (useAttachments' `restore`), so the "[image #n]" in the text still has its file.
 // `repeat`: the chosen schedule, so retrying a refused start does not silently run just once.
 export type DraftFile = { path: string; image: boolean };
-export type Draft = { text: string; project: string | null; folder?: string; files?: DraftFile[]; repeat?: Repeat; error?: string; id?: string };
+/** Automatic: Dreamshift picks the folder from the chat, or makes a new one. A draft keeps no folder for it. */
+export const AUTO_FOLDER = 'auto';
+export type Draft = { text: string; project: string | null; folder?: string; place?: string; files?: DraftFile[]; repeat?: Repeat; error?: string; id?: string };
 
 // pagehide cannot wait for a batch of uploads. Keep the completed files in their original order
 // even while another upload is pending. A normal failure can still wait for the whole batch.
@@ -22,12 +24,29 @@ export function startFiles(uploads: Promise<DraftFile | null>[]) {
 export type PendingStart = {
   project?: string;
   folder?: string;
+  place?: string;
   repeat?: Repeat;
   files?: ReturnType<typeof startFiles>;
 };
 
-export function interruptedStart(id: string, text: string, { project, folder, files, repeat }: PendingStart): Draft {
-  return { id, text, project: project ?? null, folder, files: files?.uploaded(), repeat };
+/** A start's text back under New task (it failed, was taken back with Z, or the page went while it was on its way), with
+ *  what came with it: the project, place and repeat of the start, the folder picked, the files uploaded, the error and the id
+ *  (Start again sends the same id, #2973). */
+export function startDraft(text: string, { project, place, repeat }: PendingStart, more: { folder?: string; files?: DraftFile[]; error?: string; id?: string } = {}): Draft {
+  const { folder, files, error, id } = more;
+  return { text, project: project ?? null, folder, ...(place ? { place } : {}), ...(files?.length ? { files } : {}), ...(repeat ? { repeat } : {}), ...(error ? { error } : {}), ...(id ? { id } : {}) };
+}
+
+/** The place a start keeps when it comes back under New task (Undo, a failed start): the one it started on, incognito
+ *  none. The reopened draft holds it as its own pick (draftPlace). One rule on every app: web/draftplace.cases.json
+ *  `undo` (iPhone DraftPlace.undo, Android NewTaskRules.undoPlace). */
+export function undoPlace(place: string | null | undefined, incognito: boolean | undefined): string | undefined {
+  return incognito || !place ? undefined : place;
+}
+
+/** A start still on its way when the page goes: its uploaded files so far, under its id. */
+export function interruptedStart(id: string, text: string, start: PendingStart): Draft {
+  return startDraft(text, start, { id, folder: start.folder, files: start.files?.uploaded() });
 }
 
 // Keep edits in this tab if the browser blocks storage or runs out of space.
@@ -60,19 +79,49 @@ function storedRepeat(value: unknown): Repeat | undefined {
   return { kind, time, weekday, date, cron };
 }
 
-export const saveDraft = (text = '', project: string | null = null, folder?: string, id?: string, repeat?: Repeat) => {
+export const saveDraft = (text = '', project: string | null = null, folder?: string, id?: string, repeat?: Repeat, place?: string) => {
   write('new-draft', text || null);
   write('new-draft:project', text ? project : null);
   write('new-draft:folder', text && folder ? folder : null);
+  write('new-draft:place', text && place ? place : null);
   write('new-draft:id', text && id ? id : null);
   write('new-draft:repeat', text && repeat && repeat.kind !== 'off' ? JSON.stringify(repeat) : null);
 };
+
+/** The id a start whose answer may have been lost keeps (`id`, #2973): only while the words are unchanged. Changed
+ *  words are a new request and get a new id at Start. */
+export function keptId(took: { text: string; id?: string }, text: string): string | undefined {
+  return took.id && text.trim() === took.text.trim() ? took.id : undefined;
+}
+
+/** What New chat keeps as its draft (saved on every change, so it is what waits when New chat closes without Start):
+ *  a blank box keeps nothing; else the words, the folder the person picked (not Automatic, none while Developer is off
+ *  or incognito), the place the person picked (never the one New chat worked out, none incognito) and `keptId`; never
+ *  the failed start's error. The web keeps the words as typed; the phones trim them. One rule on every app:
+ *  web/draftback.cases.json (iPhone WaitingDraft.back, Android NewTaskRules.back). */
+export function backDraft(took: { text: string; id?: string }, box: { text: string; folder: string; place?: string | null; incognito: boolean; developer: boolean }): { text: string; folder?: string; place?: string; id?: string } | null {
+  if (!box.text.trim()) return null;
+  const folder = !box.incognito && box.developer && box.folder !== AUTO_FOLDER ? box.folder : undefined;
+  const place = !box.incognito && box.place ? box.place : undefined;
+  const id = keptId(took, box.text);
+  return { text: box.text, ...(folder ? { folder } : {}), ...(place ? { place } : {}), ...(id ? { id } : {}) };
+}
+
+/** Where a New chat runs: the draft's place, else the last chat's, while it is in the list; while the list is not
+ *  loaded (or empty) the draft's own; else the default place, else the first. `null`: none (the caller's default).
+ *  One rule on every app: web/draftplace.cases.json (iPhone DraftPlace.pick, Android NewTaskRules.place). */
+export function draftPlace(picked: string | null | undefined, last: string | null | undefined, places: { id: string; default?: boolean }[] | null | undefined): string | null {
+  if (!places?.length) return picked ?? null;
+  const found = places.find((p) => p.id === (picked ?? last));
+  return found?.id ?? places.find((p) => p.default)?.id ?? places[0].id;
+}
 
 // Choose once, on opening. A late failure never changes the text, selection or project under the cursor.
 export function openDraft(waiting: Draft[], project: string | null = null): Draft {
   const text = read('new-draft');
   if (text) {
     const folder = read('new-draft:folder');
+    const place = read('new-draft:place');
     const id = read('new-draft:id');
     let repeat: Repeat | undefined;
     try {
@@ -80,7 +129,7 @@ export function openDraft(waiting: Draft[], project: string | null = null): Draf
     } catch {
       // An older or damaged storage entry must not lose the rest of the draft.
     }
-    return { text, project: project ?? read('new-draft:project'), ...(folder && { folder }), ...(id ? { id } : {}), ...(repeat ? { repeat } : {}) };
+    return { text, project: project ?? read('new-draft:project'), ...(folder && { folder }), ...(place ? { place } : {}), ...(id ? { id } : {}), ...(repeat ? { repeat } : {}) };
   }
   return waiting.find((d) => !project || d.project === project) ?? { text: '', project };
 }
@@ -92,10 +141,10 @@ export function readWaiting(): Draft[] {
     const rows = JSON.parse(read(key) ?? '[]');
     return rows
       .filter((d: Draft) => d && typeof d.text === 'string' && d.text && (d.project === null || typeof d.project === 'string'))
-      .map(({ text, project, folder, files, id, repeat }: Draft) => {
+      .map(({ text, project, folder, place, files, id, repeat }: Draft) => {
         const kept = Array.isArray(files) ? files.filter((f) => f && typeof f.path === 'string').map((f) => ({ path: f.path, image: !!f.image })) : [];
         const schedule = storedRepeat(repeat);
-        return { text, project, ...(schedule ? { repeat: schedule } : {}), ...(typeof folder === 'string' && folder && { folder }), ...(kept.length ? { files: kept } : {}), ...(typeof id === 'string' && id ? { id } : {}) };
+        return { text, project, ...(schedule ? { repeat: schedule } : {}), ...(typeof folder === 'string' && folder && { folder }), ...(typeof place === 'string' && place && { place }), ...(kept.length ? { files: kept } : {}), ...(typeof id === 'string' && id ? { id } : {}) };
       });
   } catch {
     return [];
@@ -104,7 +153,7 @@ export function readWaiting(): Draft[] {
 
 export function saveWaiting(drafts: Draft[]) {
   // Only persist the draft, never the service's error.
-  write(key, drafts.length ? JSON.stringify(drafts, ['text', 'project', 'folder', 'files', 'path', 'image', 'id', 'repeat', 'kind', 'time', 'weekday', 'date', 'cron']) : null);
+  write(key, drafts.length ? JSON.stringify(drafts, ['text', 'project', 'folder', 'place', 'files', 'path', 'image', 'id', 'repeat', 'kind', 'time', 'weekday', 'date', 'cron']) : null);
 }
 
 /** A start the page left before it went through (a reload while it waited for uploads or its answer): its text waits

@@ -23,21 +23,6 @@ export function promptFirstLine(text: string): string {
   );
 }
 
-/** The first `max` characters of `text`, never through an emoji: half a surrogate pair is invalid JSON for the phone
- *  apps' decoders. One character fewer when `max` would split a pair. Names with a length limit use it. */
-export function clip(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const c = text.charCodeAt(max - 1);
-  return text.slice(0, max > 0 && c >= 0xd800 && c <= 0xdbff ? max - 1 : max);
-}
-
-/** A line cut to `max` characters with "…", never through an emoji (clip). The server's first title (`promptTitle`
- *  in server/firsttitle.ts) uses it too, so both agree. */
-export function cutLine(line: string, max: number): string {
-  if (line.length <= max) return line;
-  return `${clip(line, max - 3)}…`;
-}
-
 /** The text with the label of image `n` put in at `at` (spaces around it where needed); `caret` is right after it. */
 export function insertRef(text: string, at: number, n: number): { text: string; caret: number } {
   const i = Math.max(0, Math.min(at, text.length));
@@ -126,6 +111,9 @@ export function keepMessage(taskId: string, raw: string) {
     // storage blocked
   }
 }
+
+/** The typed text of a message, without the composer's picked-elements and attached-files blocks after it. */
+export const messageBody = (text: string) => splitPicks(splitAttachments(text).body).body;
 
 /** Whether the reply box's text already holds `text` as a paragraph of its own: how a message comes back into the box
  *  (`text`, a blank line, what was typed since), so it never goes in twice. Never a match inside other text: "ok" is

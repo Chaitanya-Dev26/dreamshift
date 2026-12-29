@@ -13,8 +13,18 @@ process.env.HOME = dir;
 process.env.TASKDESK_MOBILE = '0';
 
 const store = await import('./store.ts');
+const { FORKED_FROM, forkedFromNote } = await import('../shared/items/noteitem.ts');
 
 const card = { kind: 'ask' as const, question: 'Q?', options: [], links: [], commands: [] };
+
+test("a fork's first line keeps its key with no title and no text (an image-only message), also from its file", () => {
+  const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm' });
+  store.addEvent(t.id, forkedFromNote('', ''));
+  const line = () => store.getEvents(t.id).find((e) => e.kind === 'status') as { labelKey?: string } | undefined;
+  assert.equal(line()?.labelKey, FORKED_FROM);
+  store.sweepEvents(0);
+  assert.equal(line()?.labelKey, FORKED_FROM);
+});
 
 test('an idle list is dropped and comes back the same from its file, patches included', () => {
   const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm' });
@@ -281,11 +291,33 @@ test('Task.plan: the step list follows the plan tools, a done card closes it, a 
   assert.deepEqual(plan(), ['A:completed', 'B:completed']);
 });
 
+test('Task.plan: a done card closes the list only once the orchestrator took it', () => {
+  const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm' });
+  const ev = store.addEvent(t.id, { kind: 'tool', name: 'TaskCreate', summary: 'A', input: JSON.stringify({ subject: 'A' }) });
+  store.patchEvent(t.id, ev.id, { result: 'Task #1 created successfully: A' });
+  const plan = () => store.getTask(t.id)?.plan?.map((p) => p.status);
+  const done = store.addEvent(t.id, { kind: 'done', summary: 'ok', links: [], deciding: true });
+  assert.deepEqual(plan(), ['pending']);
+  store.patchEvent(t.id, done.id, { deciding: false });
+  assert.deepEqual(plan(), ['completed']);
+});
+
 test('the Now line of a step is in present tense with its key, so each app translates it', () => {
   const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm' });
   store.addEvent(t.id, { kind: 'tool', name: 'Bash', summary: 'b', input: JSON.stringify({ command: 'cd /w && pnpm test' }) });
   assert.deepEqual(store.getTask(t.id)?.now, { text: 'Running a command', key: 'Running a command' });
   assert.equal(store.getTask(t.id)?.plan ?? null, null);
+});
+
+test('Task.plan keeps a long step content and active form whole at 300 characters', () => {
+  const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm' });
+  const subject = `${'s'.repeat(299)}\u{1F600}tail`;
+  const activeForm = `${'a'.repeat(299)}\u{1F600}tail`;
+  const ev = store.addEvent(t.id, { kind: 'tool', name: 'TaskCreate', summary: subject, input: JSON.stringify({ subject, activeForm }) });
+  store.patchEvent(t.id, ev.id, { result: 'Task #1 created successfully: x' });
+  const step = store.getTask(t.id)?.plan?.[0];
+  assert.equal(step?.content, 's'.repeat(299));
+  assert.equal(step?.activeForm, 'a'.repeat(299));
 });
 
 test('a chat file that is mostly patches is written again as its events and reads the same', () => {
@@ -327,4 +359,35 @@ test('a small chat file or one with few patches stays as it is', () => {
   store.sweepEvents(0);
   store.getEvents(t.id);
   assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
+/** Starts the background recovery scan of a chat that is not loaded and runs `meanwhile` right after its file is read,
+ *  before the scan is done: what a request does while the start reconciles idle chats. */
+async function scanWith(taskId: string, meanwhile: () => void) {
+  const read = fs.promises.readFile;
+  fs.promises.readFile = (async (...args: Parameters<typeof read>) => {
+    fs.promises.readFile = read;
+    const text = await read(...args);
+    meanwhile();
+    return text;
+  }) as typeof read;
+  try {
+    await store.scanTaskRecoveryAsync(taskId, false);
+  } finally {
+    fs.promises.readFile = read;
+  }
+}
+
+test('a card answered while the start scans its chat does not come back open', async () => {
+  const t = store.createTask({ prompt: 'p', cwd: dir, model: 'm', title: 't' });
+  const ask = store.addEvent(t.id, card);
+  store.updateTask(t.id, { plan: null });
+  assert.equal(store.getTask(t.id)?.asking, true);
+  store.trimEventsTo(0);
+  await scanWith(t.id, () => {
+    store.patchEvent(t.id, ask.id, { answered: true });
+    store.trimEventsTo(0);
+  });
+  assert.equal(store.getTask(t.id)?.asking, false);
+  assert.equal(store.hasOpenCard(t.id), false);
 });

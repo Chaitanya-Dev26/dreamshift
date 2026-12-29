@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyDelta, chatLoadError, chatsToTrim, newerVersion, openChatToLoad, prependPage, reloadOnReconnect, startOf, trimChat } from './chatload.ts';
+import { readFileSync } from 'node:fs';
+import { applyDelta, chatLoadError, chatsToTrim, foldChanged, newerVersion, noteLive, noteLoaded, openChatToLoad, prependPage, reloadOnReconnect, startOf, trimChat } from './chatload.ts';
 
 test('a failed chat load names the task and the reason', () => {
   assert.equal(chatLoadError('t1', 'The operation timed out.'), 'Chat t1 did not load: The operation timed out.');
@@ -33,6 +34,30 @@ test('versions: a higher rev of the same process is newer, another process alway
   assert.equal(newerVersion('b2.1', 'a1.9'), true);
   assert.equal(newerVersion('a1.1', undefined), true);
   assert.equal(newerVersion(undefined, 'a1.1'), false);
+});
+
+test('a live event that comes while a chat loads for the first time makes the load ask for what it missed', () => {
+  const versions = new Map<string, string>();
+  noteLive(versions, 'a', 'a1.6', false, true);
+  assert.equal(noteLoaded(versions, 'a', 'a1.5'), true, 'the answer is older than the event');
+  assert.equal(versions.get('a'), 'a1.5', 'the chat asks from the version it has');
+  // It came while the load waited its turn: the answer has it already.
+  noteLive(versions, 'b', 'a1.6', false, true);
+  assert.equal(noteLoaded(versions, 'b', 'a1.6'), false);
+  // A chat nobody loads keeps nothing.
+  noteLive(versions, 'c', 'a1.6', false, false);
+  assert.equal(versions.has('c'), false);
+});
+
+test('a loaded chat: the version moves with its live events, never back, and goes with an answer without one', () => {
+  const versions = new Map([['a', 'a1.5']]);
+  noteLive(versions, 'a', 'a1.7', true, false);
+  noteLive(versions, 'a', 'a1.6', true, false);
+  noteLive(versions, 'a', undefined, true, false);
+  assert.equal(versions.get('a'), 'a1.7');
+  assert.equal(noteLoaded(versions, 'a', 'a1.6'), true, 'loaded again, and the answer is older');
+  assert.equal(noteLoaded(versions, 'a', undefined), false, 'a service from before versions');
+  assert.equal(versions.has('a'), false);
 });
 
 test('a delta changes events in place, adds new ones at the end and drops hidden ones', () => {
@@ -99,4 +124,28 @@ test('chats looked at longest ago are cut first, shown ones never', () => {
   const chats = [{ id: 'a', size: 5000, seen: 3 }, { id: 'b', size: 8000, seen: 1 }, { id: 'c', size: 9000, seen: 2 }, { id: 'd', size: 50, seen: 0 }];
   assert.deepEqual(chatsToTrim(chats, new Set(['c']), 10000, 60), ['b', 'a']);
   assert.deepEqual(chatsToTrim(chats, new Set(), 100000, 60), []);
+});
+
+// The shared delta cases: the phones (ChatDelta.swift, ChatDelta.kt) run the same file.
+type DeltaEv = { id: string; text?: string; at: number; kind?: string; from?: string; start?: number; end?: number };
+const deltaCases = JSON.parse(readFileSync(new URL('./chatdelta.cases.json', import.meta.url), 'utf8')) as {
+  cases: { name: string; list: DeltaEv[]; events: DeltaEv[]; removed: string[]; start: number | null; want: string[] | null }[];
+};
+test('every shared delta case (web/chatdelta.cases.json)', () => {
+  assert.ok(deltaCases.cases.length >= 11);
+  for (const c of deltaCases.cases) {
+    const got = foldChanged(c.list, c) ? null : applyDelta(c.list, c, c.start ?? undefined);
+    assert.deepEqual(got?.map((e) => `${e.id}/${e.text ?? ''}`) ?? null, c.want, c.name);
+  }
+});
+
+test('only a chat the web makes itself starts as an empty loaded chat; one the service made loads from it', () => {
+  // A live event of a chat with no list is dropped (eventstore liveEvent), so a chat the service made (a Bot, a side
+  // chat) and stored empty before its first load would count as loaded and never get the events that came before the
+  // create call answered. Only startTask's chat (still pending, made by the web) may start empty.
+  const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
+  const empty = [...app.matchAll(/storeChat\(([\w.]+), \[\]\)/g)].map((m) => app.slice(0, m.index).split('\n').length);
+  const start = app.split('\n').findIndex((l) => l.includes('const startTask = useCallback(')) + 1;
+  assert.equal(empty.length, 1, `empty chats stored at App.tsx lines ${empty.join(', ')}`);
+  assert.ok(empty[0] > start && empty[0] < start + 5, 'the one empty chat is the new task of startTask');
 });

@@ -28,6 +28,7 @@ const crypto = require('node:crypto')
 const { spawnSync } = require('node:child_process')
 
 /** The old names stay links at least until this day. Nothing removes them by itself (see the header). */
+// COMPAT-UNTIL 2027-07-01: old taskdesk paths kept as links for people's scripts and older installs (LINKS_UNTIL)
 const LINKS_UNTIL = '2027-06-30'
 const OLD = 'taskdesk'
 const NEW = 'dreamshift'

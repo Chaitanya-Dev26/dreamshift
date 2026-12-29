@@ -11,8 +11,8 @@
 // (it names ports and programs only, never a secret).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeFileAtomic } from '../../kit/lib/writeatomic.cjs';
 
 /** The server's own Dreamshift network node is a tailscaled (deploy/taskdesk-mesh.service, --port=41642): name it so,
  *  so a report or an agent never calls it "Tailscale" (Dreamshift does not use Tailscale, TAS-298). Pure. */
@@ -149,10 +149,7 @@ function main() {
     fail2ban: sh('systemctl', ['is-active', 'fail2ban']).trim() === 'active',
   };
   const status = statusOf(args, read);
-  fs.mkdirSync(path.dirname(args.out), { recursive: true, mode: 0o755 });
-  const tmp = `${args.out}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(status, null, 2)}\n`, { mode: 0o644 });
-  fs.renameSync(tmp, args.out);
+  writeFileAtomic(args.out, `${JSON.stringify(status, null, 2)}\n`, { mode: 0o644, dirMode: 0o755 });
   const open = status.ports.filter((p) => p.exposure === 'open');
   console.log(`firewall ${status.firewall ? 'on' : 'off'}, updates ${status.updates ? 'on' : 'off'}, fail2ban ${status.fail2ban ? 'on' : 'off'}; open to the internet: ${open.map((p) => `${p.port}/${p.proto}${p.what ? ` (${p.what})` : ''}`).join(', ') || 'nothing'}`);
 }

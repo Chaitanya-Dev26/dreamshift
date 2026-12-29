@@ -13,9 +13,11 @@
 import { createCipheriv, createECDH, createPrivateKey, hkdfSync, randomBytes, sign, type KeyObject } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { clip } from './channels.ts';
+import { clipDots } from '../shared/text/clip.ts';
 import { DATA_DIR } from './store.ts';
 import { setAside } from './setaside.ts';
+import { onServer } from './people.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 /** One browser's subscription (PushSubscription.toJSON()), the person it belongs to (single-user: null). off: the kinds
  *  of notifications this browser does not want (push.ts `NOTIFY_KINDS`, Settings › Notifications › What reaches this
@@ -66,16 +68,14 @@ export function webSubscriptions(): WebSub[] {
     return list.filter((s) => s && typeof s.endpoint === 'string' && endpointAllowed(s.endpoint));
   } catch (e) {
     // Only a missing file is no browsers; a file that does not read is kept aside, not saved over.
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(SUBS_FILE, e);
+    setAside(SUBS_FILE, e);
     return [];
   }
 }
 
 // Written whole or not at all: a stop halfway leaves the old list, not half of one.
 function saveSubs(list: WebSub[]) {
-  const tmp = `${SUBS_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(list, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, SUBS_FILE);
+  writeFileAtomic(SUBS_FILE, JSON.stringify(list, null, 2), { mode: 0o600 });
 }
 
 /** A browser subscribed (on every start of the web app: the endpoint can change). One entry per endpoint. */
@@ -117,6 +117,14 @@ export function removeWebSub(endpoint: string, person?: string | null) {
   if (keep.length !== list.length) saveSubs(keep);
 }
 
+/** A person was removed from the server (removeperson.ts): their browsers are forgotten. The number forgotten. */
+export function forgetBrowsers(person: string): number {
+  const list = webSubscriptions();
+  const keep = list.filter((s) => s.person !== person);
+  if (keep.length !== list.length) saveSubs(keep);
+  return list.length - keep.length;
+}
+
 // ---------- VAPID ----------
 
 type Vapid = { key: KeyObject; publicKey: string; subject: string };
@@ -153,9 +161,7 @@ export function vapid(env: NodeJS.ProcessEnv = process.env): Vapid | null {
       const raw = ecdh.getPrivateKey();
       d = b64url(Buffer.concat([Buffer.alloc(32 - raw.length), raw])); // always 32 bytes (see vapidFrom)
       // Whole or not at all: a half-written key file reads as garbage later and would silently rotate the key.
-      const tmp = `${KEY_FILE}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ d }), { mode: 0o600 });
-      fs.renameSync(tmp, KEY_FILE);
+      writeFileAtomic(KEY_FILE, JSON.stringify({ d }), { mode: 0o600 });
     }
     cachedVapid = vapidFrom(d, subject);
   } catch (e) {
@@ -176,11 +182,12 @@ export function vapidAuth(v: Vapid, endpoint: string, now = Date.now()): string 
 // ---------- encryption (RFC 8291 + RFC 8188, one record) ----------
 
 const RECORD = 4096;
+const MAX_PLAIN = RECORD - 17 - 86;
 
 /** The body of one push: salt, record size, the server's ephemeral public key, then the sealed message. `as` and
  *  `salt` only for tests. */
 export function encrypt(plain: Buffer, sub: Pick<WebSub, 'p256dh' | 'auth'>, opts: { as?: Buffer; salt?: Buffer } = {}): Buffer {
-  if (plain.length > RECORD - 17 - 86) throw new Error('Push message too large');
+  if (plain.length > MAX_PLAIN) throw new Error('Push message too large');
   const uaPublic = unb64(sub.p256dh);
   const ecdh = createECDH('prime256v1');
   if (opts.as) ecdh.setPrivateKey(opts.as);
@@ -201,10 +208,14 @@ export function encrypt(plain: Buffer, sub: Pick<WebSub, 'p256dh' | 'auth'>, opt
 
 // ---------- send ----------
 
-/** The text of a notification, cut to what fits one record. */
+/** The text of a notification, cut to what fits one record. Title and body are cut to 120 and 400 characters and fit
+ *  alone; a push still over the record loses the recommended answer and its button. */
 export function noteBody(n: WebNote): Buffer {
-  const cut = (s: string | undefined, max: number) => (s && s.length > max ? `${clip(s, max - 1)}…` : s);
-  return Buffer.from(JSON.stringify({ ...n, title: cut(n.title, 120), body: cut(n.body, 400) }));
+  const cut = (s: string | undefined, max: number) => s && clipDots(s, max);
+  const note = { ...n, title: cut(n.title, 120), body: cut(n.body, 400) };
+  const out = Buffer.from(JSON.stringify(note));
+  if (out.length <= MAX_PLAIN) return out;
+  return Buffer.from(JSON.stringify({ ...note, answer: undefined, askId: undefined, actions: note.actions?.filter((a) => a.action !== 'answer') }));
 }
 
 export type WebSent = { ok: boolean; gone?: boolean; status: number };
@@ -246,7 +257,8 @@ export async function sendWebPush(sub: WebSub, n: WebNote, f: typeof fetch = fet
 
 /** To every browser that matches, one note or one built for each browser (its person's language); the number that took it. */
 export async function notifyBrowsers(match: (s: WebSub) => boolean, n: WebNote | ((s: WebSub) => WebNote)): Promise<number> {
-  const subs = webSubscriptions().filter(match);
+  // None of a person no longer on the server (removed: removeperson.ts forgets them, this holds in between too).
+  const subs = webSubscriptions().filter((s) => onServer(s.person) && match(s));
   if (!subs.length) return 0;
   const done = await Promise.all(subs.map((s) => sendWebPush(s, typeof n === 'function' ? n(s) : n)));
   return done.filter((r) => r.ok).length;

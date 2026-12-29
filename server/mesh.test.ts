@@ -5,11 +5,12 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const data = fs.mkdtempSync(path.join(os.tmpdir(), 'td-mesh-'));
 after(() => fs.rmSync(data, { recursive: true, force: true }));
 process.env.TASKDESK_DATA = data;
-const { joinCode, joinedWithOwnCode, meshConfig, meshDevices, removeDevice, removePersonDevices, personOfMeshLogin, setHeadscaleForTest, meshLogin, notAPersonText, deviceKind, selfDeviceId, deviceOnline, PHONE_ONLINE_MS } = await import('./mesh.ts');
+const { joinCode, joinedWithOwnCode, meshConfig, meshDevices, signedOut, removeDevice, removePersonDevices, personOfMeshLogin, setHeadscaleForTest, meshLogin, notAPersonText, deviceKind, selfDeviceId, deviceOnline, PHONE_ONLINE_MS } = await import('./mesh.ts');
 const { reloadPeople, personByLogin } = await import('./people.ts');
 
 const person = (id: string, port: number) => ({
@@ -139,6 +140,27 @@ test('devices: only my own untagged nodes; I can remove only those', async () =>
   assert.deepEqual(hs.calls.at(-1), ['nodes', 'delete', '--identifier', '2']);
 });
 
+test('devices: a node that signed out (an expiry in the past) is no device any more; no expiry or a later one is', async () => {
+  const now = Date.now();
+  assert.equal(signedOut({ expiry: { seconds: Math.floor(now / 1000) - 60 } }, now), true);
+  assert.equal(signedOut({ expiry: new Date(now - 1000).toISOString() }, now), true);
+  assert.equal(signedOut({ expiry: { seconds: Math.floor(now / 1000) + 3600 } }, now), false);
+  assert.equal(signedOut({ expiry: { seconds: -62135596800 } }, now), false); // Go's zero time: never expires
+  assert.equal(signedOut({ expiry: '0001-01-01T00:00:00Z' }, now), false);
+  assert.equal(signedOut({}, now), false);
+  assert.equal(signedOut({ expiry: null }, now), false);
+  setHeadscaleForTest(async (args) => {
+    if (args[0] === 'nodes' && args[1] === 'list')
+      return [
+        { id: 7, given_name: 'alice-laptop', user: { name: 'alice@taskdesk.invalid' }, ip_addresses: ['100.64.0.7'], online: false, expiry: { seconds: Math.floor(now / 1000) - 600 } },
+        { id: 8, given_name: 'alice-desk', user: { name: 'alice@taskdesk.invalid' }, ip_addresses: ['100.64.0.8'], online: true },
+      ];
+    return [];
+  });
+  assert.deepEqual((await meshDevices(alice)).map((d) => d.id), ['8']);
+  assert.equal(await removeDevice(alice, '7'), false); // gone already: nothing to remove
+});
+
 test('deviceKind: the join code says it, else the phone apps\' names; everything else is a computer', () => {
   assert.equal(deviceKind('iphone'), 'phone');
   assert.equal(deviceKind('ipad-2'), 'phone');
@@ -238,8 +260,11 @@ const hasJq = (() => {
     return false;
   }
 })();
-const runNote = (kid: string, user: string) =>
-  execFileSync('bash', ['--norc', '-c', `set -euo pipefail\n${noteJoinKey}\nnote_join_key "$1" "$2"`, 'x', kid, user], { env: { ...process.env, TASKDESK_DATA: data }, stdio: ['ignore', 'pipe', 'pipe'] });
+const runNote = (kid: string, user: string, env: Record<string, string> = {}) =>
+  execFileSync('bash', ['--norc', '-c', `set -euo pipefail\n. "$LIB"\n${noteJoinKey}\nnote_join_key "$1" "$2"`, 'x', kid, user], {
+    env: { ...process.env, TASKDESK_DATA: data, LIB: fileURLToPath(new URL('../scripts/server/lib.sh', import.meta.url)), ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 
 test('a code root made for the person (mesh.sh --join) counts as their OK; the key itself is never kept', { skip: !hasJq && 'no jq' }, async () => {
   const rootFile = path.join(data, 'mesh-join-keys.json');
@@ -271,6 +296,27 @@ test('a code root made for the person (mesh.sh --join) counts as their OK; the k
   fs.writeFileSync(rootFile, JSON.stringify({ 42: { user: 'alice@taskdesk.invalid', kind: 'desktop', at: Date.now() - 31 * 24 * 3600_000 } }));
   assert.equal(await joinedWithOwnCode('alice', '2'), false);
   fs.rmSync(rootFile, { force: true });
+});
+
+// mesh.sh runs as root: the noted file gets the data folder's owner (chown --reference). Stand-ins for id (uid 0) and
+// chown (keeps its arguments) show the exact call; before, a `--` in front of it made chown read it as a user name.
+test('as root, note_join_key gives the file the data folder\'s owner and writes it', { skip: !hasJq && 'no jq' }, () => {
+  const rootFile = path.join(data, 'mesh-join-keys.json');
+  fs.rmSync(rootFile, { force: true });
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'td-note-root-'));
+  const log = path.join(bin, 'chown.log');
+  const realId = execFileSync('bash', ['-c', 'command -v id'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(bin, 'id'), `#!/usr/bin/env bash\nif [ "$1" = -u ]; then echo 0; else exec ${realId} "$@"; fi\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'chown'), `#!/usr/bin/env bash\nprintf '%s\\n' "$@" >>"$CHOWN_LOG"\n`, { mode: 0o755 });
+  try {
+    runNote('45', 'alice@taskdesk.invalid', { PATH: `${bin}:${process.env.PATH}`, CHOWN_LOG: log });
+    assert.equal(fs.readFileSync(log, 'utf8'), `--reference=${data}\n--\n/proc/self/fd/3\n`);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(rootFile, 'utf8'))), ['45']);
+    assert.equal((fs.statSync(rootFile).mode & 0o777).toString(8), '600');
+  } finally {
+    fs.rmSync(bin, { recursive: true, force: true });
+    fs.rmSync(rootFile, { force: true });
+  }
 });
 
 test('sshHostKeys: the server\'s public host keys (type + key, no comment), nothing else', async () => {

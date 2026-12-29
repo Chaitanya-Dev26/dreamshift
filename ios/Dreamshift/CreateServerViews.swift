@@ -44,6 +44,8 @@ struct SetupWizardView: View {
     @State private var joining = false
     @State private var joinError: String?
     @State private var invite = ""
+    /// J1's "Type the code instead" (TypeCodeView) is open.
+    @State private var typingCode = false
 
     private let ctx = SetupFlow.phone
     private static let tz = TimeZone.current.identifier
@@ -685,7 +687,8 @@ struct SetupWizardView: View {
         jump(.whereTo, commit: true)
     }
 
-    /// J1: the invite link, pasted or scanned (phone only: PHONE_WHY "invite:scan").
+    /// J1: the invite link, pasted or scanned (phone only: PHONE_WHY "invite:scan"), or the short code typed by hand
+    /// (TypeCodeView).
     private var inviteScreen: some View {
         VStack(alignment: .leading, spacing: 14) {
             heading(tr(SetupFlow.screen(.invite).title), tr("Paste the invite link from your server."))
@@ -710,6 +713,16 @@ struct SetupWizardView: View {
                 .disabled(joining)
             }
             SetupSecondaryButton(title: tr("Scan the QR code"), systemImage: "qrcode.viewfinder", disabled: joining) { scanning = true }
+            // The server's address and the short code under the QR code (Add phone), when neither scan nor paste works.
+            Button(typingCode ? tr("Hide") : tr("Type the code instead")) { typingCode.toggle() }
+                .font(.subheadline.weight(.semibold)).disabled(joining)
+            if typingCode {
+                TypeCodeView(enabled: !joining) { link in
+                    invite = link
+                    joinInvite()
+                    return joinError == nil
+                }
+            }
             if let joinError { Text(joinError).font(.footnote).foregroundStyle(Palette.danger).textSelection(.enabled) }
             Text(tr("Where to find it: on a computer that already uses this server, open Settings › Environments › Add › Add computer. Or ask the person who set it up. Just installed the server? Its install printed one at the end. On the server itself, {cmd} makes a new one.", ["cmd": "sudo taskdesk-join"]))
                 .font(.caption).foregroundStyle(Palette.inkFaint)

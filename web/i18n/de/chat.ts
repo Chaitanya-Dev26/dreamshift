@@ -290,7 +290,6 @@ export const DE_CHAT: Record<string, string> = {
   '{provider} could not finish the turn. Dreamshift goes on when another subscription has room.':
     '{provider} konnte den Durchgang nicht beenden. Dreamshift macht weiter, sobald ein anderes Abo Luft hat.',
   '{provider} was removed. Pick another model to go on.': '{provider} wurde entfernt. Wähle ein anderes Modell, um weiterzumachen.',
-  'Switched to {name}': 'Gewechselt zu {name}',
   'Switching to {name}…': 'Wechsle zu {name}…',
   'Continue on {name}': 'Mit {name} weitermachen',
   'Sign in again': 'Erneut anmelden',
@@ -606,10 +605,13 @@ export const DE_CHAT: Record<string, string> = {
   "Piecing it together": "Setzt es zusammen",
   "Crunching": "Rechnet",
   "Weighing options": "Wägt ab",
-  // md.tsx ago(): short ages
+  // agoShort (web/ago.ts): short ages
   "{n}m": "{n} Min.",
   "{n}h": "{n} Std.",
   "{n}d": "{n} Tg.",
+  "{n}w": "{n} Wo.",
+  "{n}mo": "{n} Mon.",
+  "{n}y": "{n} J.",
   // A message that did not reach the service (optimistic.ts, unsent.ts)
   "It did not reach the server (the connection dropped or Dreamshift restarted). Retry sends it again.": "Sie hat den Server nicht erreicht (die Verbindung brach ab oder Dreamshift startete neu). „Nochmal“ sendet sie erneut.",
   "Send it again": "Erneut senden",
@@ -760,4 +762,6 @@ export const DE_CHAT: Record<string, string> = {
   "Form": "Formular",
   "Type it in the reply box": "Schreib es ins Eingabefeld",
   "Field {n} of {of}": "Feld {n} von {of}",
+  "Sends when you are back online": "Wird gesendet, sobald du wieder online bist",
+  "It did not reach the server (the connection dropped or Dreamshift restarted). It goes out by itself once the connection is back; Retry sends it now.": "Es hat den Server nicht erreicht (die Verbindung brach ab oder Dreamshift startete neu). Es geht von selbst raus, sobald die Verbindung wieder da ist; „Nochmal“ schickt es jetzt.",
 };

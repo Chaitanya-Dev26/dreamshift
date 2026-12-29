@@ -229,7 +229,6 @@ export const DE_MESSENGERS: Record<string, string> = {
   "{n} min ago": "vor {n} Min.",
   "{n} h ago": "vor {n} h",
   "{n} days ago": "vor {n} Tagen",
-  "{n} d ago": "vor {n} T.",
   "Custom endpoint": "Eigener Endpunkt",
   "Any model on OpenRouter, also open-source models (Qwen, Kimi, GLM, DeepSeek). Pay per token with an API key.": "Jedes Modell auf OpenRouter, auch Open-Source-Modelle (Qwen, Kimi, GLM, DeepSeek). Bezahlung pro Token mit einem API-Schlüssel.",
   "The Codex agent: sign in with your ChatGPT plan, or use an OpenAI API key.": "Der Codex-Agent: melde dich mit deinem ChatGPT-Abo an oder nutze einen OpenAI-API-Schlüssel.",
@@ -333,7 +332,6 @@ export const DE_MESSENGERS: Record<string, string> = {
   "An incognito chat stays in its box: only agents that have one are listed.": "Ein Inkognito-Chat bleibt in seiner Box: Nur Agenten, die einen haben, stehen hier.",
   "Another provider starts a new chat with a handover of the chat.": "Ein anderer Anbieter startet einen neuen Chat mit einer Übergabe des Chats.",
   "Model: {model}.": "Modell: {model}.",
-  "Model {model} for “{title}”": "Modell {model} für „{title}“",
   "Could not change the model: {error}": "Modell konnte nicht geändert werden: {error}",
 
   // ⌘K and the remind dialog (web/dialogs.tsx)
@@ -774,8 +772,6 @@ export const DE_MESSENGERS: Record<string, string> = {
   "Fills at once / Asks you / Never for agents": "Füllt sofort aus / Fragt dich / Nie für Agenten",
   "Connector level…": "Stufe eines Connectors…",
   "Fills at once, Asks you or Never for agents": "Füllt sofort aus, Fragt dich oder Nie für Agenten",
-  "That is your own WhatsApp number. Link the second WhatsApp with its own number instead.": "Das ist deine eigene WhatsApp-Nummer. Verknüpfe stattdessen das zweite WhatsApp mit seiner eigenen Nummer.",
-  "Write your number with its country code, e.g. +1 555 0100.": "Schreib deine Nummer mit Ländervorwahl, z. B. +1 555 0100.",
   "Step 1: Your own WhatsApp number": "Schritt 1: Deine eigene WhatsApp-Nummer",
   "The number you use WhatsApp with every day. You write to the assistant from it, so it stays as it is and is never linked to Dreamshift.": "Die Nummer, mit der du WhatsApp jeden Tag nutzt. Von ihr schreibst du dem Assistenten, deshalb bleibt sie, wie sie ist, und wird nie mit Dreamshift verknüpft.",
   "Your WhatsApp number": "Deine WhatsApp-Nummer",

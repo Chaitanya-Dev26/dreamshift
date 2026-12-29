@@ -8,7 +8,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { api, type AddFlow, type TeamAccount } from './api.ts';
 import { I } from './icons.tsx';
 import { firstChar, getMe, initial, myId, personAvatar, personColor, personName } from './team.ts';
-import { isTyping, inOverlay } from './typing.ts';
+import { fieldKey, isTyping, inOverlay, escUsed } from './typing.ts';
 import { StepNumber, Notice, Chip, Button, Kbd, Select, Shimmer } from "./ui.tsx";
 import { Input } from "./components/ui/input.tsx";
 import { Checkbox } from "./components/ui/checkbox.tsx";
@@ -16,6 +16,7 @@ import { Label } from "./components/ui/label.tsx";
 import { Button as UiButton } from "./components/ui/button.tsx";
 import { buttonClass } from "./ui/classes.ts";
 import { useT } from './i18n.ts';
+import { isEmail } from '../kit/lib/mailaddr.mjs';
 
 /** A small round badge: the person's profile picture, else their initial in their colour. */
 export function Avatar({ person, size = 18, title, name }: { person: string | null | undefined; size?: number; title?: string; name?: string }) {
@@ -37,12 +38,13 @@ export function Avatar({ person, size = 18, title, name }: { person: string | nu
   );
 }
 
+/** A page's single-key shortcuts. A key typed into a field never reaches `handler`, only Esc does (`fieldKey`). */
 export function useKeys(handler: (e: KeyboardEvent) => boolean) {
   const ref = useRef(handler);
   ref.current = handler;
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || keyAway() || inOverlay(e)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || keyAway() || inOverlay(e) || fieldKey(e)) return;
       if (ref.current(e)) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -135,7 +137,8 @@ export function Sharing({ a, onSaved, onError, onChange, saveGrant, onClose }: {
 }
 
 /** Add a Claude account (or sign one in again): its email address, then Claude's sign-in page, then the code it shows. No name: accounts show as their email. */
-/** `dialog`: its own window over the page (the AI providers page); Esc or a click outside cancels. `own`: a person who is
+/** `openBrowser` (on by default, on every page that adds one): Claude's sign-in page opens by itself once the link is there.
+ *  `dialog`: its own window over the page (the AI providers page); Esc or a click outside cancels. `own`: a person who is
  *  not an admin adds their own account, always with their claude.ai connectors (they cannot add shared accounts). */
 /** `upgrade`: an account already here gets a full sign-in, so it brings the person's claude.ai connectors (their own
  *  account alone becomes the full login; a shared one stays as it is and the person gets an account of their own next to it). */
@@ -148,7 +151,7 @@ type LoopbackOAuthApi = {
 };
 const desktopLoopback = (): LoopbackOAuthApi | undefined => (window as unknown as { dreamshiftApp?: LoopbackOAuthApi }).dreamshiftApp;
 
-export function AddAccount({ again, upgrade, openBrowser = false, dialog = false, own = false, connectorsByDefault = false, onDone, onCancel }: { again?: TeamAccount; upgrade?: TeamAccount; openBrowser?: boolean; dialog?: boolean; own?: boolean; connectorsByDefault?: boolean; onDone: (message: string) => void; onCancel: () => void }) {
+export function AddAccount({ again, upgrade, openBrowser = true, dialog = false, own = false, connectorsByDefault = false, onDone, onCancel }: { again?: TeamAccount; upgrade?: TeamAccount; openBrowser?: boolean; dialog?: boolean; own?: boolean; connectorsByDefault?: boolean; onDone: (message: string) => void; onCancel: () => void }) {
   const tr = useT();
   const [email, setEmail] = useState('');
   // A full login of the person's own account: their tasks then get their claude.ai connectors (server/claudelogin.ts).
@@ -157,7 +160,6 @@ export function AddAccount({ again, upgrade, openBrowser = false, dialog = false
   const connectorsId = useId();
   const loginTab = useRef<Window | null>(null);
   const opened = useRef(false);
-  const isEmail = (v: string) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v.trim());
   // The fields are read from the page when a button is pressed, not only from React state: an agent's computer use
   // (accessibility "set value") changes the field without an input event, and the buttons must still work.
   const emailRef = useRef<HTMLInputElement>(null);
@@ -331,7 +333,7 @@ export function AddAccount({ again, upgrade, openBrowser = false, dialog = false
   cancelRef.current = cancel;
   useEffect(() => {
     if (!dialog) return;
-    const esc = (e: KeyboardEvent) => e.key === 'Escape' && (e.preventDefault(), e.stopImmediatePropagation(), cancelRef.current());
+    const esc = (e: KeyboardEvent) => e.key === 'Escape' && (escUsed(e), cancelRef.current());
     window.addEventListener('keydown', esc, true);
     return () => window.removeEventListener('keydown', esc, true);
   }, [dialog]);
@@ -355,7 +357,7 @@ export function AddAccount({ again, upgrade, openBrowser = false, dialog = false
             onChange={(e) => setEmail(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') (e.preventDefault(), startWithEmail());
-              if (e.key === 'Escape') (e.preventDefault(), e.stopPropagation(), cancel());
+              if (e.key === 'Escape') (escUsed(e), cancel());
             }}
             className="plain"
             placeholder={tr("Email of the Claude account")}

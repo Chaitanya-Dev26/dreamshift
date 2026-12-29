@@ -32,10 +32,16 @@ test('the tail keeps the last part and never a key', () => {
   const t = stderrTail(50);
   t.add('a'.repeat(500) + ' ');
   t.add('the last words count here. ');
-  t.add('token sk-ant-oat01-abcdefghijklmnop and Bearer abc.def.ghi123 and ghp_' + 'Z'.repeat(36));
+  t.add('token sk-' + 'ant-oat01-abcdefghijklmnop and Bearer abc.def.ghi123 and ghp_' + 'Z'.repeat(36));
   const text = t.text();
   assert.ok(text.length <= 51, text);
   assert.ok(text.startsWith('…'));
   assert.doesNotMatch(text, /sk-ant-oat01|abc\.def|ghp_Z/);
   assert.match(text, /\[hidden\]/);
+});
+
+test('an emoji across the tail cut drops its half instead of keeping a lone surrogate', () => {
+  const t = stderrTail(10);
+  t.add('a'.repeat(10) + '😀' + 'b'.repeat(9));
+  assert.equal(t.text(), '…bbbbbbbbb');
 });

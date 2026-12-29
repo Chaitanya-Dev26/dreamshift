@@ -12,7 +12,9 @@ import type { Reaction } from './reactions.ts';
 import type { ChatItem } from '../shared/contracts/chatitem.gen.ts';
 import type { DevServerList, DevServerStart } from './devservers.ts';
 import type { OptionDescriptor, Traits } from './modeloptions.ts';
+import { heldText } from './held.ts';
 import { serverText, t as tr } from './i18n.ts';
+import { clip, clipEnd } from '../shared/text/clip.ts';
 import { GATEWAY_GAP_MS, GATEWAY_WAIT_MS, gatewayDown } from './restartnotice.ts';
 // Client side of the Dreamshift service.
 import type { FeatureSettings } from './features.ts';
@@ -22,7 +24,7 @@ import type { UpdateFeed } from './updateprogress.ts';
 import type { SessionCommand } from './slash.ts';
 import { asList } from './lists.ts';
 import type { SeenDevice } from './devices.ts';
-import { budget, failureOfAnswer, failureOfError, LostError, plan, SEND_TRY_MS, type Failure } from './connection.ts';
+import { budget, failureOfAnswer, failureOfError, LostError, noteRemoved, plan, removedAnswer, SEND_TRY_MS, type Failure } from './connection.ts';
 import type { Priority } from './priority.ts';
 import type { JobLast, WorkItem, WorkStatus } from './worklist.ts';
 import type { AutoDraft, InboxSource, InboxThread } from './inbox-rules.ts';
@@ -52,6 +54,7 @@ export type PeopleAdmin = {
 export type PersonRemoved = { id: string; name: string; rid?: string; stopped: number; paused: number; devices: number; note?: string };
 
 /** One of my devices on the Dreamshift network (server/mesh.ts). */
+// COMPAT-UNTIL 2027-07-12: older servers without MeshDevice.kind
 export type MeshDevice = { id: string; name: string; ip: string | null; online: boolean; lastSeen: string | null; /** the place id when the server found this device to be the person's computer running tasks (shown once, as that place) */ place?: string | null; /** phone app, desktop app's computer, or a server (older servers send none: a computer) */ kind?: 'phone' | 'computer' | 'server'; /** the device this request came from */ self?: boolean };
 /** A network-only share link for a local port on the server (server/meshshare.ts, #1240). */
 export type MeshShare = { id: string; port: number; label: string; owner: string; people: string[]; task?: string; createdAt: number; path: string; link: string };
@@ -106,7 +109,7 @@ export type Task = {
   rank?: number | null;
   /** Pinned per person (web/pins.ts): person id ('' in single-user mode) → when they pinned it. */
   pins?: Record<string, number> | null;
-  /** The older one-for-all pin, read as the owner's (pinnedAt). Remove after 2027-03-31. */
+  /** The older one-for-all pin, read as the owner's (pinnedAt). COMPAT-UNTIL 2027-07-12: servers before per-person pins. */
   pinned?: number | null;
   /** Unread per person (web/unread.ts). */
   seen?: Record<string, number> | null;
@@ -129,6 +132,7 @@ export type Task = {
   doneTodos?: { i: number; text: string; at: number }[];
   /** While the agent works: what it does right now (server/now.ts; `nowText` gives it in the person's language). */
   now?: NowInfo | null;
+  // COMPAT-UNTIL 2027-07-12: older servers without Task.plan
   /** The agent's step list in work order (server/store.ts syncPlan; null: none). Older servers send none. */
   plan?: PlanItem[] | null;
   /** The turn waits for room on the server or the person's computer (server/placement.ts). */
@@ -343,6 +347,7 @@ export type ProviderStatus = {
   engine: 'claude' | 'codex' | 'antigravity' | 'acp' | 'loop';
   /** Kind `acp`: the agent (the ACP registry's id: kiro, opencode, cursor, gemini, …; server/acpagents.ts). */
   agent?: string;
+  // COMPAT-UNTIL 2027-07-12: older servers without engine caps
   /** What its engine can do (server/engines.ts). Missing on an older server. */
   caps?: EngineCaps;
   /** Places where its agent cannot run now (place id → why, in words): the person's computer when it is not installed
@@ -361,7 +366,7 @@ export type ProviderStatus = {
   /** Its own docs (the add-provider wizard's "Open docs"). */
   docs?: string;
   /** The plan's limits where the provider reports them (Antigravity, Codex, OpenRouter resetting cap): `pct` used, `resetsAt` ms or null. */
-  usage?: { group: string; window: '5h' | 'day' | 'week' | 'month'; pct: number; resetsAt: number | null }[];
+  usage?: { group: string; window: '5h' | 'day' | 'week' | 'month'; pct: number; resetsAt: number | null; oneModel?: boolean }[];
   /** The provider hit its usage or rate limit; tasks skip it until then (ms). */
   limitedUntil?: number | null;
 };
@@ -371,7 +376,7 @@ export type ProviderStub = { id: string; kind: ProviderKind; name: string; agent
  *  (device), a command the person runs in the app terminal (terminal), or an API key typed into a field (key). */
 export type LoginMethod = { id: string; label: string; kind: 'terminal' | 'key' | 'browser' | 'device'; command?: string; keyName?: string; hint?: string; link?: string; /** The link came from the agent itself (ACP authMethods). */ linkFromAgent?: boolean };
 /** One entry of the add-provider wizard's list (server/providers.ts providerCatalog). */
-export type CatalogEntry = { kind: ProviderKind; agent?: string; label: string; hint: string; short?: string; installable?: boolean; vendor?: string; docs?: string; installed?: boolean; install?: string; multi: boolean; account?: boolean };
+export type CatalogEntry = { kind: ProviderKind; agent?: string; label: string; hint: string; short?: string; installable?: boolean; vendor?: string; docs?: string; /** Whether the provider trains on chats and where to turn it off. */ training?: { note: string; url: string }; /** What Dreamshift turns off when it starts it (telemetry and the like), one short line. */ turnedOff?: string; installed?: boolean; install?: string; multi: boolean; account?: boolean };
 /** `existing`: the providers already added, without their live status. */
 export type ProviderCatalog = { entries: CatalogEntry[]; existing: ProviderStub[]; admin: boolean; canEdit: boolean; server: boolean; shared: boolean };
 /** The provider signs in with an account of its own (Codex: ChatGPT, Antigravity: Google). */
@@ -431,18 +436,19 @@ export type IssueLabel = { name: string; color: string };
 /** What an import did (server/issueimport.ts): new to-dos, ones that took the status they have there now, the rest. */
 export type IssueImportResult = { added: number; updated: number; skipped: number; groups: string[] };
 /** What a CSV file would bring (the import dialog shows it first). */
-export type CsvPreview = { columns: Record<string, string>; rows: number; open: number; groups: string[]; sample: { key: string; text: string; status: IssueStatus; priority: number; labels: string[]; due?: string; assigned: boolean }[] };
+export type CsvPreview = { columns: Record<string, string>; rows: number; open: number; updates: number; groups: string[]; sample: { key: string; text: string; status: IssueStatus; priority: number; labels: string[]; due?: string; assigned: boolean }[] };
 export type IssueList = { issues: Issue[]; groups: IssueGroup[]; labels: IssueLabel[]; people: { id: string; name: string }[]; me: string };
 export type IssueFields = { title?: string; notes?: string; status?: IssueStatus; priority?: number; labels?: string[]; group?: string | null; assignee?: string | null; due?: string | null; remind?: number[]; order?: number; taskId?: string | null; tidy?: boolean; blockedBy?: string[]; agentWhenReady?: boolean };
 export type TodoFields = { text?: string; notes?: string; group?: string | null; due?: string | null; remind?: number[]; done?: boolean; taskId?: string | null };
 /** 'coordinator': the removed Coordinator session wrote it (old chats only). */
 export type UserBy = 'person' | 'orchestrator' | 'system' | 'coordinator';
 /** Where a user message sits in the Claude Code session (server/store.ts): set once it went in; `queued` while the agent has not read it. */
-export type SessionRef = { uuid?: string; parentUuid?: string | null; sessionId?: string; queued?: boolean; /** Send now was pressed: the agent's step is stopping, it reads this at once */ sendingNow?: boolean; /** web only: shown at once, the service does not have it yet */ local?: true; /** web only, with `local`: `sending` its call runs (tries again by the request rule, connection.ts), `sent` the service answered OK (its copy is on the way), `failed` it did not get through (Retry) (unsent.ts) */ sendState?: 'sending' | 'sent' | 'failed' };
+export type SessionRef = { uuid?: string; parentUuid?: string | null; sessionId?: string; queued?: boolean; /** Send now was pressed: the agent's step is stopping, it reads this at once */ sendingNow?: boolean; /** web only: shown at once, the service does not have it yet */ local?: true; /** web only, with `local`: `sending` its call runs (tries again by the request rule, connection.ts), `sent` the service answered OK (its copy is on the way), `failed` it did not get through (Retry) (unsent.ts) */ sendState?: 'sending' | 'sent' | 'failed'; /** web only, with `failed`: the outbox sends it again by itself once the connection is back (outbox.ts) */ resendsLater?: true };
 export type Act = 'split' | 'kept' | 'merge' | 'closed' | 'account' | 'provider' | 'clear' | 'place' | 'schedule' | 'unschedule' | 'remind' | 'unremind' | 'reminded' | 'archive' | 'unarchive' | 'reply' | 'stop' | 'resume' | 'rename' | 'access' | 'report' | 'priority' | 'page' | 'widget' | 'import' | 'clipboard' | 'overlap';
 /** One field of a card's form (ask_user `fields`). */
 export type CardField = { label: string; placeholder?: string; value?: string; kind?: 'long' | 'code' };
 
+// COMPAT-UNTIL 2027-07-12: older servers without ChatEvent.item
 export type ChatEvent = { id: string; at: number; hidden?: 'rewound' | 'cancelled' | 'replaced'; /** emoji reactions (reactions.ts) */ reactions?: Reaction[]; /** the event as a typed item (shared/items/chatitem.ts), sent next to the older fields; older servers send none */ item?: ChatItem } & (
   | ({ kind: 'user'; text: string; codexPosition?: { threadId: string; parentId?: string; turnId?: string }; by: UserBy; mode: 'wait' | 'continue'; person?: string; explain?: boolean; /** a question on a card (server/cardqa.ts): the card shows it with its answer, the chat leaves the bubble out */ cardQ?: { card: string; stackCard?: string; q: string }; /** the turn it started only answered a question (server runner.ts): the done card stays open */ asks?: boolean; /** Dreamshift's note of a person's act that hands this task new work (a merge): moves on like the person's own message (dock.ts movesOn) */ handover?: boolean; /** a voice message (server/voice.ts): text is the typed part plus the transcript once ready */ voice?: VoiceMeta } & SessionRef & Partial<NoteItem>)
   | { kind: 'assistant'; text: string }
@@ -450,8 +456,8 @@ export type ChatEvent = { id: string; at: number; hidden?: 'rewound' | 'cancelle
   | ({ kind: 'tool'; name: string; summary: string; input: string; result?: string; isError?: boolean; file?: string; added?: number; removed?: number; /** a subagent's step: its progress (web/stepsub.ts) */ sub?: StepSub } & Partial<ToolItem>)
   /** A decision stack (server/stack.ts, web/stack.ts): many prepared decisions, one after the other. */
   | ({ kind: 'stack' } & StackData)
-  | { kind: 'ask'; question: string; context?: string; options: Option[]; /** the person may tick several options (else one choice) */ multi?: boolean; /** more questions on the same card, one page each (multiask.ts) */ more?: { question: string; options: Option[]; multi?: boolean }[]; /** a small next-step box: one action and Not now (ask_user `offer`) */ offer?: boolean; /** the card asks for a written answer: a text field first, options below */ input?: { placeholder?: string }; /** a small form in the card: values only the person has (ask_user `fields`) */ fields?: CardField[]; links: Link[]; commands: Command[]; media?: string[]; /** questions on the options and their answers (server/cardqa.ts) */ qa?: CardQuestion[]; answered?: boolean; /** the orchestrator answered it, not the person: shows "Answered by Dreamshift" */ byOrchestrator?: boolean; /** server mode: a sign-in page for the server browser */ browser?: string; /** a passkey OK on a page of another site (server/approval.ts): opens in-app, closes by itself */ approval?: { url: string; label?: string; check?: string; done?: number; /** when the site's request ends (ms) */ expires?: number; /** when Dreamshift saw it end: the page has nothing to approve any more */ expired?: number }; /** a merge or split card: only its buttons answer it */ proposal?: { kind: 'merge' | 'split' | 'move' | 'mac' | 'budget' | 'level' | 'bug' | 'takeover' | 'risky-login' | 'hard-site' | 'site-blocked' | 'security-mode'; report?: string; /** split: the new task's title and brief */ title?: string; brief?: string; /** takeover: the person the Bot is offered to, and its owner (web/takeover.ts) */ to?: string; from?: string }; /** a tickbox under the options (a blocked-site card's Report to Dreamshift, server/siteblock.ts) */ tick?: { label: string; on: boolean; hint?: string }; /** a proposal's option the person picked (its index): the fold line shows it */ chosen?: number; /** Dreamshift watches whether the step worked (server/cardwatch.ts): `done` when it saw it work and answered the card */ watch?: { done?: number }; /** the agent closed it (close_question, a done report): why */ closed?: string; /** Mac commands approved but not done yet (by index) */ mac?: Record<number, { state: 'queued' | 'running'; by: string }> }
-  | { kind: 'done'; summary: string; links: Link[]; media?: string[]; qa?: CardQuestion[]; nextSteps?: NextStep[]; /** The next steps are alternatives: no tick boxes, one is started. */ oneOf?: true; todos?: Todo[]; chosen?: number; reminded?: number[]; chosenMany?: number[]; newTaskIds?: string[]; newTaskId?: string; /** Back to Bots without picking a step: the card is no longer open (why) */ closed?: string }
+  | { kind: 'ask'; question: string; context?: string; options: Option[]; /** the person may tick several options (else one choice) */ multi?: boolean; /** more questions on the same card, one page each (multiask.ts) */ more?: { question: string; options: Option[]; multi?: boolean }[]; /** a small next-step box: one action and Not now (ask_user `offer`) */ offer?: boolean; /** the card asks for a written answer: a text field first, options below */ input?: { placeholder?: string }; /** a small form in the card: values only the person has (ask_user `fields`) */ fields?: CardField[]; links: Link[]; commands: Command[]; media?: string[]; /** questions on the options and their answers (server/cardqa.ts) */ qa?: CardQuestion[]; answered?: boolean; /** the orchestrator answered it, not the person: shows "Answered by Dreamshift" */ byOrchestrator?: boolean; /** server mode: a sign-in page for the server browser */ browser?: string; /** a passkey OK on a page of another site (server/approval.ts): opens in-app, closes by itself */ approval?: { url: string; label?: string; check?: string; done?: number; /** when the site's request ends (ms) */ expires?: number; /** when Dreamshift saw it end: the page has nothing to approve any more */ expired?: number }; /** a merge or split card: only its buttons answer it */ proposal?: { kind: 'merge' | 'split' | 'move' | 'mac' | 'budget' | 'level' | 'bug' | 'takeover' | 'risky-login' | 'hard-site' | 'site-blocked' | 'security-mode' | 'teammate'; report?: string; /** split: the new task's title and brief */ title?: string; brief?: string; /** takeover: the person the Bot is offered to, and its owner (web/takeover.ts); teammate: the owner who decides, and who wrote it (server/teammatemsg.ts) */ to?: string; from?: string }; /** a tickbox under the options (a blocked-site card's Report to Dreamshift, server/siteblock.ts) */ tick?: { label: string; on: boolean; hint?: string }; /** a proposal's option the person picked (its index): the fold line shows it */ chosen?: number; /** Dreamshift watches whether the step worked (server/cardwatch.ts): `done` when it saw it work and answered the card */ watch?: { done?: number }; /** the agent closed it (close_question, a done report): why */ closed?: string; /** Mac commands approved but not done yet (by index) */ mac?: Record<number, { state: 'queued' | 'running'; by: string }> }
+  | { kind: 'done'; summary: string; links: Link[]; media?: string[]; qa?: CardQuestion[]; nextSteps?: NextStep[]; /** The next steps are alternatives: no tick boxes, one is started. */ oneOf?: true; todos?: Todo[]; chosen?: number; reminded?: number[]; chosenMany?: number[]; newTaskIds?: string[]; newTaskId?: string; /** Back to Bots without picking a step: the card is no longer open (why) */ closed?: string; /** report_done: the orchestrator still decides whether the work is done; not open yet */ deciding?: boolean; /** the orchestrator turned it back ("Not done yet"): no done report (shared/items/chatitem.ts doneStands) */ turnedBack?: true }
   | ({ kind: 'orchestrator'; action: 'continue' | 'answer' | 'escalate'; text: string; reason?: string } & Partial<StepNote>)
   | ({ kind: 'command'; label: string; command: string; exitCode: number | null; secret?: boolean; output?: string; askId?: string; index?: number; where?: 'mac'; approvedBy?: string } & Partial<StepNote>)
   | ({ kind: 'status'; text: string } & Partial<NoteItem>)
@@ -568,6 +574,11 @@ async function call<T>(method: string, url: string, body?: unknown, timeoutMs?: 
       }
       if (!res.ok) {
         const payload = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+        // Removed from the Dreamshift network on another device: no wait for a restart, the app signs out (noteRemoved).
+        if (removedAnswer(res.status, res.headers.get('x-taskdesk-net-error'))) {
+          noteRemoved();
+          throw new ApiError(res.status, tr('This device was removed from the server.'), payload);
+        }
         if (gatewayDown(res.status, payload)) {
           // The proxy answers for the service while it restarts (an update): a read waits for it a while, its
           // loading state still on, instead of failing with "HTTP 502" (restartnotice.ts).
@@ -617,7 +628,8 @@ export function abortStaleReads() {
 }
 /** Resolves when the live connection is open again, at the latest after 30 s (then the read just tries). */
 function reachableAgain(): Promise<void> {
-  if (typeof window === 'undefined') return Promise.resolve();
+  // On reconnect, App can dispatch the connected event before the aborted fetch reaches its catch.
+  if (typeof window === 'undefined' || !isViewOnly()) return Promise.resolve();
   return new Promise((resolve) => {
     const done = () => {
       clearTimeout(t);
@@ -627,6 +639,16 @@ function reachableAgain(): Promise<void> {
     const t = setTimeout(done, 30_000);
     window.addEventListener(CONNECTED_EVENT, done);
   });
+}
+/** The live connection dropped: one quick read tells whether the Dreamshift network's proxy says this device was
+ *  removed (the WebSocket never shows the answer's headers), so the app signs out instead of reconnecting forever. */
+export async function probeRemoved(): Promise<void> {
+  try {
+    const res = await fetch('/api/version', { headers: { 'x-taskdesk': '1' }, cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (removedAnswer(res.status, res.headers.get('x-taskdesk-net-error'))) noteRemoved();
+  } catch {
+    // no answer: an ordinary lost connection
+  }
 }
 /** One signal for several (AbortSignal.any where the browser has it). */
 function anySignal(signals: AbortSignal[]): AbortSignal {
@@ -651,7 +673,41 @@ const browserOnline = () => typeof navigator === 'undefined' || navigator.onLine
  * without a key only when nothing of it left this device (the Dreamshift network's proxy says so). After the budget it
  * throws LostError: not sent, Retry may send it again with the same key. Any answer of the service is final.
  */
+/** A keyed send as it went out: the outbox keeps it to send again after a reload (optimistic.ts, outbox.ts). */
+export type KeptRequest = { method: string; url: string; body: unknown };
+/** The keyed sends that have no answer yet (each one leaves once the service answered it). */
+const keyedRequests = new Map<string, KeptRequest>();
+/** The request of a keyed send that got no answer (null once the service answered it). */
+export const keptRequest = (key: string): KeptRequest | null => keyedRequests.get(key) ?? null;
+/** The message of this key settled or was taken back: its request is no longer needed. */
+export const forgetKept = (key: string) => void keyedRequests.delete(key);
+
+/** Who shows a held action's text (App.tsx: the toast). */
+const heldListeners = new Set<(text: string) => void>();
+/** Show the text of every action the server held for the chat owner's OK (held.ts). Returns the unsubscribe. */
+export function onHeld(fn: (text: string) => void): () => void {
+  heldListeners.add(fn);
+  return () => heldListeners.delete(fn);
+}
+
 async function change(method: string, url: string, body: unknown, timeoutMs: number | undefined, key: string | undefined): Promise<unknown> {
+  if (key) keyedRequests.set(key, { method, url, body });
+  try {
+    const answer = await changeTries(method, url, body, timeoutMs, key);
+    if (key) keyedRequests.delete(key);
+    // Held for the owner's OK (a teammate's action in a shared chat): its text shows instead of the caller's "Sent",
+    // for every action in one place. The callers' own words come before the answer, so this one stays.
+    const held = heldText(answer);
+    if (held) for (const fn of heldListeners) fn(held);
+    return answer;
+  } catch (e) {
+    // Only a send without an answer stays (LostError): the service's own answer is final.
+    if (key && !(e instanceof LostError)) keyedRequests.delete(key);
+    throw e;
+  }
+}
+
+async function changeTries(method: string, url: string, body: unknown, timeoutMs: number | undefined, key: string | undefined): Promise<unknown> {
   const started = Date.now();
   const total = Math.max(budget(method), timeoutMs ?? 0);
   for (let attempt = 1; ; attempt++) {
@@ -677,8 +733,11 @@ async function change(method: string, url: string, body: unknown, timeoutMs: num
       });
       const payload = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
       const f = failureOfAnswer(res.status, res.headers.get('x-taskdesk-net-error'), typeof payload.error === 'string');
-      // This device left the Dreamshift network: no try gets through again (the desktop app shows its own page).
-      if (f === 'removed') throw new ApiError(res.status, tr('The server is restarting or not answering (HTTP {status}). Try again in a moment.', { status: res.status }), payload);
+      // This device was removed from the Dreamshift network: no try gets through again (the desktop app signs out).
+      if (f === 'removed') {
+        noteRemoved();
+        throw new ApiError(res.status, tr('This device was removed from the server.'), payload);
+      }
       if (!f) {
         if (!res.ok) throw new ApiError(res.status, typeof payload.error === 'string' ? payload.error : `HTTP ${res.status}`, payload);
         return data;
@@ -737,9 +796,8 @@ export function fitQuery(text: string, keep: 'start' | 'end', max = 4000): strin
   let t = text;
   while (t && encodeURIComponent(t).length > max) {
     const n = Math.floor(t.length * 0.8);
-    t = keep === 'end' ? t.slice(t.length - n) : t.slice(0, n);
-    // A cut through an emoji leaves half of it, and encodeURIComponent throws on a half ("URI malformed").
-    t = keep === 'end' ? t.replace(/^[\uDC00-\uDFFF]/, '') : t.replace(/[\uD800-\uDBFF]$/, '');
+    // Never through an emoji: encodeURIComponent throws on half of one ("URI malformed").
+    t = keep === 'end' ? clipEnd(t, n) : clip(t, n);
   }
   return t;
 }
@@ -926,6 +984,7 @@ const rawApi = {
   changeProjectFiles: (id: string, change: { name: string; text: string } | { remove: string }) =>
     call<ProjectFile[]>('POST', `/api/projects/${encodeURIComponent(id)}/files`, change),
   projectTasks: (id: string) => call<Task[]>('GET', `/api/tasks?project=${encodeURIComponent(id)}`),
+  // COMPAT-UNTIL 2027-07-12: older servers that ignore counts=1
   // The limit keeps replies from older servers small. They have no scoped counts.
   archiveCounts: () => call<{ total?: number; mine?: number; chats?: number; myChats?: number }>('GET', '/api/tasks/archive?counts=1&limit=1'),
   /** One page of the archive, newest first: `before` is the last page's `next`, `q` a search. */
@@ -1006,7 +1065,13 @@ const rawApi = {
     }
     const disposition = res.headers.get('content-disposition') ?? '';
     const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
-    const name = (encoded && decodeURIComponent(encoded)) || /filename="([^"]+)"/.exec(disposition)?.[1] || 'task.md';
+    let decoded = '';
+    if (encoded) {
+      try {
+        decoded = decodeURIComponent(encoded);
+      } catch {}
+    }
+    const name = decoded || /filename="([^"]+)"/.exec(disposition)?.[1] || 'task.md';
     const url = URL.createObjectURL(await res.blob());
     const a = document.createElement('a');
     a.href = url;
@@ -1084,10 +1149,18 @@ const rawApi = {
   codexLoginCallback: (id: string, flowId: string, url: string) => call<CodexLoginFlow>('POST', `/api/providers/${encodeURIComponent(id)}/codex-login/${encodeURIComponent(flowId)}/callback`, { url }),
   codexLoginCancel: (id: string, flowId: string) => call<CodexLoginFlow>('POST', `/api/providers/${encodeURIComponent(id)}/codex-login/${encodeURIComponent(flowId)}/cancel`, {}),
   use: (provider: string, model: string) => call<{ ok: boolean; use: Use; resumed: number }>('POST', '/api/use', { provider, model }),
-  setModel: (id: string, provider: string, model: string) => call('POST', `/api/tasks/${id}/model`, { provider, model }),
+  /** `was`: the model (and options) before, for the undo step (web/undoapi.ts); Automatic is provider and model `auto`.
+   *  `traits`: the pick's options, sent once the model is set (a refused model leaves them as they were), so the one
+   *  undo step of the pick waits for both. */
+  setModel: async (id: string, provider: string, model: string, _was: { provider: string; model: string; traits?: Traits }, traits?: Traits) => {
+    const r = await call('POST', `/api/tasks/${id}/model`, { provider, model });
+    if (traits) await call('POST', `/api/tasks/${id}/traits`, { traits });
+    return r;
+  },
   /** The task's context window (⇧K): `full` = the model's 1M (compacts only near it), `default` = 400k. From the next turn. */
-  /** A side chat in the task (web/sidechats.ts, N): a tab with a session of its own; `brief` starts its agent at once. */
-  openSideChat: (id: string, p: { title?: string; brief?: string } = {}) => call<{ ok: boolean; newTaskId: string; task: Task }>('POST', `/api/tasks/${id}/side`, p),
+  /** A side chat in the task (web/sidechats.ts, N): a tab with a session of its own; `brief` starts its agent at once.
+   *  In a teammate's chat the request is held until the owner allows it (server/teammatemsg.ts): `text` says so. */
+  openSideChat: (id: string, p: { title?: string; brief?: string } = {}) => call<{ ok: boolean; newTaskId: string; task: Task } | { ok: boolean; held: true; card: string; text: string }>('POST', `/api/tasks/${id}/side`, p),
   /** Read (default) or marked unread for the person (web/unread.ts). */
   setSeen: (id: string, unread = false) => call<{ ok: boolean }>('POST', `/api/tasks/${id}/seen`, { unread }),
   /** A card's tickbox (a blocked-site card's Report to Dreamshift): the person's own click. */
@@ -1113,6 +1186,8 @@ const rawApi = {
   /** `note`: the person's own text along with a picked option ("option + note", docs/cards.md). */
   // The service answers a reply at once: one that hangs (a restart, a dead connection) counts as not sent (unsent.ts).
   // `key`: the message's Idempotency-Key (sendKey), the same on Retry.
+  /** A kept send again, as it first went out, with its own Idempotency-Key (the outbox, optimistic.ts). */
+  resend: (r: KeptRequest, key: string) => call<unknown>(r.method, r.url, r.body, undefined, key),
   reply: (id: string, text: string, mode: 'wait' | 'continue', askId?: string, note?: string, key?: string) => call('POST', `/api/tasks/${id}/reply`, { text, mode, askId, ...(note?.trim() ? { note } : {}) }, undefined, key),
   /** A bug report card's option (docs/bug-reports.md): `open: 'report'` asks the client to open its report dialog. */
   replyBugCard: (id: string, text: string, askId: string, client: unknown) => call<{ ok?: boolean; open?: 'report' | 'github'; newTaskId?: string; report?: string | { id: string; status: string } }>('POST', `/api/tasks/${id}/reply`, { text, mode: 'continue', askId, client }),
@@ -1245,7 +1320,10 @@ const rawApi = {
   saveSnippet: (s: Partial<import('./snippets.ts').Snippet> & { name: string; body: string }) => call<{ snippet: import('./snippets.ts').Snippet; before: import('./snippets.ts').Snippet | null }>('POST', '/api/snippets', s),
   deleteSnippet: (snippetId: string) => call<{ snippet: import('./snippets.ts').Snippet }>('DELETE', `/api/snippets/${encodeURIComponent(snippetId)}`),
   /** `cards`: also my done cards' to-dos (they are issues too; older phone apps leave them out). */
-  todos: (cards = false) => call<{ todos: OwnTodo[]; groups: TodoGroup[] }>('GET', cards ? '/api/todos?cards=1' : '/api/todos'),
+  todos: async (cards = false) => {
+    const data = await call<{ todos?: unknown; groups?: unknown } | null>('GET', cards ? '/api/todos?cards=1' : '/api/todos');
+    return { todos: asList<OwnTodo>(data?.todos, 'to-dos'), groups: asList<TodoGroup>(data?.groups, 'to-do groups') };
+  },
   addTodo: (fields: TodoFields & { text: string }) => call<OwnTodo>('POST', '/api/todos', fields),
   editTodo: (todoId: string, fields: TodoFields) => call<OwnTodo>('POST', `/api/todos/${todoId}`, fields),
   deleteTodo: (todoId: string) => call<{ ok: boolean }>('DELETE', `/api/todos/${todoId}`),
@@ -1262,6 +1340,8 @@ const rawApi = {
   addIssueGroup: (fields: { name: string; color?: string; shared?: boolean; key?: string }) => call<IssueGroup>('POST', '/api/issues/groups', fields),
   editIssueGroup: (groupId: string, fields: { name?: string; color?: string; shared?: boolean; key?: string }) => call<IssueGroup>('POST', `/api/issues/groups/${groupId}`, fields),
   deleteIssueGroup: (groupId: string) => call<{ ok: boolean }>('DELETE', `/api/issues/groups/${groupId}`),
+  /** Undo of removing a group: back with its id, its to-dos back in it (also the teammates' ones). */
+  restoreIssueGroup: (groupId: string) => call<IssueGroup>('POST', '/api/issues/restore', { group: groupId }),
   setIssueLabel: (fields: { name: string; color?: string; was?: string }) => call<IssueLabel>('POST', '/api/issues/labels', fields),
   deleteIssueLabel: (name: string) => call<{ ok: boolean }>('DELETE', `/api/issues/labels/${encodeURIComponent(name)}`),
   /** Every open Linear issue, once (again: only the new ones). The person only. */
@@ -1415,14 +1495,15 @@ const rawApi = {
   onboardingStep: (step: string, action: 'done' | 'skip' | 'reopen', value?: unknown) => call<OnboardingState>('POST', '/api/onboarding', { step, action, ...(value !== undefined ? { value } : {}) }),
   onboardingFinish: (then: 'agent' | 'none') => call<OnboardingState>('POST', '/api/onboarding', { action: 'finish', then }),
   onboardingSteps: (steps: string[]) => call<OnboardingState>('POST', '/api/onboarding', { action: 'steps', steps }),
-  setupAgent: (ids?: string[]) => call<Task>('POST', '/api/setup-items/agent', ids ? { ids } : {}),
+  /** `reused`: the setup chat that was already working, no new one. */
+  setupAgent: (ids?: string[]) => call<Task & { reused?: true }>('POST', '/api/setup-items/agent', ids ? { ids } : {}),
   /** Opens "Create my server" in the person's open desktop app (the setup agent's `place` step), optionally with a
    *  provider (hetzner, digitalocean, vultr, linode, hostinger) and size (small, rec, team) picked ahead. 409 when no
    *  desktop app window is open: then walk the person through docs/deploy.md (Make a setup token) instead. */
   openCreateServer: (provider?: string, size?: string) => call<{ ok: boolean; preset: { provider?: string; size?: string }; note: string }>('POST', '/api/setup/create-server', { provider, size }),
   settings: () => call<Settings>('GET', '/api/settings'),
   /** The app reports the person's time zone (server/cronzone.ts): their scheduled jobs run on its wall clock. */
-  setTimeZone: (timeZone: string) => call<Settings>('POST', '/api/settings', { timeZone }),
+  setTimeZone: (timeZone: string) => call<{ timeZone: string }>('POST', '/api/settings/time-zone', { timeZone }),
   /** The GitHub star prompt (StarPrompt.tsx): done = the person starred or closed it before. */
   githubStar: () => call<{ repo: string; done: 'dismissed' | 'starred' | null; starred: boolean }>('GET', '/api/github-star'),
   githubStarNow: () => call<{ ok: boolean; repo: string }>('POST', '/api/github-star', { action: 'star' }),
@@ -1531,7 +1612,7 @@ const rawApi = {
   connectorCatalog: (url: string) => call<import('./connectorBrowse.ts').CatalogAnswer>('GET', url),
   /** The brief of the task that connects one service (server/connectprompt.ts); `id` is the catalog's id. */
   connectPrompt: (id: string, failed?: string) =>
-    call<{ prompt: string }>('GET', `/api/connectors/prompt?id=${encodeURIComponent(id)}${failed ? `&failed=${encodeURIComponent(failed.slice(0, 500))}` : ''}`),
+    call<{ prompt: string }>('GET', `/api/connectors/prompt?id=${encodeURIComponent(id)}${failed ? `&failed=${encodeURIComponent(clip(failed, 500))}` : ''}`),
   /** Connect a catalog entry or a pasted address without an agent (POST /api/connectors/connect); a 400 (ApiError) names
    *  what is missing in its `data.missing`. */
   connectConnector: (body: Record<string, unknown>) => call<ConnectAnswer>('POST', '/api/connectors/connect', body),
@@ -1556,6 +1637,7 @@ const rawApi = {
   /** The admin closed the "now uses the Dreamshift network" notice (server/meshswitch.ts): kept per person, so it is
    *  gone on every app. */
   meshSwitchSeen: () => call<{ ok: boolean }>('POST', '/api/mesh/switch-seen'),
+  sharedChatsSeen: () => call<{ ok: boolean }>('POST', '/api/me/shared-chats-seen'),
   // Adding people to a shared server (server/addperson.ts): an admin's own click; root does it (scripts/server/people-request.sh).
   peopleAdmin: () => call<PeopleAdmin>('GET', '/api/people-admin'),
   addPerson: (body: { name: string; admin?: boolean }) => call<{ rid: string; id: string }>('POST', '/api/people-admin', body),
@@ -1590,8 +1672,6 @@ const rawApi = {
   teamAccounts: (refresh = false) => list<TeamAccount>(refresh ? '/api/accounts?refresh=1' : '/api/accounts', 'account list'),
   accountOrder: (order: string[]) => call<{ ok: boolean; order: string[] }>('POST', '/api/accounts/order', { order }),
   accountSharing: (id: string, change: { owner?: string; sharedWith?: string[] }) => call<{ ok: boolean; sharedWith: string[] }>('POST', `/api/accounts/${encodeURIComponent(id)}/sharing`, change),
-  /** Sign the account in again by itself (server/relogin.ts): a run in the person's "Claude account re-login" task. */
-  accountRelogin: (id: string) => call<{ ok: boolean; taskId: string }>('POST', `/api/accounts/${encodeURIComponent(id)}/relogin`, {}),
   accountRemove: (id: string) => call<{ ok: boolean }>('POST', `/api/accounts/${encodeURIComponent(id)}/delete`, {}),
   accountCap: (id: string, cap: UsageCap) => call<{ ok: boolean; cap: UsageCap | null; resumed: number }>('POST', `/api/accounts/${encodeURIComponent(id)}/cap`, cap),
   accountCheck: (id: string) => call<{ ok: boolean; resumed: number }>('POST', `/api/accounts/${encodeURIComponent(id)}/check`, {}),
@@ -1676,7 +1756,7 @@ export type UpdateChannel = 'stable' | 'beta' | 'edge';
 /** GET /api/server-update (server/serverupdate.ts). */
 /** Server Security (server/securityguard.ts guardOverview, docs/server-security.md). */
 export type GuardMode = "off" | "basic" | "full";
-export type GuardFinding = { id: string; kind: "host" | "image" | "kernel"; target: string; image?: string; pkg: string; installed: string; fixed: string[]; severity: string; cves: string[]; cveCount: number; kev: string[]; exposed: boolean; why: string; level: "act" | "watch" | "info"; ignored?: string };
+export type GuardFinding = { id: string; kind: "host" | "image" | "kernel"; target: string; image?: string; images?: string[]; pkg: string; installed: string; fixed: string[]; severity: string; cves: string[]; cveCount: number; kev: string[]; exposed: boolean; why: string; level: "act" | "watch" | "info"; ignored?: string };
 /** GET /api/server-security: the hardening (server/serversecurity.ts) and Server Security (`guard`). */
 export type ServerSecurityState = {
   installed: boolean;
@@ -1732,6 +1812,7 @@ export type UsagePlanList = { list: { id: string; name: string; monthly: number 
  *  `value`: its calls at API prices; `share`: of what was paid in total. */
 export type UsageProvider = { kind: string; label: string; paidAs: 'subscription' | 'perUse' | 'mixed' | 'local'; cost: number; perUse: number; subscriptions: number; share: number; calls: number; value: number };
 
+// COMPAT-UNTIL 2027-07-12: servers before byPerson/tokensByPerson in perDay
 export type UsageBreakdown = {
   perDay: { day: string; cost: number; byProvider: Record<string, number>; /** the same work per person (servers before 2026-12-14 send none) */ byPerson?: Record<string, number>; /** each person's tokens that day */ tokensByPerson?: Record<string, number> }[];
   perPerson: { id: string; label: string; cost: number; share: number; /** all their tokens in the period */ tokens?: number }[];
@@ -1743,6 +1824,7 @@ export type UsageBreakdown = {
 export type UsageSummary = UsageBreakdown & {
   from: number;
   to: number;
+  // COMPAT-UNTIL 2027-07-12: servers before `today` in GET /api/usage
   /** Today as the days are counted (the viewer's zone; servers before 2026-12-21 send none). */
   today?: string;
   days: number;

@@ -86,7 +86,7 @@ class TodoActions(
     val addGroup: (name: String, made: (TodoGroup?) -> Unit) -> Unit = { _, _ -> },
     /** Removes a group; its to-dos stay, without a group. */
     val editGroup: (TodoGroup, String, String) -> Unit,
-    val removeGroup: (String) -> Unit = {},
+    val removeGroup: (TodoGroup) -> Unit = {},
     /** "Let an agent do it": a new task does the to-do (`note`: the person's own text along with it) and opens. */
     val handOff: (TodoRules.Entry, String?) -> Unit = { _, _ -> },
 )
@@ -135,8 +135,8 @@ fun TodosScreen(
     var showDone by rememberSaveable { mutableStateOf(false) }
     var newGroup by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<TodoGroup?>(null) }
-    var editing by remember { mutableStateOf<TodoRules.Entry?>(null) }
-    var adding by remember { mutableStateOf(false) }
+    var editing by rememberSaveable { mutableStateOf<TodoRules.Entry?>(null) }
+    var adding by rememberSaveable { mutableStateOf(false) }
     Scaffold(
         containerColor = p.bg,
         topBar = { TopAppBar(title = { Text(tr("To-dos"), fontWeight = FontWeight.SemiBold) }, colors = TopAppBarDefaults.topAppBarColors(containerColor = p.bg)) },
@@ -210,7 +210,7 @@ fun TodosScreen(
         NameColorDialog(tr("Group"), g.name, g.color, { removing = null }, {
             removing = null
             if (filter == g.id) filter = null
-            actions.removeGroup(g.id)
+            actions.removeGroup(g)
         }) { name, color ->
             removing = null
             actions.editGroup(g, name, color ?: g.color)
@@ -330,11 +330,11 @@ private fun TodoEditor(
     onSave: (text: String, notes: String?, group: String?, due: String?, remind: List<Int>) -> Unit,
 ) {
     val p = LocalPalette.current
-    var text by remember { mutableStateOf(e?.text.orEmpty()) }
-    var notes by remember { mutableStateOf(e?.notes.orEmpty()) }
-    var group by remember { mutableStateOf(e?.group) }
-    var due by remember { mutableStateOf(e?.due) }
-    var remind by remember { mutableStateOf(e?.remind.orEmpty().toSet()) }
+    var text by rememberSaveable { mutableStateOf(e?.text.orEmpty()) }
+    var notes by rememberSaveable { mutableStateOf(e?.notes.orEmpty()) }
+    var group by rememberSaveable { mutableStateOf(e?.group) }
+    var due by rememberSaveable { mutableStateOf(e?.due) }
+    var remind by rememberSaveable { mutableStateOf(e?.remind.orEmpty().toSet()) }
     var newGroup by remember { mutableStateOf(false) }
     // A group made here shows at once, before the list loads again.
     var made by remember { mutableStateOf<List<TodoGroup>>(emptyList()) }

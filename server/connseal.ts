@@ -36,8 +36,9 @@ import { CRED_SERVICE, findSecret, secretsVault, setSecretLevel } from './secret
 import { type StoredVault, createVault, deleteItem, hasDevice, newItemId, putItem, putSealedSignin, storedVaults } from './pwstore.ts';
 import { type Sealed, isSealed } from './sealed.ts';
 import { type Cred, type Grant, approve, deny, end, fail, grantsOf, onGrantChange, renewMinted, setKitAsk, setLinker } from './vault.ts';
-import { type LoginGrant, askRemint, boxFor, computersOf, endLogin, forgetMint, getLoginGrant, loginGrantsOf, onLoginGrantChange, phoneKeyOf, requestSecret, retargetMint, setMintBoxes, takeMinted, takeSecretValues, vaultsOf } from './sitelogins.ts';
+import { type LoginGrant, askRemint, boxFor, computersOf, endLogin, forgetMint, getLoginGrant, holdSignin, holdsSignin, loginGrantsOf, onLoginGrantChange, phoneKeyOf, remintWaiting, requestSecret, retargetMint, setLateResealed, setMintBoxes, takeMinted, takeSecretValues, vaultsOf } from './sitelogins.ts';
 import { setAside } from './setaside.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 /** Why "Asks you" is not offered to a person without a device (the level form, the level route). */
 export const NO_DEVICE = '“Asks you” keeps the sign-in sealed to your devices: set up the phone app or this computer first (Settings › Passwords and keys › Your devices).';
@@ -57,14 +58,12 @@ function load(): Record<string, Record<string, Rec>> {
     return j;
   } catch (e) {
     // Only a missing file is a first start; a file that does not read is kept aside, not saved over.
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(FILE(), e);
+    setAside(FILE(), e);
     return {};
   }
 }
 function save(all: Record<string, Record<string, Rec>>) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(`${FILE()}.tmp`, JSON.stringify(all), { mode: 0o600 });
-  fs.renameSync(`${FILE()}.tmp`, FILE());
+  writeFileAtomic(FILE(), JSON.stringify(all), { mode: 0o600 });
 }
 const recOf = (person: string, name: string): Rec | undefined => load()[person]?.[name];
 function setRec(person: string, name: string, rec: Rec | null) {
@@ -294,7 +293,11 @@ const modeText = (g: Pick<Grant, 'mode'>) => (g.mode === 'write' ? 'read and wri
 function mintOf(person: string, name: string, reveal = false): LoginGrant['mint'] | undefined {
   const si = signinOf(person, name);
   if (!si) return undefined;
-  const moveTo = si.vault.level === 'never' ? undefined : { vault: signinVault(person).slug, id: newItemId() };
+  // Every open request of the same earlier seal moves it to the same new item: the first approval moves it, the others
+  // are pointed there (retargetMint) and their device checks the claim's answer against that item (claimedMint).
+  const open = loginGrantsOf(person).find((g) => g.mint?.moveTo && g.mint.vault === si.vault.slug && g.mint.id === si.id && (g.state === 'pending' || g.state === 'approving' || g.state === 'active'));
+  const to = open?.mint?.moveTo && storedVaults(person).find((x) => x.slug === open.mint!.moveTo!.vault);
+  const moveTo = si.vault.level === 'never' ? undefined : to && keepsOn(person, to).length ? open!.mint!.moveTo : { vault: signinVault(person).slug, id: newItemId() };
   return { vault: si.vault.slug, id: si.id, title: `${name} sign-in`, ...(reveal ? { reveal: true as const } : {}), ...(moveTo && !reveal ? { moveTo } : {}) };
 }
 
@@ -351,6 +354,21 @@ function writeResealed(lg: LoginGrant, name: string, box: Sealed) {
   } else putSealedSignin(lg.person, m.vault, { id: m.id, title: `${name} sign-in`, name, service: CRED_SERVICE, box });
 }
 
+/** A rotated sign-in that came after its claim's lease (sitelogins.ts approveLogin): written only when the stored one is
+ *  still the one the device was handed, so a newer approval's is never overwritten. */
+setLateResealed((lg, box, claimBox, hash) => {
+  const m = lg.mint;
+  const it = m && !m.reveal ? storedVaults(lg.person).find((x) => x.slug === m.vault)?.items.find((i) => i.id === m.id && !i.archivedAt) : undefined;
+  const name = it?.secret?.name;
+  if (!it || !name || hash(it.fields.value) !== claimBox) return false;
+  try {
+    writeResealed(lg, name, box);
+    return true;
+  } catch {
+    return false;
+  }
+});
+
 /** The credential handed to the gateway: the access token the device minted (none for a connector with keys only), its
  *  keys by name, and what the connector was when sealed (the gateway refuses it for a connector changed since). */
 function credOf(person: string, name: string, lg: LoginGrant, vals: Map<string, { name: string; value: string }> | null): Cred | null {
@@ -362,8 +380,8 @@ function credOf(person: string, name: string, lg: LoginGrant, vals: Map<string, 
   let def = rec.def;
   if (rec.cred) {
     const m = takeMinted(lg.id);
+    // A rotated sign-in in the answer is written already (sitelogins.ts keepResealed).
     if (!m?.minted) return null;
-    if (m.resealed) writeResealed(lg, name, m.resealed);
     minted = m.minted;
     def = m.def ?? def;
   }
@@ -417,19 +435,35 @@ function onTaskRequest(g: Grant) {
 }
 
 /**
+ * The key requests whose opened sign-in the approving device keeps for a refresh later (`remintFor`): while the
+ * request is open or asks again, and while its task request is still approved (the key request itself has ended
+ * `used` by then). The phones drop whatever else they hold on each read of /api/vault (`hold`); the computers follow
+ * `logins-forget` (onTaskRequest).
+ */
+export function mintHolds(person: string): string[] {
+  const ids = new Set(grantsOf(person).filter((g) => g.state === 'active' && g.linked).map((g) => g.linked!));
+  for (const lg of loginGrantsOf(person)) if (lg.mint && (lg.state === 'approving' || lg.state === 'active' || remintWaiting(lg.id))) ids.add(lg.id);
+  // Only the request that holds its sign-in now: one taken over by a newer approval is dropped (sitelogins.ts takeOver).
+  return [...ids].filter((id) => {
+    const lg = getLoginGrant(id);
+    return !!lg?.mint && holdsSignin(lg);
+  });
+}
+
+/**
  * The gateway said the approval's access token ends (kit/lib/gateway.mjs MINT_NEEDED): the device that approved it
  * refreshes again without asking the person, the approval goes on with the new token. false when it did not answer in
  * time: the approval then ends, so the task's next call asks again.
  */
 export async function remintFor(g: Grant): Promise<boolean> {
+  // An approval that ended (a late MINT_NEEDED) asks no device: one refresh of it may still be at the provider.
+  if (g.state !== 'active') return false;
   const lg = g.linked ? getLoginGrant(g.linked) : undefined;
-  const name = g.account.replace(/^kit_/, '');
   const m = lg?.mint ? await askRemint(lg.id) : null;
   if (!lg || !m?.minted) {
     end(g.person, g.id);
     return false;
   }
-  if (m.resealed) writeResealed(lg, name, m.resealed);
   return renewMinted(g.id, m.minted);
 }
 
@@ -455,7 +489,8 @@ async function finishUnseal(lg: LoginGrant) {
   const vals = lg.state === 'active' ? takeSecretValues(lg.id) : null;
   const opened = takeMinted(lg.id);
   if (!p || !vals) return void broadcast({ type: 'logins', person: lg.person });
-  await once(`${lg.person}\n${name}`, async () => {
+  // No other request of the sign-in is claimed until it is back in the clear (or stays sealed).
+  await holdSignin(lg.id, () => once(`${lg.person}\n${name}`, async () => {
     const rec = recOf(lg.person, name);
     const si = rec?.cred ? signinOf(lg.person, name) : null;
     const raw = rec?.cred ? opened?.revealed : undefined;
@@ -487,7 +522,7 @@ async function finishUnseal(lg: LoginGrant) {
     } catch (e) {
       console.log(`[connseal] ${lg.person || 'single'}: ${name} not unsealed: ${(e as Error).message}`);
     }
-  });
+  }));
   broadcast({ type: 'logins', person: lg.person });
 }
 

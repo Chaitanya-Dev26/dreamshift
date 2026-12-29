@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { altGrText, ariaKeys, isMacLike, isPanelKey, keyText, modKey, onlyModKey } from "./keys.ts";
+import { altGrText, ariaKeys, isMacLike, isPanelKey, keyText, modKey, numberKey, onlyModKey } from "./keys.ts";
 import { eventInit, parseStep } from "./keymap.ts";
 
 test("keyText: Mac symbols read the Windows way, the Mac keeps them", () => {
@@ -32,6 +32,15 @@ test("modKey: ⌘ on the Mac, Ctrl elsewhere", () => {
   assert.equal(modKey({ metaKey: false, ctrlKey: true }, true), false);
   assert.equal(modKey({ metaKey: false, ctrlKey: true }, false), true);
   assert.equal(modKey({ metaKey: true, ctrlKey: false }, false), false);
+});
+
+test("numberKey: the digit typed, or the key's position on a layout that types digits with Shift", () => {
+  assert.equal(numberKey({ key: "1", code: "Digit1" }), 1);
+  assert.equal(numberKey({ key: "&", code: "Digit1" }), 1, "AZERTY");
+  assert.equal(numberKey({ key: "ç", code: "Digit9" }), 9, "AZERTY");
+  assert.equal(numberKey({ key: "4", code: "Numpad4" }), 4);
+  assert.equal(numberKey({ key: "à", code: "Digit0" }), null);
+  assert.equal(numberKey({ key: "a", code: "KeyQ" }), null);
 });
 
 test("isMacLike: Mac, iPhone and iPad have ⌘; Windows, Linux and Android do not", () => {
@@ -118,4 +127,22 @@ test("keyText: a word after a lone modifier and a space is the sentence going on
   // The palette's spaced hints stay keys.
   assert.equal(keyText("⌥ ⌘ L", false), "Ctrl+Alt+L");
   assert.equal(keyText("⇧ D", false), "Shift+D");
+});
+
+test("one Mac check: no web file reads the deprecated navigator.platform (isMacLike, or clientOs in device.ts)", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const dir = import.meta.dirname;
+  const own: string[] = [];
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { if (e.name !== "node_modules" && e.name !== "dist") walk(p); continue; }
+      if (!/\.tsx?$/.test(e.name) || /\.test\.tsx?$/.test(e.name)) continue;
+      const code = fs.readFileSync(p, "utf8").split("\n").filter((l) => !/^\s*(\/\/|\/\*\*|\*)/.test(l)).join("\n");
+      if (/navigator\.platform/.test(code)) own.push(path.relative(dir, p));
+    }
+  };
+  walk(dir);
+  assert.deepEqual(own, []);
 });

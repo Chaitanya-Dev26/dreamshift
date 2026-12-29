@@ -14,6 +14,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { CONFIG_DIR } from './util.mjs'
+import { writeFileAtomic } from './writeatomic.cjs'
 
 /** The desktop app's own folder (Electron's userData: its productName "Taskdesk") on this platform. */
 export function appDir({ platform = process.platform, home = os.homedir(), env = process.env } = {}) {
@@ -99,10 +100,7 @@ export function pinHostKeys(name, keys, file = path.join(CONFIG_DIR, 'mesh-known
   try {
     lines = fs.readFileSync(file, 'utf8').split('\n').filter(l => l && l.split(' ')[0] !== name)
   } catch {}
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const tmp = `${file}.tmp-${process.pid}`
-  fs.writeFileSync(tmp, `${[...lines, ...keys.map(k => `${name} ${k}`)].join('\n')}\n`, { mode: 0o600 })
-  fs.renameSync(tmp, file)
+  writeFileAtomic(file, `${[...lines, ...keys.map(k => `${name} ${k}`)].join('\n')}\n`, { mode: 0o600 })
   return file
 }
 
@@ -111,6 +109,7 @@ export function pinHostKeys(name, keys, file = path.join(CONFIG_DIR, 'mesh-known
  * is the server of the live network and the person's ssh config does not send that name elsewhere; then HostName and
  * Port as -o overrides (the person's User, IdentityFile … of a matching Host block still apply), the name as the
  * known_hosts alias (the forward's port changes per start) and the server's own host keys pinned (StrictHostKeyChecking
+ * COMPAT-UNTIL 2027-07-12: servers before pinned host keys (live.hostKeys)
  * yes). Without host keys (an older server) the person's own known_hosts and checking decide. Else the host as it is.
  */
 export function sshDest(host, live, { config = sshConfigOf, pin = pinHostKeys } = {}) {

@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './store.ts';
 import { setAside } from './setaside.ts';
-import { clip } from '../web/imagerefs.ts';
+import { clip } from '../shared/text/clip.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 export const SOUND_MAX = 1_000_000;
 export type Sound = { id: string; name: string; type: string; sha256?: string; by?: string; at: number };
@@ -27,7 +28,6 @@ export function soundName(file: string): string {
   // NFC first (a Mac may name a file with a separate accent, "cafe" + U+0301), and vowel signs (\p{M}: Hindi, Tamil,
   // Thai) belong to their letters: without them "डार्क" read "डरक".
   const base = path.basename(file).normalize('NFC').replace(/\.[a-z0-9]{1,5}$/i, '').replace(/[-_]+/g, ' ').replace(/[^\p{L}\p{M}\p{N} .'!?()]+/gu, '').trim();
-  // clip, not slice: the name goes to the phone apps, and half an emoji is invalid text for their decoders.
   return clip(base || 'My sound', 40);
 }
 
@@ -42,17 +42,14 @@ export function listSounds(data?: string): Sound[] {
     list = JSON.parse(fs.readFileSync(indexFile(data), 'utf8'));
     if (!Array.isArray(list)) throw new SyntaxError('not a list');
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(indexFile(data), e);
+    setAside(indexFile(data), e);
     return [];
   }
   return list.filter((s) => s && ID.test(s.id));
 }
 
 function save(list: Sound[], data?: string) {
-  fs.mkdirSync(dir(data), { recursive: true });
-  const tmp = `${indexFile(data)}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(list, null, 2));
-  fs.renameSync(tmp, indexFile(data));
+  writeFileAtomic(indexFile(data), JSON.stringify(list, null, 2));
 }
 
 export function addSound(bytes: Buffer, name: string, by: string | undefined, data?: string): Sound {

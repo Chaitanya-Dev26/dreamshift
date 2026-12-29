@@ -28,7 +28,8 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { DATA_DIR } from './store.ts';
 import { setAside } from './setaside.ts';
-import { registrable } from './loginfill.ts';
+import { registrable } from './sitefilter.ts';
+import { isThisMachine } from '../kit/lib/localaddr.mjs';
 import { type CardMeta, type CardSecrets, type ItemMeta, type ItemSecrets, type OpRunner, runOp, sameVaultName, slugOf } from './onepass.ts';
 import { type ManagerId, ITEM_ID, isManagerId, managerFor, managerOfToken } from './pwmanagers.ts';
 import { type Sealed, isMacKeyText, isSealed, keyCode } from './sealed.ts';
@@ -39,6 +40,7 @@ import { PAUSE_MS, limited, readableVaultError } from './vaulterrors.ts';
 import { readLoginToken, writeLoginToken, deleteLoginToken } from './tokenstore.ts';
 import { pairedComputers } from './macchannel.ts';
 import { computerLabel } from '../web/device.ts';
+import { writeFileAtomic } from '../kit/lib/writeatomic.cjs';
 
 export type Tier = 'free' | 'request' | 'item';
 export type VaultCfg = {
@@ -147,8 +149,9 @@ export type LoginGrant = {
   until?: number;
   /** task: the task was archived, deleted or handed to another person while the request was open. replaced: a newer
    *  request of the task took its place (a card fill with the current amount, or too many open requests). */
-  /** app: End now in the app (web or desktop app, liveaccess.ts). */
-  endedBy?: 'phone' | 'mac' | 'app' | 'time' | 'restart' | 'error' | 'used' | 'task' | 'replaced';
+  /** app: End now in the app (web or desktop app, liveaccess.ts). vault: its vault was removed or set to "Never for
+   *  agents" (removeVault). */
+  endedBy?: 'phone' | 'mac' | 'app' | 'time' | 'restart' | 'error' | 'used' | 'task' | 'replaced' | 'vault';
   /** A card request (cardfill.ts): always on request, one fill, then over. A change (itemlogins.ts): one change of
    *  an item, run on the Mac after the approval. */
   kind?: 'card' | 'change' | 'secret';
@@ -185,6 +188,11 @@ export type LoginGrant = {
   mint?: { vault: string; id: string; title: string; reveal?: true; moveTo?: { vault: string; id: string } };
   /** The device that claimed the mint request (`claimLogin`): only it refreshes, also later in the approval. */
   claimedBy?: string;
+  /** When it claimed it: the claim holds the sign-in for CLAIM_LEASE_MS at most (`sweep`). */
+  claimedAt?: number;
+  /** The sealed sign-in it was handed at the claim (a hash): a device that answers after the lease still gets its
+   *  rotated sign-in written, when nothing was written since (`lateResealed`). */
+  claimBox?: string;
 };
 
 export const DEFAULT_MINUTES = 120;
@@ -270,8 +278,8 @@ export const idpOf = (host: string) => {
   return IDPS.find((p) => p.hosts.includes(h)) ?? null;
 };
 
-/** localhost and IP addresses: never filled (any local user can listen on a port of the shared server). */
-const isLocal = (h: string) => h === 'localhost' || h.endsWith('.localhost') || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':');
+/** This machine and IP addresses: never filled (any local user can listen on a port of the shared server). */
+const isLocal = (h: string) => isThisMachine(h) || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':');
 
 /** The items for a tab's host, best match first (only items with a matching host). */
 export function matchItems<T extends { hosts: string[] }>(items: T[], tabHost: string): T[] {
@@ -308,7 +316,7 @@ function load(): Saved {
     saved = { people: v.people ?? {}, grants: Array.isArray(v.grants) ? v.grants : [], ...(Array.isArray(v.fills) ? { fills: v.fills } : {}) };
   } catch (e) {
     // Only a missing file is a first start; a file that does not read is kept aside, not saved over.
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(FILE, e);
+    setAside(FILE, e);
     saved = { people: {}, grants: [] };
   }
   // "Add this Mac" waited for the iPhone until 28.11.2026; the pairing does it now, so a waiting key is gone.
@@ -326,6 +334,8 @@ function load(): Saved {
       g.state = 'pending';
       g.rev++;
       delete g.by;
+      delete g.claimedBy;
+      delete g.claimedAt;
     }
     if (g.state === 'active') Object.assign(g, { state: 'ended', endedBy: 'restart' });
     // Files from before 02.12.2026 kept them after the decision too.
@@ -344,8 +354,9 @@ export function dropChangeSecrets(g: LoginGrant): boolean {
   return true;
 }
 /** Several computers per person since 12.2026: the one computer (`mac`, each vault's `sealedMac`) of files from before is
- *  read into the lists once (a key or box already there is not added again). Old field names are read until this day;
- *  then this goes (rename rule, CLAUDE.md). */
+ *  read into the lists once (a key or box already there is not added again). Old field names are read before this day,
+ *  so last on the day before; then this goes (rename rule, CLAUDE.md). */
+// COMPAT-UNTIL 2027-07-01: password boxes and keys saved before several computers (read before COMPUTERS_COMPAT_UNTIL)
 export const COMPUTERS_COMPAT_UNTIL = Date.parse('2027-06-30T00:00:00Z');
 export function migrateComputers(c: PersonCfg, now = Date.now()): boolean {
   let changed = false;
@@ -387,9 +398,7 @@ function save() {
     for (const g of drop) (secrets.delete(g.id), keyValues.delete(g.id));
     s.grants = s.grants.filter((g) => !drop.includes(g));
   }
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(FILE + '.tmp', JSON.stringify(s, null, 1), { mode: 0o600 });
-  fs.renameSync(FILE + '.tmp', FILE);
+  writeFileAtomic(FILE, JSON.stringify(s, null, 1), { mode: 0o600 });
 }
 const cfgOf = (person: string): PersonCfg => (load().people[person] ??= { vaults: [] });
 
@@ -805,6 +814,7 @@ export function removeVault(person: string, slug: unknown, opts: { keepOnCompute
     c.removed = { ...c.removed, [slug]: opts.now ?? Date.now() };
   }
   deleteLoginToken(person, slug);
+  endVaultGrants(person, slug);
   save();
   return !!v;
 }
@@ -889,9 +899,17 @@ function capOpen(taskId: string) {
 
 export function sweep(now = Date.now()) {
   let changed = false;
+  for (const [k, l] of leases) if (l.until <= now) leases.delete(k);
   for (const g of load().grants) {
     if (g.kind === 'change' && g.state === 'approving') {
       if (now - (g.decidedAt ?? g.createdAt) > CHANGE_WAIT_MS) (finish(g, 'expired'), (changed = true));
+    } else if (g.mint && g.state === 'approving') {
+      // A device that claimed and then went away (closed, offline): the sign-in is free for the next approval.
+      if (now - (g.claimedAt ?? g.createdAt) > CLAIM_LEASE_MS) {
+        g.error = LEASE_ENDED;
+        finish(g, 'ended', 'error');
+        changed = true;
+      }
     } else if (g.state === 'active' && (g.until ?? 0) <= now) (finish(g, 'ended', 'time'), (changed = true));
   }
   if (changed) save();
@@ -929,11 +947,32 @@ export function secretsOf(grantId: string, key: string): ItemSecrets | null {
   return secrets.get(grantId)?.get(key)?.s ?? null;
 }
 
-/** Drops the held copy of one item from active approvals (when its secrets changed or it was deleted). */
+/** Drops the held copy of one item from active approvals (when its secrets or its websites changed or it was
+ *  deleted). */
 export function forgetHeldItem(person: string, vault: string, id: string) {
   const key = `${vault}/${id}`;
   for (const g of load().grants) {
     if (g.person === person && g.state === 'active') secrets.get(g.id)?.delete(key);
+  }
+  // So does an approved card of that item: its one fill would type the old values (card_fill then asks again).
+  for (const g of load().grants) {
+    if (g.person === person && g.kind === 'card' && g.state === 'active' && g.card?.vault === vault && g.card.id === id) cardSecrets.delete(g.id);
+  }
+}
+
+/** A vault removed, or set to "Never for agents" (pwstore.ts setLevel, which removes it here): its running approvals
+ *  give nothing more (also one still fetching). A login approval drops that vault's items and ends once it holds none;
+ *  a card or key approval of it ends. A change already sent to the Mac runs there (first decision wins). */
+function endVaultGrants(person: string, slug: string) {
+  for (const g of load().grants) {
+    if (g.person !== person || !g.vaults.includes(slug)) continue;
+    if (g.state !== 'active' && !(g.state === 'approving' && !g.sentAt)) continue;
+    const held = secrets.get(g.id);
+    if (!g.kind && g.state === 'active' && held) {
+      for (const [k, v] of held) if (v.vault === slug) held.delete(k);
+      if (held.size) continue;
+    }
+    finish(g, g.state === 'active' ? 'ended' : 'expired', 'vault');
   }
 }
 
@@ -1102,19 +1141,165 @@ const tellMint: MintListener = (g, change) => {
  * devices never refresh with the same refresh token (a provider that detects reuse ends the sign-in). `who`: the
  * device ('phone', or `computer:<public key>`).
  */
-export function claimLogin(person: string, grantId: string, rev: unknown, by: 'phone' | 'mac', who: string): LoginGrant {
+export function claimLogin(person: string, grantId: string, rev: unknown, by: 'phone' | 'mac', who: string, now = Date.now()): LoginGrant {
+  sweep(now);
   const g = getLoginGrant(grantId);
   if (!g || g.person !== person) throw new Error('No such request.');
   if (!g.mint) throw new Error('This request has nothing to claim.');
   if (g.state === 'approving' && g.claimedBy === who) return g;
   if (g.state !== 'pending') throw new Error(g.state === 'approving' ? 'Approved on another device.' : `This request is ${g.state} already.`);
   if (rev !== g.rev) throw new Error('The request changed since it was shown. Look at it again.');
+  if (busyFor(g, who, now)) throw new Error(BUSY);
   g.state = 'approving';
   g.by = by;
   g.claimedBy = who;
+  g.claimedAt = now;
   save();
+  takeLease(g, who, 'claim', now);
   tellMint(g, 'claimed');
+  takeOver(g, who);
   return g;
+}
+
+/** How long a refresh holds its sign-in: longer than a device's whole try (the token calls with their retries, about
+ *  a minute, then its answer: the phone's claim waits up to 90 s, a later answer is sent three times 20 s). */
+export const CLAIM_LEASE_MS = 3 * 60_000;
+const BUSY = 'Another approval of this sign-in is being finished: try again in a moment.';
+/** Where a mint request's sign-in is: its item, and the one it moves to. */
+const signinOf = (g: LoginGrant) => (g.mint ? [`${g.mint.vault}/${g.mint.id}`, ...(g.mint.moveTo ? [`${g.mint.moveTo.vault}/${g.mint.moveTo.id}`] : [])] : []);
+
+/**
+ * One device holds a sign-in, and one refresh of it runs at a time (#3887): a rotating refresh token must never be used
+ * twice (a provider that detects reuse ends the whole sign-in).
+ * - The holder: the request whose device opened the sign-in last (its claim). A claim takes the sign-in over: the
+ *   request that held it before gets `forget` (its device drops it) and is never asked to refresh again, so its
+ *   approval asks the person again when its access token ends.
+ * - The lease: the refresh that runs now (a claim, or a refresh later in the approval, `askRemint`). Only that device's
+ *   answer ends it (`endLease`), else it runs out after CLAIM_LEASE_MS. The end of the request does not: the device
+ *   may still be at the provider. A new claim waits for it (`claimMint`).
+ * Both in memory only: a restart frees every sign-in (docs/security-model.md, "Rotation").
+ */
+type Lease = { grant: string; who: string; until: number; kind: LeaseKind };
+/** A claim, or a refresh later in the approval: each answer ends only its own kind (a claim's answer sent again must
+ *  not end the refresh that runs after it). */
+type LeaseKind = 'claim' | 'remint';
+const leases = new Map<string, Lease>();
+const holders = new Map<string, { grant: string; who: string }>();
+const keyOf = (g: LoginGrant) => signinOf(g).map((k) => `${g.person}\n${k}`);
+function takeLease(g: LoginGrant, who: string, kind: LeaseKind, now = Date.now()) {
+  for (const k of keyOf(g)) leases.set(k, { grant: g.id, who, until: now + CLAIM_LEASE_MS, kind });
+}
+/** That device's answer came: the sign-in is free for the next refresh. */
+function endLease(g: LoginGrant, who?: string, kind?: LeaseKind) {
+  let ended = false;
+  // Every place it was taken on, also the one a move left (signinOf now names only where it went).
+  for (const [k, l] of leases) if (l.grant === g.id && (who === undefined || l.who === who) && (kind === undefined || l.kind === kind)) (leases.delete(k), (ended = true));
+  // Its own channel: waking the request itself would end a call's wait for its decision (waitForLogin) early.
+  if (ended) wake(`lease:${g.id}`);
+}
+/** Another refresh of the sign-in that runs now (or its write-back to "Fills at once"): the request it belongs to. */
+function busyFor(g: LoginGrant, who: string | undefined, now = Date.now()): string | undefined {
+  for (const k of keyOf(g)) {
+    const l = leases.get(k);
+    if (l && l.until <= now) leases.delete(k);
+    else if (l && !(l.grant === g.id && l.who === who)) return l.grant;
+  }
+  const mine = signinOf(g);
+  return load().grants.find((x) => x.id !== g.id && x.person === g.person && writing.has(x.id) && signinOf(x).some((k) => mine.includes(k)))?.id;
+}
+/** Whether any refresh of the sign-in runs now, this request's own included. */
+function leased(g: LoginGrant, now = Date.now()): boolean {
+  return keyOf(g).some((k) => (leases.get(k)?.until ?? 0) > now);
+}
+function takeOver(g: LoginGrant, who: string) {
+  const before = new Set<string>();
+  for (const k of keyOf(g)) {
+    const h = holders.get(k);
+    if (h && h.grant !== g.id) before.add(h.grant);
+    holders.set(k, { grant: g.id, who });
+  }
+  for (const id of before) {
+    const x = getLoginGrant(id);
+    if (x && !keyOf(x).some((k) => holders.get(k)?.grant === id)) (written.delete(id), forgetMint(id));
+  }
+}
+/** Whether this request's device (`who`, else the one that claimed it) holds its sign-in now. */
+export function holdsSignin(g: LoginGrant, who = g.claimedBy): boolean {
+  const keys = keyOf(g);
+  return !!who && keys.length > 0 && keys.every((k) => holders.get(k)?.grant === g.id && holders.get(k)?.who === who);
+}
+
+/**
+ * The claim as the devices make it: waits up to `waitMs` while another approval of the same sign-in is finished, then
+ * claims, and answers with the sign-in as it is now (`mint`, this device's boxes): an approval before it may have
+ * rotated the refresh token, so the boxes the device was shown can hold one the provider no longer accepts.
+ */
+export async function claimMint(person: string, grantId: string, rev: unknown, by: 'phone' | 'mac', who: string, device: string, waitMs = 10_000): Promise<{ grant: LoginGrant; mint: Record<string, unknown> }> {
+  const until = Date.now() + waitMs;
+  for (;;) {
+    sweep();
+    const g = getLoginGrant(grantId);
+    const busy = g?.state === 'pending' ? busyFor(g, who) : undefined;
+    if (!busy || Date.now() >= until) break;
+    await untilDone(`lease:${busy}`, until - Date.now());
+  }
+  const g = getLoginGrant(grantId);
+  // A device without a box of its own for this sign-in cannot refresh it: it is not claimed for one.
+  if (g?.person === person && g.mint && g.state === 'pending' && !mintAskOf(g, device)) throw new Error('This device cannot open this sign-in.');
+  const grant = claimLogin(person, grantId, rev, by, who);
+  const mint = mintAskOf(grant, device);
+  if (!mint) throw new Error('This device cannot open this sign-in.');
+  const box = boxHash(mint.box);
+  if (grant.claimBox !== box) (grant.claimBox = box), save();
+  return { grant, mint };
+}
+
+const LEASE_ENDED = 'The device did not finish the approval in time.';
+const boxHash = (b: unknown) => createHash('sha256').update(JSON.stringify(b), 'utf8').digest('hex');
+/** connseal.ts writes a sign-in a device sealed again (pwstore.ts cannot be imported here): only when the stored one is
+ *  still the one the device was handed (`claimBox`). */
+type LateResealed = (g: LoginGrant, box: Sealed, claimBox: string, hash: (b: unknown) => string) => boolean;
+let lateResealed: LateResealed = () => false;
+export const setLateResealed = (fn: LateResealed) => void (lateResealed = fn);
+
+/**
+ * A sign-in the device sealed again (the provider rotated its refresh token), from a claim's answer, a refresh later,
+ * or an answer that came late (after the request ended, timed out or its lease ran out): written only while that
+ * device still holds the sign-in, no other refresh or write-back runs, and the stored one is the one it was handed or
+ * last wrote. So an older answer never overwrites a newer one, and one from a device that was taken over is dropped.
+ */
+function keepResealed(g: LoginGrant, who: string, box: Sealed): boolean {
+  if (!g.claimBox || !holdsSignin(g, who) || busyFor(g, who)) return false;
+  // A box this request was handed or wrote before is never written again: an answer sent again after a later refresh
+  // (the claim's, a /fail, a late /minted) carries a refresh token that was used since.
+  const h = boxHash(box);
+  const seen = written.get(g.id) ?? new Set<string>();
+  if (h === g.claimBox || seen.has(h)) return false;
+  if (!lateResealed(g, box, g.claimBox, boxHash)) return false;
+  seen.add(g.claimBox).add(h);
+  written.set(g.id, seen);
+  g.claimBox = h;
+  save();
+  return true;
+}
+/** The boxes each holding request was handed or wrote (`keepResealed`): memory only, like the holders. */
+const written = new Map<string, Set<string>>();
+
+/** Requests whose sign-in is being written back while they no longer approve ("Fills at once", connseal.ts
+ *  finishUnseal): no other request of it is claimed meanwhile. */
+const writing = new Set<string>();
+export async function holdSignin<T>(grantId: string, fn: () => Promise<T>): Promise<T> {
+  writing.add(grantId);
+  try {
+    return await fn();
+  } finally {
+    writing.delete(grantId);
+    wake(grantId);
+    // A "Fills at once" request kept its lease for this write-back (approveLogin).
+    const g = getLoginGrant(grantId);
+    if (g?.mint?.reveal) endLease(g);
+    wake(`lease:${grantId}`);
+  }
 }
 
 /** What the device answered for a mint request, by request: memory only, taken once (connseal.ts). */
@@ -1138,16 +1323,29 @@ export function readMinted(body: unknown, now = Date.now()): Minted {
     if (!Number.isFinite(exp) || exp <= now || exp > now + 25 * 3600_000) throw new Error('The access token has no sensible end.');
     out.minted = { accessToken: m.accessToken, expiresAt: exp, ...(typeof m.scope === 'string' && m.scope.length < 4000 ? { scope: m.scope } : {}), ...(typeof m.account === 'string' && m.account.length < 200 ? { account: m.account } : {}) };
   }
-  if (b.resealed !== undefined) {
-    const r = b.resealed as Sealed;
-    if (!r || r.v !== 2 || typeof r.epk !== 'string' || typeof r.box !== 'string' || typeof r.kid !== 'string' || r.box.length > 400_000) throw new Error('The resealed sign-in is not a sealed box.');
-    out.resealed = { v: 2, epk: r.epk, box: r.box, kid: r.kid };
-  }
+  if (b.resealed !== undefined) out.resealed = sealedBox(b.resealed);
   if (typeof b.def === 'string' && /^[a-f0-9]{8,64}$/.test(b.def)) out.def = b.def;
   if (!out.minted && !out.revealed) throw new Error('The device sent nothing.');
   return out;
 }
 
+function sealedBox(x: unknown): Sealed {
+  const r = x as Sealed;
+  if (!r || r.v !== 2 || typeof r.epk !== 'string' || typeof r.box !== 'string' || typeof r.kid !== 'string' || r.box.length > 400_000) throw new Error('The resealed sign-in is not a sealed box.');
+  return { v: 2, epk: r.epk, box: r.box, kid: r.kid };
+}
+/** The sign-in a device sealed again, read on its own: an answer whose access token is refused (a clock far off)
+ *  still brings the provider's new refresh token. */
+function resealedOf(body: unknown): Sealed | undefined {
+  try {
+    const r = (body as { resealed?: unknown } | null)?.resealed;
+    return r === undefined ? undefined : sealedBox(r);
+  } catch {
+    return undefined;
+  }
+}
+
+// COMPAT-UNTIL 2027-07-05: apps from before the device minted (UPDATE_TO_MINT)
 /** Why an answer without a mint is refused (an app from before the device minted). */
 export const UPDATE_TO_MINT = 'Update the Dreamshift app on this device to approve this connector: the device now refreshes its sign-in itself and hands over only a short-lived access token. The request stays open for a device that can.';
 
@@ -1164,36 +1362,77 @@ export function askRemint(grantId: string, ms = REMINT_MS): Promise<Minted | nul
   const g = getLoginGrant(grantId);
   if (!g?.mint || !g.claimedBy || g.mint.reveal) return Promise.resolve(null);
   const had = remints.get(grantId);
+  // Taken over by a newer approval of the sign-in (its device may hold a refresh token used since), or another
+  // refresh of it runs: this approval asks the person again.
+  if (!had && (!holdsSignin(g) || leased(g) || busyFor(g, g.claimedBy))) return Promise.resolve(null);
+  // A computer is asked over its live channel only: one that is not connected now is not asked, and its approval
+  // does not hold the sign-in for nothing (a phone is asked by push and its poll).
+  if (!had && !remintReaches(g)) return Promise.resolve(null);
+  if (!had) takeLease(g, g.claimedBy, 'remint');
   if (had) return new Promise((resolve) => {
     const prev = had.resolve;
     had.resolve = (m) => (prev(m), resolve(m));
   });
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      remints.delete(grantId);
-      resolve(null);
-    }, ms);
-    timer.unref?.();
-    remints.set(grantId, { resolve, timer });
+    const entry = {
+      resolve,
+      timer: setTimeout(() => {
+        if (remints.get(grantId) !== entry) return;
+        remints.delete(grantId);
+        started.delete(grantId);
+        entry.resolve(null);
+      }, ms),
+    };
+    entry.timer.unref?.();
+    remints.set(grantId, entry);
     tellMint(g, 'remint');
   });
 }
+/** Whether a later refresh's ask reaches the claiming device now (loginsonmac.ts sets it for computers). */
+let remintReaches: (g: LoginGrant) => boolean = () => true;
+export const setRemintReach = (fn: (g: LoginGrant) => boolean) => void (remintReaches = fn);
 /** Whether a refresh waits for this device's answer (the phone's view shows it). */
 export const remintWaiting = (grantId: string) => remints.has(grantId);
 
-/** The approving device's answer to `askRemint`: only from that device. */
+/** Refreshes a device started (`startRemint`): each ask once. */
+const started = new Set<string>();
+/**
+ * A phone asks before it refreshes for a later ask (a push or a poll can come late, after the ask was answered): true
+ * only once per ask, while the server still waits for this device, it still holds the sign-in and the refresh's lease
+ * is its own. So a late push never makes a refresh no lease covers.
+ */
+export function startRemint(person: string, grantId: string, who: string): boolean {
+  const g = getLoginGrant(grantId);
+  if (!g?.mint || g.person !== person || g.claimedBy !== who || !remints.has(grantId) || started.has(grantId)) return false;
+  if (!holdsSignin(g, who) || busyFor(g, who) || !leased(g)) return false;
+  started.add(grantId);
+  // The refresh starts now (a push can take a while): its lease covers the device's whole try from here.
+  takeLease(g, who, 'remint');
+  return true;
+}
+
+/** The approving device's answer to `askRemint`: only from that device. One that comes after the wait still brings
+ *  its rotated sign-in (`keepResealed`) and ends its refresh. */
 export function answerRemint(person: string, grantId: string, who: string, body: unknown): boolean {
   const g = getLoginGrant(grantId);
-  const w = remints.get(grantId);
-  if (!g || g.person !== person || !w || g.claimedBy !== who) return false;
+  if (!g?.mint || g.person !== person || g.claimedBy !== who) return false;
   let m: Minted | null = null;
   try {
     m = readMinted(body);
   } catch {
     m = null;
   }
+  const resealed = resealedOf(body);
+  if (resealed) keepResealed(g, who, resealed);
+  if (m) delete m.resealed;
+  // Only an answer with a token ends the refresh: an empty one (nothing held, a send that failed) may come while an
+  // earlier refresh of it is still at the provider, so its lease runs out instead.
+  if (m?.minted) endLease(g, who, 'remint');
+  const w = remints.get(grantId);
+  if (!w) return false;
   clearTimeout(w.timer);
   remints.delete(grantId);
+  started.delete(grantId);
   w.resolve(m?.minted ? m : null);
   return true;
 }
@@ -1202,6 +1441,7 @@ export function answerRemint(person: string, grantId: string, who: string, body:
 export function forgetMint(grantId: string) {
   const g = getLoginGrant(grantId);
   if (!g?.mint || !g.claimedBy) return;
+  started.delete(grantId);
   const w = remints.get(grantId);
   if (w) {
     clearTimeout(w.timer);
@@ -1485,10 +1725,22 @@ export async function approveLogin(person: string, grantId: string, tokens: unkn
     // request stays open for a device that can.
     if (mintBody === undefined) throw new Error(UPDATE_TO_MINT);
     if (g.state === 'pending') throw new Error('Claim the request first.');
+    // The claiming device's answer, also one that comes after the request ended (the chat stopped, the lease ran out):
+    // the provider may have rotated the refresh token already, so its new sign-in is kept at once, and its refresh is
+    // over. Nothing else of a late answer counts.
+    if (who && g.claimedBy === who) {
+      const resealed = resealedOf(mintBody);
+      if (resealed) keepResealed(g, who, resealed);
+      // "Fills at once" keeps it until its write-back ends (holdSignin in connseal.ts finishUnseal), so no claim comes
+      // between the answer and the kit taking the sign-in.
+      if (!g.mint.reveal) endLease(g, who, 'claim');
+    }
     if (g.state !== 'approving' || !who || g.claimedBy !== who) throw new Error(g.state === 'approving' ? 'Approved on another device.' : `This request is ${g.state} already.`);
     let m: Minted;
     try {
       m = readMinted(mintBody);
+      // Written above: the approval only takes the access token.
+      delete m.resealed;
       if (g.mint.reveal ? !m.revealed : !m.minted) throw new Error('The device sent nothing.');
     } catch (e) {
       g.error = (e as Error).message.slice(0, 300);
@@ -1727,9 +1979,13 @@ export function pausedNote(person: string, slugs: string[], now = Date.now()): s
 
 /** The device could not do what the person approved (Face ID passed; 1Password, the network or the app failed): the
  *  request ends with the reason, it is not denied, and the agent may ask again. A rate limit pauses its vaults. */
-export function failLogin(person: string, grantId: string, error: unknown, by: 'phone' | 'mac' = 'phone', now = Date.now()): LoginGrant {
+export function failLogin(person: string, grantId: string, error: unknown, by: 'phone' | 'mac' = 'phone', now = Date.now(), who?: string, body?: unknown): LoginGrant {
   const g = getLoginGrant(grantId);
   if (!g || g.person !== person) throw new Error('No such request.');
+  // The claiming device gave up. Its refresh may have reached the provider (a send that failed after it): a rotated
+  // sign-in it sends along is kept, and its lease runs out rather than ending now.
+  const resealed = g.mint && who && g.claimedBy === who ? resealedOf(body) : undefined;
+  if (resealed) keepResealed(g, who!, resealed);
   // A mint request fails after its claim (the device's refresh failed).
   if (g.state !== 'pending' && !(g.mint && g.state === 'approving')) return g;
   const slugs = g.kind === 'change' && g.change ? [g.change.vault] : g.vaults;
@@ -1813,6 +2069,20 @@ function wake(id: string) {
 /** Requests a call is waiting on right now: the decision is that call's result, so tools.ts sends no message. */
 const waited = new Map<string, number>();
 export const loginWaited = (id: string) => waited.has(id);
+/** Resolves once the request is decided (`wake`) or after `ms`. */
+function untilDone(id: string, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(t);
+      waiters.get(id)?.delete(done);
+      resolve();
+    };
+    const t = setTimeout(done, Math.max(1, ms));
+    t.unref?.();
+    if (!waiters.has(id)) waiters.set(id, new Set());
+    waiters.get(id)!.add(done);
+  });
+}
 export function waitForLogin(id: string, ms: number): Promise<LoginGrant | undefined> {
   const g = getLoginGrant(id);
   if (!g || (g.state !== 'pending' && g.state !== 'approving')) return Promise.resolve(g);
@@ -1997,6 +2267,7 @@ export function phoneView(person: string) {
     fills: freeFillsOf(person),
     grants: loginGrantsOf(person).map((g) => ({
       ...g,
+      // COMPAT-UNTIL 2027-07-05: iPhone builds before login_change (no vaults for a change)
       // A change opens no vault token on the phone (it signs the change): iPhone builds before login_change opened a
       // token for every vault listed here and failed on a free vault with "not set up for this iPhone".
       ...(g.kind === 'change' ? { vaults: [] } : {}),
@@ -2036,6 +2307,9 @@ function itemTokensOf(g: LoginGrant): Record<string, Sealed> {
 /** For tests. */
 export function _reset() {
   saved = { people: {}, grants: [] };
+  leases.clear();
+  holders.clear();
+  written.clear();
   secrets.clear();
   cardSecrets.clear();
   waiters.clear();
@@ -2043,6 +2317,9 @@ export function _reset() {
 /** For tests: what a restart does (memory gone, the file read again). */
 export function _restart() {
   saved = null;
+  leases.clear();
+  holders.clear();
+  written.clear();
   secrets.clear();
   cardSecrets.clear();
   waiters.clear();

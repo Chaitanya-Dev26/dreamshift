@@ -50,7 +50,8 @@ final class Store: ObservableObject {
     /// Set when a starting task failed to create and was dropped, so an open chat closes instead of showing "No such chat".
     @Published private(set) var droppedTaskId: String?
     private var seq = 0
-    private static let keep: TimeInterval = 15
+    /// How long a local change stays on top of the list at most (web/optimistic.ts KEEP_MS; web/readmark.cases.json keepMs).
+    nonisolated static let keep: TimeInterval = 15
     @Published var error: String?
     /// Shown on the connect screen after the server removed this device from its Dreamshift network.
     @Published var disconnectNotice: String?
@@ -62,6 +63,8 @@ final class Store: ObservableObject {
             API.viewOnly = offline
             // While the service restarts (it said so on the push stream) the offline note says so calmly.
             RestartNotice.outage(offline)
+            // Online again: the replies that did not get through may go out once more (MessageOutbox).
+            if oldValue, !offline { MessageOutbox.shared.connectionBack() }
         }
     }
     /// Where agents can run (from the Mac); loaded when needed.
@@ -115,6 +118,8 @@ final class Store: ObservableObject {
 
     init() {
         Store.live = self
+        ServerFiles.started(on: pairing)
+        MessageOutbox.shared.watch()
         loadSaved()
         removedObserver = NotificationCenter.default.addObserver(forName: MeshNet.removed, object: nil, queue: .main) { [weak self] note in
             guard let id = note.userInfo?["serverId"] as? String else { return }
@@ -123,21 +128,41 @@ final class Store: ObservableObject {
     }
 
     /// The list as last loaded (ListCache), so the app opens on it, also after iOS ended it in the background. Read
-    /// and decoded off the main thread (a long list took a noticeable moment before the first frame); until it is in,
-    /// the list shows its shadow rows (`fetched` is false), as before the first load.
+    /// and decoded off the main thread (a long list took a noticeable moment before the first frame). While it is read
+    /// (`restoring`, at most `restoreHold`) the list stays empty on the page's background, as the launch screen was:
+    /// the first rows a person sees are the saved ones, not shadow rows that turn into them a moment later. Only a
+    /// read that takes longer, or no saved list, shows the shadow rows (`fetched` is false), as before the first load.
     private func loadSaved() {
-        guard let p = pairing, !p.isDemo else { return }
+        guard let p = pairing, !p.isDemo, ListCache.exists else { return }
         let key = p.label
+        restoring = true
+        Task { [weak self] in
+            try? await Task.sleep(for: Store.restoreHold)
+            if self?.restoring == true { self?.restoring = false }
+        }
         Task.detached(priority: .userInitiated) { [weak self] in
-            let saved = ListCache.load(for: key)
+            let saved = Perf.interval("list cache read") { ListCache.load(for: key) }
             await self?.takeSaved(saved, key: key)
         }
     }
 
+    /// The saved list is being read at the start (`loadSaved`): the list shows neither rows nor shadow rows yet.
+    @Published private(set) var restoring = false
+    /// The longest the list waits for the saved list before it shows shadow rows (a long list on an older phone).
+    nonisolated static let restoreHold: Duration = .milliseconds(400)
+
     /// The saved list, unless a list from the server came in first (it is newer) or the pairing changed meanwhile.
+    /// With the ETag it was saved with, the first load after the start asks only for what changed since (a 304 or a
+    /// delta, `jsonListBy`), not the whole list again. The ETag names the server's text of exactly that list, so an
+    /// unchanged list is current however old the copy is.
     private func takeSaved(_ saved: ListCache.Saved?, key: String) {
+        defer { if restoring { restoring = false } }
         guard let saved, pairing?.label == key, !fetched, listEtag == nil else { return }
         server = saved.tasks
+        if let tag = saved.etag {
+            listEtag = tag
+            listed = saved.tasks
+        }
         if listAt == nil { listAt = saved.at }
         // Who the app acted as when it saved the list: the list opens on Mine at once, not on everyone's tasks.
         if me == nil, let m = saved.me { me = m; Host.isServer = m.multiplayer; Host.person = m.multiplayer ? m.person : nil }
@@ -220,9 +245,19 @@ final class Store: ObservableObject {
     /// The admins' Dreamshift network notice closed (ServerInfo.meshNotice): the missing-network one until the app
     /// starts again, the "switched" one for good, on every app (POST /api/mesh/switch-seen).
     @Published var meshNoticeClosed = false
-    var shownMeshNotice: ServerInfo.MeshNotice? { meshNoticeClosed ? nil : ServerInfo.meshNotice(me?.meshSwitch) }
+    /// A shared server's one-time notice closed (ServerInfo.sharedChatsNotice): for good, on every app.
+    @Published var sharedNoticeClosed = false
+    private var meshShown: ServerInfo.MeshNotice? { meshNoticeClosed ? nil : ServerInfo.meshNotice(me?.meshSwitch) }
+    /// The network notice, else a shared server's one-time notice, in the same place (web App.tsx).
+    var shownMeshNotice: ServerInfo.MeshNotice? { meshShown ?? (sharedNoticeClosed ? nil : ServerInfo.sharedChatsNotice(me?.sharedChats)) }
 
     func closeMeshNotice() {
+        if meshShown == nil {
+            sharedNoticeClosed = true
+            guard let api else { return }
+            Task { try? await api.sharedChatsSeen(); await loadMe() }
+            return
+        }
         meshNoticeClosed = true
         guard me?.meshSwitch?.state == "switched", let api else { return }
         Task { try? await api.meshSwitchSeen(); await loadMe() }
@@ -237,6 +272,7 @@ final class Store: ObservableObject {
             let t = try await api.fixSystem()
             server = Store.mergeSome(server, [t])
             publish()
+            newChatMade(tr("Started an agent to free up this computer"), t.id)
             return t
         } catch {
             notice = error.localizedDescription
@@ -298,6 +334,91 @@ final class Store: ObservableObject {
         flash = f
         Task { try? await Task.sleep(for: .seconds(6)); if flash?.id == f.id { flash = nil } }
     }
+    /// An Undo that did not go through (`back` of `undoable`): the toast says why.
+    struct UndoFailed: LocalizedError {
+        let why: String
+        init(_ why: String) { self.why = why }
+        var errorDescription: String? { why }
+    }
+    /// A change with Undo, like the web's Z (web/undo.ts record) and Android's SettingsUndo: the toast says what was done,
+    /// its Undo runs `back`; a failed one says "Can't undo: …".
+    /// `topic` names the step for `dropUndo`; `gone` is what a 404 means (a chat's step: "The chat is gone already.").
+    func undoable(_ what: String, icon: String = "checkmark", topic: String? = nil, gone: String? = nil, back: @escaping () async throws -> Void) {
+        show(what, undo: { [weak self] in
+            Task {
+                do { try await back() } catch {
+                    self?.show(tr("Can't undo: {what}. {why}", ["what": what, "why": Self.undoWhy(error, gone: gone)]), undo: nil, reopen: nil, icon: "exclamationmark.circle")
+                }
+            }
+        }, reopen: nil, icon: icon)
+        if let topic, let f = flash { undoTopic = (topic: topic, flash: f.id) } else { undoTopic = nil }
+    }
+    /// Why an Undo did not go through, in the same words as Android's UndoText.why: the Task running it was cancelled
+    /// ("Cancelled.", never the error's own text), the server no longer has the thing (`gone`, for a 404), else the
+    /// error's own text (UndoFailed says "Not connected." or "The chat is gone already." itself).
+    static func undoWhy(_ error: Error, gone: String?) -> String {
+        if error is CancellationError { return tr("Cancelled.") }
+        if let e = error as? APIError, case .http(404, _) = e, let gone { return gone }
+        return error.localizedDescription
+    }
+    private var undoTopic: (topic: String, flash: UUID)?
+    /// A page's own Undo of the same step (Settings › Memory's "Forgot X. Undo", the web's undoTopic): the toast's Undo
+    /// goes, so the step is taken back once.
+    func dropUndo(_ topic: String) {
+        if let u = undoTopic, u.topic == topic, flash?.id == u.flash { flash = nil }
+    }
+    /// Priority on (`minutes`: 0 = until turned off) or off (nil), from the list's and the open chat's menus. Undo puts
+    /// back the priority before, with the time it had left (TaskItem.priorityBack, the web's priorityBack).
+    func setPriority(_ id: String, _ minutes: Int?) async {
+        let known = tasks.first { $0.id == id }
+        let was = known.flatMap { $0.isPriority ? $0.priority : nil }
+        let icon = minutes == nil ? "bolt.slash" : "bolt.fill"
+        // Off while it is off already changes nothing: no call, no Undo (the web's setPriority). Only for a chat the list
+        // has: one it does not have may well be on.
+        if minutes == nil && known != nil && was == nil { return show(tr("Priority off"), undo: nil, reopen: nil, icon: icon) }
+        guard await run(id, "priority", body: Self.priorityBody(minutes)) else { return }
+        // A chat the list does not have: its priority before is not known here, so no Undo rather than a wrong one.
+        guard known != nil else { return show(minutes == nil ? tr("Priority off") : tr("Priority on"), undo: nil, reopen: nil, icon: icon) }
+        undoable(minutes == nil ? tr("Priority off") : tr("Priority on"), icon: icon, gone: tr("The chat is gone already.")) { [weak self] in
+            let b = TaskItem.priorityBack(was, now: Date().timeIntervalSince1970 * 1000)
+            try await self?.perform(id, "priority", body: Self.priorityBody(b.on ? b.minutes : nil))
+        }
+    }
+    private static func priorityBody(_ minutes: Int?) -> [String: Any] {
+        var body: [String: Any] = ["on": minutes != nil]
+        if let minutes, minutes > 0 { body["minutes"] = minutes }
+        return body
+    }
+    /// A chat just made (New chat, a fork, a hired Bot, a to-do handed to an agent, Fix it, a connector's agent chat):
+    /// the toast says so, with Undo (NewChatUndo.swift, the web's undoNewChat). `back`: what Undo gives back once the
+    /// chat is gone (New chat's text, the chat a fork came from).
+    func newChatMade(_ what: String, _ id: String, back: (() -> Void)? = nil) {
+        show(what, undo: { [weak self] in Task { await self?.undoNewChat(what, id, back: back) } }, reopen: nil)
+    }
+    /// Deletes the chat while it has no work in it yet (NewChatUndo.wentOn on the service's copy); else keeps it and says why.
+    func undoNewChat(_ what: String, _ id: String, back: (() -> Void)? = nil) async {
+        guard let api else { return }
+        let current = pairing
+        let cant = { (why: String) in self.show(tr("Can't undo: {what}. {why}", ["what": what, "why": why]), undo: nil, reopen: nil, icon: "exclamationmark.circle") }
+        do {
+            if NewChatUndo.wentOn(try await api.events(id)) { return cant(tr("The chat has work in it now. Delete it from its menu.")) }
+            _ = try? await api.action(id, "stop")
+            try await api.action(id, "delete")
+        } catch APIError.http(404, _) {
+            return cant(tr("The chat is gone already."))
+        } catch {
+            return cant(error.localizedDescription)
+        }
+        guard current == pairing else { return }
+        drop(id)
+        back?()
+        Task { _ = await refresh() }
+    }
+    /// New chat opens again (TaskListView): Undo of a new chat gave its text back (`waitingDrafts`).
+    @Published var reopenNewChat = 0
+    /// The chat on screen now (ChatModel's poll runs while it shows; nil: none). Undo of a fork or a side chat goes back
+    /// to the chat it came from only while that one is still the chat on screen (Android: `openTask`).
+    var shownChat: String?
 
     private var timer: Timer?
     private var network: NSObjectProtocol?
@@ -328,7 +449,7 @@ final class Store: ObservableObject {
         Task {
             defer { reportingTimeZone = false }
             do { try await api.setTimeZone(id) }
-            catch APIError.http(404, _) { /* Older servers do not have the route. */ }
+            catch APIError.http(404, _) { /* Older servers do not have the route. COMPAT-UNTIL 2027-07-01: older servers without the route (Android Store.kt too). */ }
             catch { if reportedTimeZone?.pairing == p && reportedTimeZone?.id == id { reportedTimeZone = nil } }
         }
     }
@@ -393,6 +514,8 @@ final class Store: ObservableObject {
     /// The app is on `p` from now on: everything shown of the server before goes (the list, its saved copy, the chats,
     /// who the phone is), and the polls read the new one.
     private func connect(_ p: Pairing) {
+        // What the phone keeps per server follows the switch (ServerFiles).
+        if pairing?.id != p.id { ServerFiles.switched(from: pairing, to: p) }
         pairing = p
         wipe()
         reportedTimeZone = nil
@@ -432,6 +555,7 @@ final class Store: ObservableObject {
         loaded = false
         fetched = false
         listIn = false
+        if restoring { restoring = false }
     }
 
     /// Pairs with any Dreamshift code: a phone code at once (`pair`), a computer's join code (`needsToken`) after the
@@ -444,12 +568,20 @@ final class Store: ObservableObject {
         // the push farewell, which waits on the old node), so a later clean-up of the old pairing never deletes the new
         // node's keys.
         // With several saved servers: the saved server of the same network (its id is the control host), current or not.
-        if Servers.all.contains(where: { $0.id == m.serverId }) { removeServer(m.serverId, tellServer: false) }
+        // What the phone kept for it stays, as on Android and the desktop app (the same server comes back).
+        if Servers.all.contains(where: { $0.id == m.serverId }) { removeServer(m.serverId, tellServer: false, keepData: true) }
         MeshNet.saveKey(key, for: m)
         let reply: PhoneJoin.Reply
         do { reply = try await PhoneJoin.token(m) } catch {
             // The key is used or bad: nothing of this join stays (another network's pairing keeps its own folder).
-            if !Servers.all.contains(where: { $0.id == m.serverId }) { MeshNet.forget(m) }
+            // What the phone kept for a server it left for this join goes with it too.
+            if !Servers.all.contains(where: { $0.id == m.serverId }) {
+                MeshNet.forget(m)
+                ServerFiles.drop(m.serverId)
+                MessageOutbox.shared.forget(sid: m.serverId)
+                VoiceOutbox.shared.forget(sid: m.serverId)
+                PwShared.forget(sid: m.serverId)
+            }
             throw error
         }
         let server = MeshServer(control: m.control, target: reply.target)
@@ -468,11 +600,22 @@ final class Store: ObservableObject {
     /// the next saved server becomes current; the last one removed: the pairing screen, as before.
     /// `tellServer: false`: the server is not told to stop its notifications (a join with a computer's code of the same
     /// network, Store.join: the farewell would wait on the node the join replaces).
-    func removeServer(_ id: String, tellServer: Bool = true) {
+    /// What the phone kept for the server goes with it (ServerFiles, its outbox items and waiting password saves, as
+    /// Android's removeServer), so the same server added again starts empty; `keepData`: a join of the same network.
+    func removeServer(_ id: String, tellServer: Bool = true, keepData: Bool = false) {
         let p = Pairing.load(id: id)
         let wasCurrent = pairing?.id == id
         let next = Servers.drop(id)
         servers = Servers.all
+        // After the switch below, which first puts the current server's state into its folder.
+        // With no switch (no server was loaded), the removed server's state is still in place: it goes too.
+        defer { if !keepData { if ServerFiles.live == id { ServerFiles.clearLive() }; ServerFiles.drop(id) } }
+        if !keepData {
+            let all: String? = servers.isEmpty ? nil : id
+            MessageOutbox.shared.forget(sid: all)
+            VoiceOutbox.shared.forget(sid: all)
+            PwShared.forget(sid: id)
+        }
         let told = tellServer ? p.flatMap { $0.isDemo ? nil : Push.shared.unregister($0) } : nil
         if let m = p?.mesh { MeshNet.forget(m, after: told) }
         let badge = PushBadges.remove(id)
@@ -490,6 +633,7 @@ final class Store: ObservableObject {
             pairing = nil
             stream.stop()
             wipe()
+            if keepData { ServerFiles.stash(id) } else { ServerFiles.clearLive(); ServerFiles.dropAll() }
             return
         }
         // The others are told again (one server left: it sends its badge as before, no sum).
@@ -506,9 +650,44 @@ final class Store: ObservableObject {
         removeServer(id, tellServer: tellServer)
     }
 
+    /// The server this phone is signing out of right now (signOut): its own "removed" answers are no surprise.
+    private var signingOut: String?
+
+    /// Disconnect (Settings › Environments): signed out for real. While the phone still reaches the server over its
+    /// Dreamshift network, it stops the pushes and then its own device leaves that network (DELETE
+    /// /api/mesh/devices/<self>, the row marked `self`), so the server lists no phone that can never come back and its
+    /// other devices see it gone at once. Then the server is forgotten here (removeServer). Waits a few seconds at most;
+    /// offline, or without the network, it only forgets.
+    func signOut() async {
+        guard let p = pairing else { return }
+        if !p.isDemo, !offline, let m = p.mesh, MeshNet.isRunning(for: m) {
+            signingOut = p.id
+            defer { signingOut = nil }
+            let api = API(pairing: p)
+            let leave = Task {
+                await Push.shared.unregister(p)?.value
+                guard let page = try? await api.mesh(), let me = page.devices.first(where: { $0.isSelf == true }) else { return }
+                try? await api.meshRemove(me.id)
+            }
+            await withTaskGroup(of: Void.self) { g in
+                g.addTask { await leave.value }
+                g.addTask { try? await Task.sleep(nanoseconds: 8_000_000_000) }
+                await g.next()
+                g.cancelAll()
+            }
+            // Another server became current meanwhile: that one stays.
+            guard pairing?.id == p.id else { return }
+            removeServer(p.id, tellServer: false)
+            return
+        }
+        unpair(tellServer: !offline)
+    }
+
     /// The server's Dreamshift network says this phone was removed: leave that server right away (without waiting on
     /// a dead node for Push.unregister) and tell the person why they are back on the connect screen (or switched server).
     func handleDeviceRemoved(serverId: String) {
+        // This phone is signing out of it (signOut): it left the network on purpose, signOut forgets it.
+        if signingOut == serverId { return }
         guard servers.contains(where: { $0.id == serverId }) || pairing?.id == serverId else { return }
         let labels = Servers.labels(servers)
         let label = servers.firstIndex(where: { $0.id == serverId }).map { labels[$0] }
@@ -546,7 +725,10 @@ final class Store: ObservableObject {
             // Another server became current while this one answered: its answer is not for the screen.
             guard pairing == api.pairing else { return }
             me = m
-            if let p = pairing, !p.isDemo, !server.isEmpty { ListCache.save(server, for: p.label, me: m) }
+            // The list the ETag names with it (a list the server sent), else the one on screen without an ETag.
+            if let p = pairing, !p.isDemo, !server.isEmpty {
+                if let listed, let tag = listEtag { ListCache.save(listed, for: p.label, me: m, etag: tag) } else { ListCache.save(server, for: p.label, me: m) }
+            }
             if let p = pairing, !p.isDemo, let hub = m.hub, Servers.rename(p.id, to: hub) { servers = Servers.all }
             if let l = m.language, let lang = Lang(rawValue: l) { L10n.shared.set(lang) }
             Host.isServer = m.multiplayer
@@ -605,6 +787,7 @@ final class Store: ObservableObject {
     /// Control Center or Face ID). `quick`: it was in the background only a few seconds (`quickReturn`): the
     /// connections and who the phone is are still good, so only the list poll starts again.
     func start(quick: Bool = false) {
+        openedAt = pairing?.isDemo == false ? ProcessInfo.processInfo.systemUptime : nil
         reportedTimeZone = nil
         badgeDue = true
         timer?.invalidate()
@@ -619,13 +802,16 @@ final class Store: ObservableObject {
                 await self.refresh()
             }
         }
-        stream.onList = { [weak self] in Task { @MainActor in await self?.refresh(full: false) } }
+        stream.onList = { [weak self] change in Task { @MainActor in await self?.streamList(change) } }
+        stream.listEtag = { [weak self] in self?.listed == nil ? nil : self?.listEtag }
         stream.start(api, front: true)
         if !quick {
             // What the app knew before it went away is old: sends wait for the connection (API.perform) instead of
             // being refused as view only, until a list load that waited and failed says the server is really away.
             if offline { offline = false }
         }
+        // The app came to the front: the replies that did not get through may go out once more (MessageOutbox).
+        MessageOutbox.shared.connectionBack()
         if network == nil {
             network = NotificationCenter.default.addObserver(forName: MeshNet.changed, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in await self?.afterNetworkChange() }
@@ -644,9 +830,21 @@ final class Store: ObservableObject {
     }
 
     func stop() {
+        openedAt = nil
         timer?.invalidate()
         timer = nil
         stream.stop()
+    }
+
+    /// When the app last came to the front, until the first current list after it (`listCame`); nil: no opening waits.
+    private var openedAt: TimeInterval?
+
+    /// A list load or a change of the push stream came through: the first one after an opening is how long the
+    /// opening took to show a current list (PerfOpen, the bug report's Performance lines).
+    private func listCame() {
+        guard let at = openedAt else { return }
+        openedAt = nil
+        PerfOpen.record(listMs: (ProcessInfo.processInfo.systemUptime - at) * 1000)
     }
 
     /// A stay in the background shorter than this counts as a quick look at another app (`start(quick:)`).
@@ -670,7 +868,7 @@ final class Store: ObservableObject {
         for wait in [0.3, 1, 1.5, 2, 3] {
             try? await Task.sleep(for: .seconds(wait))
             guard timer != nil else { return }
-            if await refresh(), !offline { return }
+            if await refresh(), !offline { MessageOutbox.shared.connectionBack(); return }
         }
     }
 
@@ -683,6 +881,40 @@ final class Store: ObservableObject {
             if await refresh(), !updating { return }
         }
         updating = false
+    }
+
+    /// The list as the server sent it, with the ETag that names it (a 200, or a change of the push stream).
+    private func takeList(_ list: [TaskItem], etag: String?, api: API) {
+        // The ETag and the list it names, together and only from a 200 (as on Android, where loads overlap).
+        listEtag = etag
+        listed = list
+        server = Store.mergeLoaded(server, list)
+        if let p = pairing, !p.isDemo { ListCache.save(list, for: p.label, me: me, etag: etag); touchedAt = Date() }
+        listIn = true
+        withAnimation(.snappy) { markFetched(); publish() }
+        ChatCache.prefetch(list, api: api)
+    }
+
+    /// The push stream's `tasks`: a change that starts from the list the app has goes onto it at once, without a
+    /// request (`ListChange`, server/mobilestream.ts). Anything else (no change inline, another list, a load on its
+    /// way) loads the list as before.
+    func streamList(_ change: ListChange?) async {
+        guard let change, let api, let have = listed, let tag = listEtag, Store.takesChange(change, etag: tag, loading: inFlight) else {
+            await refresh(full: false)
+            return
+        }
+        takeList(Store.applying(change.delta, to: have), etag: change.etag, api: api)
+        listCame()
+        if error != nil { error = nil }
+        if offline { offline = false }
+        listAt = Date()
+        if !loaded { loaded = true }
+    }
+
+    /// Whether a change of the stream goes onto the list the app has: only onto exactly the list it starts from, and
+    /// not while a load is on its way (its answer would put another list next to it).
+    nonisolated static func takesChange(_ c: ListChange, etag: String, loading: Bool) -> Bool {
+        !loading && ListChange.same(c.from, etag)
     }
 
     private var inFlight = false
@@ -713,14 +945,7 @@ final class Store: ObservableObject {
             // Another server became current while this list loaded (Servers.swift): it is not the list on screen.
             guard pairing == api.pairing else { return false }
             if let list = got.tasks {
-                // The ETag and the list it names, together and only from a 200 (as on Android, where loads overlap).
-                listEtag = got.etag
-                listed = list
-                server = Store.mergeLoaded(server, list)
-                if let p = pairing, !p.isDemo { ListCache.save(list, for: p.label, me: me); touchedAt = Date() }
-                listIn = true
-                withAnimation(.snappy) { markFetched(); publish() }
-                ChatCache.prefetch(list, api: api)
+                takeList(list, etag: got.etag, api: api)
                 changed = true
             } else if localExpired() {
                 // A local change older than `keep` goes also while the list stays the same (a 304 publishes nothing).
@@ -736,6 +961,7 @@ final class Store: ObservableObject {
             listAt = Date()
             // A 304: the saved list is still current. Marked at most every 30 s (each mark is a write).
             if got.tasks == nil, let p = pairing, !p.isDemo, Date().timeIntervalSince(touchedAt ?? .distantPast) > 30 { ListCache.touch(); touchedAt = Date() }
+            listCame()
             ok = true
         } catch is CancellationError {
             // The load was ended (the app went away): nothing failed.
@@ -1135,9 +1361,23 @@ final class Store: ObservableObject {
     var offeredTasks: [TaskItem] { rolledUp.filter { $0.offered(to: me?.person) && shown($0) } }
     func isOffered(_ t: TaskItem) -> Bool { t.offered(to: me?.person) }
     /// Pin or unpin a task for me (anyone who can read it may; it changes only my own pin).
+    /// Pin or unpin for me; Undo (the web's Z) pins or unpins it again.
     func setPin(_ t: TaskItem, _ on: Bool) async {
-        let patch = TaskPatch(setPins: true, pins: Pins.after(t, pinWho, on: on, now: Date().timeIntervalSince1970 * 1000), pinWho: pinWho)
-        if await run(t.id, "pin", body: ["on": on], patch: patch) { show(on ? tr("Pinned") : tr("Unpinned"), icon: on ? "pin.fill" : "pin.slash") }
+        guard await run(t.id, "pin", body: ["on": on], patch: pinPatch(t, on)) else { return }
+        let id = t.id
+        undoable(on ? tr("Pinned") : tr("Unpinned"), icon: on ? "pin.fill" : "pin.slash", gone: tr("The chat is gone already.")) { [weak self] in
+            try await self?.pinBack(id, on)
+        }
+    }
+    /// The pin's Undo: no server first (after a sign-out the list is empty too, and that is not a gone chat), then the
+    /// chat, then the call.
+    func pinBack(_ id: String, _ on: Bool) async throws {
+        guard api != nil else { throw UndoFailed(tr("Not connected.")) }
+        guard let now = tasks.first(where: { $0.id == id }) else { throw UndoFailed(tr("The chat is gone already.")) }
+        try await perform(id, "pin", body: ["on": !on], patch: pinPatch(now, !on))
+    }
+    private func pinPatch(_ t: TaskItem, _ on: Bool) -> TaskPatch {
+        TaskPatch(setPins: true, pins: Pins.after(t, pinWho, on: on, now: Date().timeIntervalSince1970 * 1000), pinWho: pinWho)
     }
 
     func isUnread(_ t: TaskItem) -> Bool { Unread.isUnread(t, pinWho) }
@@ -1336,18 +1576,30 @@ final class Store: ObservableObject {
         }
     }
 
+    /// Undo of Archive (and of Back to Bots): `t` is the chat from before it. The service's `restore` puts back its
+    /// state, its reminder with the follow-up, and a turn that was running goes on, the same call as the web's Undo.
+    func undoArchive(_ t: TaskItem) async {
+        // Working between turns: the archive's stop ended that, so it comes back Stopped, with Resume, as on the web.
+        let stopped = t.status == "working" && !t.busy
+        var body: [String: Any] = ["status": stopped ? "input" : t.status, "resume": t.busy]
+        if let pending = stopped ? "stopped" : t.pending { body["pending"] = pending }
+        if let at = t.remindAt { body["remindAt"] = at }
+        if let then = t.remindThen {
+            var r: [String: Any] = ["reply": then.reply]
+            if let askId = then.askId { r["askId"] = askId }
+            body["remindThen"] = r
+        }
+        await run(t.id, "restore", body: body)
+    }
+
     /// Runs a task action: the result shows at once, the Mac gets it in the background.
     /// false: the call did not go through (the caller puts back what it took, e.g. the reply box's text).
     @discardableResult
     func run(_ id: String, _ action: String, body: [String: Any] = [:], patch: TaskPatch? = nil) async -> Bool {
-        guard let api else { return false }
+        // No server yet: nothing to show (the app asks to pair); an Undo through `perform` says "Not connected."
+        guard api != nil else { return false }
         do {
-            try await mutate(id, patch ?? TaskPatch.of(action, task: task(id), body: body)) {
-                try await api.action(id, action, body: body)
-            }
-            // Not awaited: the tap returns as soon as the server took the action (the local change shows it already);
-            // the list, to-dos, issues and Bots follow a moment later.
-            Task { await refresh() }
+            try await perform(id, action, body: body, patch: patch)
             return true
         } catch let APIError.http(403, msg) {
             notice = msg.isEmpty ? tr("Only the owner can do this.") : msg
@@ -1361,13 +1613,25 @@ final class Store: ObservableObject {
         }
         return false
     }
+    /// `run` that throws instead of showing the error: an Undo says "Can't undo: …" with it (`undoable`).
+    func perform(_ id: String, _ action: String, body: [String: Any] = [:], patch: TaskPatch? = nil) async throws {
+        guard let api else { throw UndoFailed(tr("Not connected.")) }
+        try await mutate(id, patch ?? TaskPatch.of(action, task: task(id), body: body)) {
+            try await api.action(id, action, body: body)
+        }
+        // Not awaited: the tap returns as soon as the server took the action (the local change shows it already);
+        // the list, to-dos, issues and Bots follow a moment later.
+        Task { await refresh() }
+    }
 }
 
 /// The task list as last loaded, on disk (Caches, not backed up): the app opens on it, also after iOS ended it. With
 /// the time it was last current (`touch`: a 304 means the list is still right). One list, for the paired Dreamshift.
 enum ListCache {
     /// `me`: who the app acted as (nil in a file from before it), so the next start filters Mine before /api/me answers.
-    struct Saved: Codable { var key: String; var at: Date; var tasks: [TaskItem]; var me: Me? }
+    /// `etag`: the server's ETag of exactly `tasks` (nil in a file from before it, or a list the app put together): the
+    /// first load after a start sends it and gets a 304 or only what changed (Store.takeSaved).
+    struct Saved: Codable { var key: String; var at: Date; var tasks: [TaskItem]; var me: Me?; var etag: String? }
     private static let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("task-list.json")
     private static let atKey = "listCacheAt"
     /// Saves and the clear in order: a save queued before `clear()` never writes the list of the server before after it.
@@ -1380,8 +1644,11 @@ enum ListCache {
         return s
     }
 
-    static func save(_ tasks: [TaskItem], for key: String, me: Me? = nil) {
-        let s = Saved(key: key, at: Date(), tasks: tasks, me: me), url = file
+    /// A saved list is there (any server's: `load` checks the key). Cheap, for the start (Store.loadSaved).
+    static var exists: Bool { FileManager.default.fileExists(atPath: file.path) }
+
+    static func save(_ tasks: [TaskItem], for key: String, me: Me? = nil, etag: String? = nil) {
+        let s = Saved(key: key, at: Date(), tasks: tasks, me: me, etag: etag), url = file
         disk.async {
             guard let data = try? JSONEncoder().encode(s) else { return }
             try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])

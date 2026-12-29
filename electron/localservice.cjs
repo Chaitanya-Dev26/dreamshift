@@ -15,7 +15,7 @@
 // An AppImage is mounted at a new random folder (/tmp/.mount_…) on every start, so nothing that outlives the app may name
 // a path in it. ~/.local/share/taskdesk/service links to the current mount's service (`linkService`, at every start), and
 // the kit writes that path into Claude Code's settings (kit/lib/util.mjs). Paths an older build wrote are moved to the
-// link at start (`repairMounts`).
+// link at start (`repairMounts`, until REPAIR_UNTIL).
 //
 // Data stays where every Dreamshift keeps it: ~/.taskdesk (TASKDESK_DATA), never inside the app.
 // The pure parts are tested in localservice.test.cjs.
@@ -24,6 +24,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { newer } = require('./updater.cjs');
 const dreamshiftPaths = require('./dreamshift-paths.cjs');
+const { writeFileAtomic } = require('./writeatomic.cjs');
 
 const LABEL = 'dev.taskdesk.service';
 const DEFAULT_PORT = 5270;
@@ -91,16 +92,28 @@ function replaceLink(link, target, { pid = process.pid, fs: fsx = fs } = {}) {
  * the start of a value or after a quote or an @ (a shell command, an import in CLAUDE.md), so never inside other text.
  */
 const IN_MOUNT = /(?<=^|['"@])\/(?:[^/'"\n]*[^/'"\n ]\/)*\.mount_[^/'"\n]+\/taskdesk\/resources\/service(?=\/(?:runtime\/bin\/node|kit\/))/gm;
+const PACKAGE_SERVICE = '/opt/Dreamshift/resources/service';
+const IN_OLD_PACKAGE = /(?<=^|['"@])\/opt\/Taskdesk\/resources\/service(?=\/(?:runtime\/bin\/node|kit\/))/gm;
 
 /**
- * Moves what a build from before the stable link wrote (paths in a mount that is gone) to the link: connectors in
+ * Old paths are repaired at start until REPAIR_UNTIL: AppImage mounts of builds before the stable link (since
+ * 2026-12-17) and /opt/Taskdesk of the package before the rename (since 2026-12-26), so everyone who starts an updated
+ * app in that time gets them moved once. A later change removes repairMounts, IN_MOUNT and IN_OLD_PACKAGE; linkService
+ * stays. Someone who first starts a very old build after that has broken hooks until the next `taskdesk apply`.
+ */
+// COMPAT-UNTIL 2027-04-01: paths older builds wrote into the service settings
+const REPAIR_UNTIL = '2027-03-31';
+const repairWanted = (now = new Date()) => now.getTime() <= Date.parse(`${REPAIR_UNTIL}T23:59:59Z`);
+
+/**
+ * Moves old service folder paths (by default, an AppImage mount that is gone, to the stable link) in connectors in
  * ~/.claude.json, hooks and the status line in ~/.claude/settings.json, the profiles' rules in ~/.claude/CLAUDE.md, the
  * skills' links and ~/.local/bin/dreamshift (and its old name taskdesk). Only the folder in those paths changes, so own options and logins stay. Call
  * it before the service starts. A file Claude Code is saving right now is left for the next start. Returns what changed.
  */
-function repairMounts({ home, pid = process.pid, fs: fsx = fs, log = () => {} }) {
-  const link = serviceLink(home);
-  const fix = (s) => (typeof s === 'string' ? s.replace(IN_MOUNT, () => link) : s);
+function repairMounts({ home, from = IN_MOUNT, to, pid = process.pid, fs: fsx = fs, log = () => {} }) {
+  const target = to ?? serviceLink(home, fsx);
+  const fix = (s) => (typeof s === 'string' ? s.replace(from, () => target) : s);
   const changed = [];
   const step = (what, run) => {
     try {
@@ -121,7 +134,7 @@ function repairMounts({ home, pid = process.pid, fs: fsx = fs, log = () => {} })
         fsx.writeFileSync(tmp, next, { mode: before.mode & 0o777 });
         const now = fsx.statSync(file);
         if (now.ino !== before.ino || now.mtimeMs !== before.mtimeMs || now.size !== before.size || fsx.existsSync(`${file}.lock`)) {
-          log(`${what} is being saved: its old AppImage paths are repaired at the next start`);
+          log(`${what} is being saved: its old paths are repaired at the next start`);
           return false;
         }
         fsx.renameSync(tmp, file);
@@ -321,6 +334,7 @@ const LOAD_TRIES = 5;
 function start({ bundle, url, version, home, platform = process.platform, appPath, appImage = false, env: base = process.env, uid, deps }) {
   const { spawn, execFile, log } = deps;
   const fsx = deps.fs || fs;
+  const writeWhole = deps.writeFileAtomic || writeFileAtomic;
   const port = portOf(url);
   const helpers = {};
   // The logins helper is a signed bundle (its keychain group binds the key to it, docs/logins.md); an older build had a
@@ -383,9 +397,7 @@ function start({ bundle, url, version, home, platform = process.platform, appPat
       }
     };
     const install = () => {
-      fsx.mkdirSync(path.dirname(plist), { recursive: true });
-      fsx.writeFileSync(`${plist}.tmp`, wanted, { mode: 0o600 });
-      fsx.renameSync(`${plist}.tmp`, plist);
+      writeWhole(plist, wanted, { mode: 0o600 });
       return load(true);
     };
     // The plist on disk is already the app's newest: load it when launchd does not have it (an earlier load failed).
@@ -453,11 +465,18 @@ function start({ bundle, url, version, home, platform = process.platform, appPat
   if (platform === 'linux' && appImage) {
     try {
       if (linkService({ home, root: bundle.root, fs: fsx })) {
-        const changed = repairMounts({ home, fs: fsx, log });
+        const changed = repairWanted(deps.now?.()) ? repairMounts({ home, fs: fsx, log }) : [];
         if (changed.length) log(`moved paths of an old AppImage mount to ${serviceLink(home)}: ${changed.join(', ')}`);
       } else log(`${serviceLink(home)} is not a link: left alone, hooks and connectors break when the app restarts`);
     } catch (err) {
       log(`could not link the service: ${err.message}`);
+    }
+  } else if (platform === 'linux' && bundle.root === PACKAGE_SERVICE && repairWanted(deps.now?.())) {
+    try {
+      const changed = repairMounts({ home, from: IN_OLD_PACKAGE, to: PACKAGE_SERVICE, fs: fsx, log });
+      if (changed.length) log(`moved paths of the old package folder to ${PACKAGE_SERVICE}: ${changed.join(', ')}`);
+    } catch (err) {
+      log(`could not repair old package paths: ${err.message}`);
     }
   }
 
@@ -509,4 +528,4 @@ function start({ bundle, url, version, home, platform = process.platform, appPat
   };
 }
 
-module.exports = { LABEL, DEFAULT_PORT, bundleOf, serviceLink, moveFolders, linkService, repairMounts, portOf, serviceEnv, launchdPlist, plistAction, macWhere, mayRestart, ownsListener, shouldStart, start };
+module.exports = { LABEL, DEFAULT_PORT, bundleOf, serviceLink, moveFolders, linkService, repairMounts, REPAIR_UNTIL, repairWanted, portOf, serviceEnv, launchdPlist, plistAction, macWhere, mayRestart, ownsListener, shouldStart, start };
