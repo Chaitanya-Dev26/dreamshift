@@ -575,7 +575,7 @@ function createAgent({ server, platform = platformName(), host = os.hostname(), 
         if (!files || Object.keys(files).length !== allow.length || !allow.every((k) => typeof files[k] === 'string' && files[k].length <= 200_000)) {
           return { exitCode: 1, output: '', ms: Date.now() - started, error: 'invalid extension bundle' };
         }
-        const server = /server:\s*"(wss:\/\/[A-Za-z0-9.:\-\[\]]+\/chromebridge|ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/chromebridge)"/.exec(files['config.js'])?.[1];
+        const server = /server:\s*"(wss:\/\/[A-Za-z0-9.:\-\[\]]+\/chromebridge|ws:\/\/127\.0\.0\.1:\d{4,5}\/chromebridge\/v2|ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/chromebridge)"/.exec(files['config.js'])?.[1];
         const token = /token:\s*"([A-Za-z0-9_-]{32,128})"/.exec(files['config.js'])?.[1];
         if (!server || !token) {
           return { exitCode: 1, output: '', ms: Date.now() - started, error: 'config.js must point to /chromebridge and hold a valid token' };
