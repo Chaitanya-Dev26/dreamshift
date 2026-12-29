@@ -5,6 +5,7 @@
 // One send that waits is an OutItem: the person's exact send (the text, recipients, mode), when it goes out (`sendAt`)
 // and where it is (waiting → sending → sent | failed; waiting → cancelled). It never goes from `sending` back to
 // `waiting`: a send that was in the middle when the service stopped is failed "Not sure it went out", never sent again.
+import { holdsParagraph } from './draftmerge.ts';
 
 export const MIN = 60_000;
 export const HOUR = 60 * MIN;
@@ -263,11 +264,12 @@ export function restoreOnScheduleUndo(item: OutItem, read: () => string | null):
 }
 
 /** The reply box when a send's text comes back (Undo, Edit of a send later, a failure): what is in the box now (a newer
- *  draft, or text typed since) stays under it, so neither is lost. The service keeps a newer draft too (inboxsend.ts).
- *  Both texts as the box shows them (Slack: decoded from Slack's form). */
+ *  draft, or text typed since) stays under it, so neither is lost; a box that holds the text already as a paragraph of
+ *  its own (`holdsParagraph`, the chat's rule, cases web/draftmerge.cases.json) stays as it is. The service keeps a
+ *  newer draft too (inboxsend.ts). Both texts as the box shows them (Slack: decoded from Slack's form). */
 export function givenBackText(back: string, now: string): string {
   if (!now.trim() || now.trim() === back.trim()) return back;
-  if (!back.trim() || now.includes(back.trim())) return now;
+  if (holdsParagraph(now, back)) return now;
   return `${back.trimEnd()}\n\n${now.trimStart()}`;
 }
 

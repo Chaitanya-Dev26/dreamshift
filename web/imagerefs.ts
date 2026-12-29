@@ -3,6 +3,7 @@
 // ("- /path/x.png (image #2)"), so the agent knows exactly which image the text means. Pure, tested.
 import { pickedHeadAt, splitPicks } from './picker.ts';
 import { splitQuote } from './quote.ts';
+import { holdsParagraph } from './draftmerge.ts';
 
 // In the reply box the label's space is a no-break space, so the box never wraps a label over two lines (its chip could
 // not be drawn there); a sent message has a plain space again (plainRefs). Every pattern takes both.
@@ -114,17 +115,6 @@ export function keepMessage(taskId: string, raw: string) {
 
 /** The typed text of a message, without the composer's picked-elements and attached-files blocks after it. */
 export const messageBody = (text: string) => splitPicks(splitAttachments(text).body).body;
-
-/** Whether the reply box's text already holds `text` as a paragraph of its own: how a message comes back into the box
- *  (`text`, a blank line, what was typed since), so it never goes in twice. Never a match inside other text: "ok" is
- *  not in "look at the logs", "go" not in "let's go now", so a message taken back or not sent is never dropped. The
- *  iPhone (`Drafts.holds` in TaskDetailView.swift) and Android (`Drafts.holds` in Drafts.kt) use the same rule. */
-export function holdsParagraph(box: string, text: string): boolean {
-  const t = text.trim();
-  const b = box.trim();
-  if (!t) return true;
-  return b === t || b.startsWith(`${t}\n\n`) || b.endsWith(`\n\n${t}`) || b.includes(`\n\n${t}\n\n`);
-}
 
 /** Takes a sent message back into the reply box (Undo / Z): puts its text in front of any stored draft, keeps its quote,
  *  and appends its files to `files:<task>` with image labels numbered after the images already kept. */

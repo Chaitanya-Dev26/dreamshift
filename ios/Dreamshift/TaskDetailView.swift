@@ -4085,7 +4085,8 @@ enum Drafts {
     }
     /// Whether the box already holds `text` as a paragraph of its own: how a message comes back into it (`text`, a blank
     /// line, what was typed since). Never a match inside other text: "ok" is not in "look at the logs", so a message
-    /// taken back or not sent is never dropped. The same rule as web/imagerefs.ts `holdsParagraph`. Pure, tested.
+    /// taken back or not sent is never dropped. The same rule as web/draftmerge.ts `holdsParagraph`, with the same cases
+    /// (web/draftmerge.cases.json).
     static func holds(_ box: String, _ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines), b = box.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { return true }

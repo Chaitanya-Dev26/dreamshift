@@ -58,18 +58,18 @@ import XCTest
         XCTAssertEqual(Drafts.get(id), "Draft two", "an old box never overwrites a newer copy's draft")
     }
 
-    /// Text taken back or not sent comes in front of the box's text, once (web/imagerefs.test.ts, Android ListChatTest).
-    func testTextComesBackUnlessTheBoxHoldsItAsAParagraph() {
-        XCTAssertEqual(Drafts.merge("back", ""), "back")
-        XCTAssertEqual(Drafts.merge("back", "now"), "back\n\nnow")
-        XCTAssertEqual(Drafts.merge("  ", "now"), "now")
-        // Already in the box as a paragraph of its own (put back once, or still there): not twice.
-        XCTAssertEqual(Drafts.merge("back", "back\n\nnow"), "back\n\nnow")
-        XCTAssertEqual(Drafts.merge("back", "back"), "back")
-        // Only inside other text is no copy.
-        XCTAssertEqual(Drafts.merge("ok", "look at the logs"), "ok\n\nlook at the logs")
-        XCTAssertEqual(Drafts.merge("yes", "yesterday it worked"), "yes\n\nyesterday it worked")
-        XCTAssertEqual(Drafts.merge("go", "let's go now"), "go\n\nlet's go now")
+    /// A text that comes back into the box: every case of web/draftmerge.cases.json (web/draftmerge.test.ts and Android's
+    /// ListChatTest run them too).
+    func testTextComesBackUnlessTheBoxHoldsItAsAParagraph() throws {
+        struct C: Decodable { var name: String; var back: String; var box: String; var holds: Bool; var want: String }
+        struct F: Decodable { var cases: [C] }
+        let url = try XCTUnwrap(Bundle(for: DraftBoxTests.self).url(forResource: "draftmerge.cases", withExtension: "json"))
+        let f = try JSONDecoder().decode(F.self, from: Data(contentsOf: url))
+        XCTAssertGreaterThan(f.cases.count, 10)
+        for c in f.cases {
+            XCTAssertEqual(Drafts.holds(c.box, c.back), c.holds, c.name)
+            XCTAssertEqual(Drafts.merge(c.back, c.box), c.want, c.name)
+        }
 
         Drafts.set(id, "look at the logs")
         Drafts.restore(id, "ok")

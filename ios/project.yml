@@ -236,6 +236,8 @@ targets:
         buildPhase: resources
       - path: ../web/draftback.cases.json  # what a draft keeps when New chat closes (WaitingDraft.back), the same cases as web/newdraft.test.ts
         buildPhase: resources
+      - path: ../web/draftmerge.cases.json  # a text that comes back into the reply box (Drafts.merge), the same cases as web/draftmerge.test.ts
+        buildPhase: resources
       - path: ../web/search.cases.json  # the one search rule (SearchMatch.swift), the same cases as web/search.test.ts
         buildPhase: resources
       - path: ../web/count.cases.json  # the short form of a count (ShortCount.swift), the same cases as kit/test/count.test.mjs
