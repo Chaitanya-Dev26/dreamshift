@@ -2362,7 +2362,7 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
   const fromPerson = by === 'person' && !redelivered;
   // Automatic (modelroute.ts): the start pick (subscription and model) before the first turn; a person's message that
   // asks for the strong model moves a task on the fast one up (routeWish, beside the turn: it never waits for it).
-  if (task.route && subscriptionOf(getProvider(task.provider), task.owner ?? null)) {
+  if (task.route && (task.route.pick === 'pending' || subscriptionOf(getProvider(task.provider), task.owner ?? null))) {
     if (task.route.pick === 'pending') await routeStart(task.id, text);
     else void routeWish(task.id, text, evIds, { person: fromPerson, explain, command: !!run.commandOnly }).catch(() => {});
     const routed = getTask(task.id);

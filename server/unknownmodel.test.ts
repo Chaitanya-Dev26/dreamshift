@@ -56,3 +56,10 @@ test('Claude Code refuses the model (Ollama does not have it): which model and h
   await until('turn ended', () => !store.getTask(t.id)?.busy);
   assert.equal(store.getTask(t.id)?.pending, 'error');
 });
+
+test('Automatic on a provider without a plan (Ollama set to Auto): the start pick gives the chat its model', async () => {
+  const t = store.createTask({ prompt: 'x', cwd: dir, provider: 'ollama', model: '', route: { pick: 'pending' } });
+  void send(t.id, 'Fix the build', 'continue', 'person');
+  await until('turn ended', () => errors(t.id).length > 0 && !store.getTask(t.id)?.busy);
+  assert.equal(store.getTask(t.id)?.model, 'gemma4:e4b');
+});
