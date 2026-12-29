@@ -292,12 +292,11 @@ export { viewOf };
 
 /**
  * Notify when a task comes into Needs input from Working (the agent stopped and needs the person) or from Reminders
- * (a reminder is due). Not when the person did it themselves: a stop, an unarchive.
+ * (a reminder is due, also on a task the person stopped before). Not when the person did it themselves: a stop, an unarchive.
  */
 export function shouldNotify(before: View | undefined, after: View, pending: Task['pending']): boolean {
   if (after !== 'input' || before === 'input') return false;
-  if (pending === 'stopped') return false;
-  return before === 'working' || before === 'reminders';
+  return before === 'reminders' || (before === 'working' && pending !== 'stopped');
 }
 
 /** A task left Needs input: its notification on the phones is stale. */

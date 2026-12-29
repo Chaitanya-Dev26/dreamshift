@@ -3982,7 +3982,7 @@ export function App() {
   };
   useEffect(() => {
     if (!loaded || inElectron) return;
-    if (notifyNew(needing, (id) => openNeedsYou.current(id)).length && soundRef.current) chime();
+    if (notifyNew(needing, byTabAll.reminders, (id) => openNeedsYou.current(id)).length && soundRef.current) chime();
   }, [byTabAll.input, loaded]);
   // Web Push (web/webpush.ts): with notifications allowed, this browser subscribes, so a task reaches the person also
   // with no tab open. A click on one while a tab is open comes here; an opened task's notification goes away.
@@ -4014,7 +4014,7 @@ export function App() {
   bringRef.current = bringToFront;
   useEffect(() => {
     if (!loaded || !inElectron) return;
-    const fresh = newInNeedsInput(needing);
+    const fresh = newInNeedsInput(needing, byTabAll.reminders);
     if (fresh.length && soundRef.current) chime();
     const front = desktopFront();
     if (!fresh.length || !bringRef.current || !front) return;

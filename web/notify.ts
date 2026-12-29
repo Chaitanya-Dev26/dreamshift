@@ -10,6 +10,7 @@ export function canNotify(): 'on' | 'ask' | 'off' {
 }
 
 let seen: Set<string> | null = null;
+let later = new Set<string>(); // the chats in Later at the last call
 
 const WHY: Record<string, string> = {
   ask: 'has a question',
@@ -17,20 +18,23 @@ const WHY: Record<string, string> = {
   limit: 'hit a usage limit',
   error: 'stopped with an error',
   reply: 'waits for your reply',
+  stopped: 'waits for your reply', // its reminder is due
 };
 
-/** Tasks that are new in Needs you since the last call. The first call only remembers the list. */
-export function newInNeedsInput(input: Task[]): Task[] {
+/** Tasks that are new in Needs you since the last call. The first call only remembers the list. A chat the person
+ *  stopped counts only when its reminder is due: it was in Later (`reminders`) at the last call. */
+export function newInNeedsInput(input: Task[], reminders: Task[] = []): Task[] {
   const ids = new Set(input.map((t) => t.id));
-  const fresh = seen ? input.filter((t) => !seen!.has(t.id) && t.pending !== 'stopped') : [];
+  const fresh = seen ? input.filter((t) => !seen!.has(t.id) && (t.pending !== 'stopped' || later.has(t.id))) : [];
   seen = ids;
+  later = new Set(reminders.map((t) => t.id));
   return fresh;
 }
 
 /** A system notification for a task that newly needs the person while the tab is in the background; a click brings
  *  the tab forward and opens that task (`open`). Returns the tasks that are new in Needs you (for the chime). */
-export function notifyNew(input: Task[], open?: (id: string) => void): Task[] {
-  const fresh = newInNeedsInput(input);
+export function notifyNew(input: Task[], reminders: Task[], open?: (id: string) => void): Task[] {
+  const fresh = newInNeedsInput(input, reminders);
   if (!fresh.length || canNotify() !== 'on' || !document.hidden) return fresh;
   const t = fresh[0];
   const more = fresh.length > 1 ? tr(' (+{n} more)', { n: fresh.length - 1 }) : '';

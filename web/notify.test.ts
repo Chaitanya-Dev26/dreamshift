@@ -44,4 +44,7 @@ test('a chat that lands in Needs input because it was stopped is not announced, 
   assert.deepEqual(newInNeedsInput([stopped('s'), done('d')]).map((x) => x.id), ['d']);
   assert.deepEqual(newInNeedsInput([done('d')]), []);
   assert.deepEqual(newInNeedsInput([done('d'), done('s')]).map((x) => x.id), ['s']);
+  // Its reminder is due: it comes back from Later.
+  newInNeedsInput([done('d')], [stopped('s')]);
+  assert.deepEqual(newInNeedsInput([done('d'), stopped('s')]).map((x) => x.id), ['s']);
 });

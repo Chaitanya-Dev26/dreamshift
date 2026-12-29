@@ -16,6 +16,7 @@ test('notifies when the agent stops for the person or a reminder is due', () => 
   assert.equal(shouldNotify('working', 'input', 'ask'), true);
   assert.equal(shouldNotify('working', 'input', 'done'), true);
   assert.equal(shouldNotify('reminders', 'input', 'reply'), true);
+  assert.equal(shouldNotify('reminders', 'input', 'stopped'), true); // a reminder on a chat the person stopped
   assert.equal(shouldNotify(undefined, 'input', 'ask'), false); // known at startup
   assert.equal(shouldNotify('input', 'input', 'ask'), false);
   assert.equal(shouldNotify('working', 'input', 'stopped'), false); // the person stopped it
