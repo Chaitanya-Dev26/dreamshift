@@ -60,6 +60,15 @@ test('a side chat of a chat on Automatic is on Automatic too, in the same mode',
   assert.deepEqual(store.getTask((r.body as { newTaskId: string }).newTaskId)!.route, { pick: 'pending', mode: 'quality' });
 });
 
+test('a side chat keeps the reasoning and the context window picked for its chat', async () => {
+  const main = newTask();
+  const picked = { traits: { effort: 'max' }, contextWindow: 1_000_000 };
+  store.updateTask(main.id, picked);
+  const r = await callApi(LOCAL_CTX, 'POST', `/api/tasks/${main.id}/side`, {});
+  const { traits, contextWindow } = store.getTask((r.body as { newTaskId: string }).newTaskId)!;
+  assert.deepEqual({ traits, contextWindow }, picked);
+});
+
 test('a side chat of a side chat belongs to the main task', async () => {
   const main = newTask();
   const a = await callApi(LOCAL_CTX, 'POST', `/api/tasks/${main.id}/side`, { title: 'A' });
