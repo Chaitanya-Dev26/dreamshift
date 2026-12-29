@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as R from './imagerefs.ts';
 import { dropSpot, fileLine, goneRefs, parseFileLine, plainRefs, promptFirstLine, snapSelection, stripRefs } from './imagerefs.ts';
+import { unreadSent } from './outbox.ts';
 
 // The reply box writes labels with a no-break space (imageRef); the cases below read them with a plain one.
 const norm = <T>(v: T): T =>
@@ -46,6 +47,9 @@ test('a queued message matches the typed text though uploads added picked elemen
   assert.equal(R.messageBody(withFiles).trim(), typed);
   const withPicks = `${typed}\n\nElements picked in the local browser (each one's screenshot is the image named):\n- [image #1]: button\n\n${R.ATTACHED}\n${fileLine('/up/blue.png', 1)}`;
   assert.equal(R.messageBody(withPicks).trim(), typed);
+  // Undo finds it, its files uploaded after Send (it knows the typed text) or before (it knows the whole one).
+  for (const text of [withFiles, withPicks]) for (const sent of [typed, text]) assert.ok(unreadSent([{ text, queued: true }], sent));
+  assert.equal(unreadSent([{ text: withFiles }], typed), undefined, 'the agent read it');
 });
 
 test('Undo of a sent message puts its text into the box and its files back as tiles', () => {

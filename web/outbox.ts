@@ -38,6 +38,11 @@ export function matchesEchoText(text: string, t: string): boolean {
   return [ATTACHED, ...PICKED_HEADS].some((head) => text.startsWith(`${t}\n\n${head}\n`));
 }
 
+/** What Undo takes back after a send: the newest message with this text the agent has not read yet (`queued`). */
+export function unreadSent<E extends { text: string; queued?: boolean }>(mine: E[], text: string): E | undefined {
+  return mine.findLast((e) => e.queued && matchesEchoText(e.text, text.trim()));
+}
+
 /** The service's copy of a kept message. */
 export function isOutboxEcho(m: OutboxMsg, e: OutboxEvent): boolean {
   if (e.kind !== "user" || e.by !== "person" || e.at <= m.after) return false;
