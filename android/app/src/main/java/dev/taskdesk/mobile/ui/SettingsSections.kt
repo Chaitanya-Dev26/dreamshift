@@ -1912,7 +1912,7 @@ internal fun PeoplePage(call: SettingsCall, offline: Boolean, onBack: () -> Unit
         error = null; acting = true
         scope.launch {
             runCatching { call.send<PersonRemoved>("/api/people-admin/${enc(p.id)}", null, "DELETE") }
-                .onSuccess { confirming = null; note = Note(true, tr("{name} removed", "name" to p.name)); it.note?.let { n -> error = n }; load() }
+                .onSuccess { confirming = null; note = Note(true, tr("{name} removed", "name" to p.name)); load(); it.note?.let { n -> error = n } }
                 .onFailure { error = it.message }
             acting = false
         }
