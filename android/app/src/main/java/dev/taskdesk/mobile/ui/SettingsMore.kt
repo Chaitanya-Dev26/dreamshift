@@ -540,7 +540,12 @@ internal fun ImportComputerPage(vm: VaultModel, onBack: () -> Unit) {
     val toSetUp: List<ToSetUp> = emptyList(),
     val connected: List<Connected> = emptyList(),
 ) {
-    @Serializable data class Vault(val slug: String = "", val name: String = "", val level: String = "", val from: From? = null)
+    @Serializable data class Vault(
+        val slug: String = "", val name: String = "", val level: String = "", val from: From? = null,
+        val secrets: Int = 0, val logins: Int = 0, val cards: Int = 0, val notes: Int = 0, val passkeys: Int = 0,
+    )
+    /** Where an import or a copy goes until another one is picked: never the Keys vault while there is one for logins. */
+    val firstVault get() = vaults.firstOrNull { it.secrets == 0 || it.logins + it.cards + it.notes + it.passkeys > 0 } ?: vaults.firstOrNull()
     @Serializable data class From(val vault: String = "", val sync: Boolean = false, val at: Double? = null, val error: String? = null)
     /** A connected computer not set up for the vaults yet (`mac`: its channel id). */
     @Serializable data class ToSetUp(val mac: String = "", val name: String = "", val platform: String? = null)
@@ -629,7 +634,7 @@ internal fun VaultActions(vm: VaultModel, web: PwWeb?, reload: () -> Unit) {
     val pv = preview
     val f = file
     if (pv != null && f != null) {
-        var into by remember { mutableStateOf(web?.vaults?.firstOrNull()?.slug ?: "") }
+        var into by remember { mutableStateOf(web?.firstVault?.slug ?: "") }
         val close = { preview = null; file = null; app = null }
         AlertDialog(
             onDismissRequest = close,
@@ -731,7 +736,7 @@ internal fun LazyListScope.copyBlock(vm: VaultModel, web: PwWeb, reload: () -> U
         val p = LocalPalette.current
         val scope = rememberCoroutineScope()
         var from by remember { mutableStateOf(free.first().slug) }
-        var to by remember { mutableStateOf(web.vaults.first().slug) }
+        var to by remember { mutableStateOf(web.firstVault?.slug.orEmpty()) }
         var sync by remember { mutableStateOf(true) }
         var busy by remember { mutableStateOf(false) }
         Panel {

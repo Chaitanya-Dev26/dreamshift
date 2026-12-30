@@ -88,6 +88,8 @@ export type PwOpenPage = Extract<PwPage, { available: true }>;
 
 /** The vaults of website logins: a vault that holds only keys for programs belongs to the Keys page (docs/secrets.md). */
 export const loginVaults = (page: PwOpenPage) => page.vaults.filter((v) => !((v.secrets ?? 0) > 0 && !v.logins && !v.cards && !v.notes && !v.passkeys));
+/** Where an import or a copy goes until another one is picked: never the Keys vault while there is one for logins. */
+const firstVault = (page: PwOpenPage) => (loginVaults(page)[0] ?? page.vaults[0])?.slug ?? "";
 /** A device holds the keys of the vaults that ask you or never fill: the phone, this computer, or both. */
 export const hasDevices = (page: PwOpenPage) => page.phone || !!page.computers?.length;
 
@@ -966,7 +968,7 @@ export function ImportFile({ page, onClose, flash, reload }: { page: Extract<PwP
   const [q, setQ] = useState("");
   const [file, setFile] = useState<{ name: string; data: string } | null>(null);
   const [preview, setPreview] = useState<PwPreview | null>(null);
-  const [target, setTarget] = useState(page.vaults[0]?.slug ?? "");
+  const [target, setTarget] = useState(firstVault(page));
   const [busy, setBusy] = useState(false);
   const [reading, setReading] = useState(false);
   const [drag, setDrag] = useState(false);
@@ -1305,7 +1307,7 @@ export function CopyForm({ page, flash, reload, onDone }: { page: PwOpenPage; fl
   const tr = useT();
   const free = page.connected.filter((c) => c.tier === "free");
   const [from, setFrom] = useState(free[0]?.slug ?? "");
-  const [to, setTo] = useState(page.vaults[0]?.slug ?? "");
+  const [to, setTo] = useState(firstVault(page));
   const [sync, setSync] = useState(true);
   const syncId = useId();
   const [busy, setBusy] = useState(false);

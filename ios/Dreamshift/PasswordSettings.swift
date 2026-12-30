@@ -10,7 +10,12 @@ import LocalAuthentication
 /// GET /api/passwords: the person's vaults as the web lists them (no secrets), the import formats, the devices and the
 /// connected password managers. `available` false: not a server.
 struct PwOverview: Decodable {
-    struct Vault: Decodable, Identifiable { var slug: String; var name: String; var level: String; var from: PwSyncFrom?; var id: String { slug } }
+    struct Vault: Decodable, Identifiable {
+        var slug: String; var name: String; var level: String; var from: PwSyncFrom?; var id: String { slug }
+        var secrets: Int?; var logins: Int?; var cards: Int?; var notes: Int?; var passkeys: Int?
+        /// Holds only keys for programs (PwVault.onlyKeys).
+        var onlyKeys: Bool { (secrets ?? 0) > 0 && (logins ?? 0) + (cards ?? 0) + (notes ?? 0) + (passkeys ?? 0) == 0 }
+    }
     struct Format: Decodable, Identifiable { var id: String; var label: String; var how: String }
     struct Computer: Decodable, Identifiable {
         var publicKey: String
@@ -311,7 +316,7 @@ struct PwImportView: View {
         }
         .navigationTitle(tr(SettingsTree.Passwords.importItems))
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if into.isEmpty { into = vaults.first?.slug ?? "" } }
+        .onAppear { if into.isEmpty { into = (vaults.first { !$0.onlyKeys } ?? vaults.first)?.slug ?? "" } }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: false) { r in
             if case let .success(urls) = r, let url = urls.first { Task { await read(url) } }
         }
@@ -648,7 +653,7 @@ struct PwCopyInSection: View {
         }
         .onAppear {
             if from.isEmpty { from = free.first?.slug ?? "" }
-            if to.isEmpty { to = vaults.first?.slug ?? "" }
+            if to.isEmpty { to = (vaults.first { !$0.onlyKeys } ?? vaults.first)?.slug ?? "" }
         }
     }
 
